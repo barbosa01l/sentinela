@@ -16,7 +16,7 @@ try:
 except ImportError:
     winsound = None
 
-VERSAO = "7.4"
+VERSAO = "7.5"
 NOME = "Sentinela"
 INTERVALO_PING = 3      # segundos entre medições
 INTERVALO_SCAN = 60     # segundos entre varreduras de aparelhos
@@ -250,13 +250,20 @@ def ler_json(arq, padrao):
         return padrao
 
 
+_ult_grav = {}
+
+
 def salvar_json(arq, dados, forte=False):
     """Grava em arquivo temporário e troca de uma vez, para um corte de energia não corromper nada."""
     try:
+        txt = json.dumps(dados, indent=2, ensure_ascii=False)
+        if _ult_grav.get(arq) == txt and os.path.exists(arq):
+            return  # nada mudou desde a última gravação: poupa o disco
         tmp = arq + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(dados, f, indent=2, ensure_ascii=False)
+            f.write(txt)
         os.replace(tmp, arq)
+        _ult_grav[arq] = txt
     except OSError:
         if forte:
             raise
@@ -4859,8 +4866,8 @@ it.slice(0,hMax).forEach(i=>{const r=el('div','hi '+i.nivel);r.append(el('i'));c
 if(!it.length)L.append(el('div','mut','Nada para mostrar ainda. Quedas, lentidão e outros fatos aparecem aqui, com a causa provável.'));
 $('#hRes').textContent=it.length>hMax?'Mostrando '+hMax+' de '+it.length:'';$('#hMais').hidden=it.length<=hMax}
 function render(){if(!D)return;cabecalho();badgeEmp();if(aba==='geral'){geral();historiaUI();cartaoEmpresa()}else if(aba==='empresa')empresa();else if(aba==='diag')diagnostico();else if(aba==='aparelhos'){if(!editando)aparelhos()}else if(aba==='seguranca')seguranca();else if(aba==='otimizacao'){otimizacao();pcInicio();reparoUI()}else if(aba==='limpeza'){limpeza();lixo()}else if(aba==='roteador'){roteador();vigiaUI()}else if(aba==='historico'){historico();dadosUso()}else if(aba==='registro')registro()}
-async function ciclo(){try{const rs=await fetch('/api/estado');if(rs.status===401){location.reload();return}D=await rs.json();if(D.token)TK=D.token;LAT=D.ajustes.lat_alta;if(!temaOk){temaOk=true;tema=D.ajustes.tema||'auto';aplicarTema()}else render()}catch(e){$('#ver').textContent='Painel parado';$('#sub').textContent='Abra a Sentinela de novo pelo atalho.'}}
-ciclo();setInterval(ciclo,2000);addEventListener('resize',render);
+let ultTxt='',ultRen=0,oc=0;async function ciclo(){try{const rs=await fetch('/api/estado');if(rs.status===401){location.reload();return}const tx=await rs.text();D=JSON.parse(tx);if(D.token)TK=D.token;LAT=D.ajustes.lat_alta;if(!temaOk){temaOk=true;tema=D.ajustes.tema||'auto';aplicarTema();ultTxt=tx;ultRen=Date.now()}else if(tx!==ultTxt||Date.now()-ultRen>10000){ultTxt=tx;ultRen=Date.now();render()}}catch(e){ultTxt='';$('#ver').textContent='Painel parado';$('#sub').textContent='Abra a Sentinela de novo pelo atalho.'}}
+ciclo();setInterval(()=>{if(!document.hidden||++oc%5===0)ciclo()},2000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)ciclo()});addEventListener('resize',render);
 </script></body></html>
 """
 

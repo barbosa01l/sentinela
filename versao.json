@@ -1,18 +1,18 @@
 {
-  "versao": "7.4",
-  "notas": "Nova aba Empresa: status dos servicos com causa provavel de cada falha.",
+  "versao": "7.5",
+  "notas": "Mais leve: o painel nao redesenha sem mudancas, atualiza devagar quando escondido e grava menos no disco.",
   "arquivos": [
     {
       "nome": "painel_rede.py",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/painel_rede.py",
-      "sha256": "1a4ab1d1261d634795a44121cb57e9cdfe6860a6e7833f43c085ea02b329cbc5",
-      "assinatura": "d1ba3e3e2387aa0f4edce32e2ec19ef2310d7ca10310db0a99f3d717bf36eb7e4675d90b6e153d6795620cc147567990b341e3b99772720b0bfaeeefaea7bf08"
+      "sha256": "0b2694c1ed068254c2c971a18f49c5550fac6f9155c6968c7471a351fcc86cb1",
+      "assinatura": "c19db4b38ad80a0dec4adacededa913418169fa8f59079c8fcf4ecbc29bf5403ec8688a37cbdb1d6acf254669211ca7107ecd7867243ccb7125bf699d2416204"
     },
     {
       "nome": "fabricantes.bin",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/fabricantes.bin",
       "sha256": "acc8b9048c7ed14e4b44dee5fe1a704598c6b55607eda7ea8fead4ba3d363b9d",
-      "assinatura": "96b91e5fcf4924e984536dbcb54e2b892ed0761329c1535407f7d4c474caa1f52265d445c05f9a4bb75b1d8a19bb7b79d04dd81c5994d5757d438d13e8037801"
+      "assinatura": "a7489e4c7b7ba147d95d35da0f0e5e7388797f03e93bfad8a0f7d523b1c73d4bc8441cad34f2b9ad9d022fb5b08adef10029da45297d64559e23e7cf0b752604"
     }
   ]
 }
