@@ -4,7 +4,7 @@ Mede ping/latência, lista os aparelhos do Wi-Fi, registra quedas e velocidade e
 numa janela própria. O servidor só aceita conexões deste computador (127.0.0.1), exige uma
 chave de abertura + cookie de sessão e só varre redes privadas. Use só na sua própria rede.
 """
-import base64, csv, hashlib, shutil, stat, ipaddress, json, math, os, re, secrets, socket, subprocess, sys, threading, time, urllib.request, webbrowser, zlib
+import base64, csv, ctypes, hashlib, shutil, stat, ipaddress, json, math, os, re, secrets, socket, subprocess, sys, threading, time, urllib.request, webbrowser, zlib
 from urllib.parse import parse_qs, urlsplit
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -16,7 +16,7 @@ try:
 except ImportError:
     winsound = None
 
-VERSAO = "6.7"
+VERSAO = "6.8"
 NOME = "Sentinela"
 INTERVALO_PING = 3      # segundos entre medições
 INTERVALO_SCAN = 60     # segundos entre varreduras de aparelhos
@@ -377,8 +377,12 @@ FONTES_DOWN = ["https://speed.cloudflare.com/__down?bytes=10000000",
                "https://proof.ovh.net/files/10Mb.dat",
                "http://speedtest.tele2.net/10MB.zip"]
 UP_URL = "https://speed.cloudflare.com/__up"
-LIMITE_DOWN = 80_000_000   # teto de dados baixados por teste (bytes)
+LIMITE_DOWN = 150_000_000  # teto de dados baixados por teste (bytes)
 JANELA_DOWN = 10           # segundos de download
+JANELA_UP = 8              # segundos de upload
+LIMITE_UP = 60_000_000      # teto de dados enviados por teste (bytes)
+CONEXOES = 6               # conexões em paralelo
+_BLOCO = os.urandom(65536)
 
 
 def _baixar(url, fim, cont, cl):
@@ -395,34 +399,146 @@ def _baixar(url, fim, cont, cl):
         cont[1] = str(e)[:80]
 
 
+def calcular_vazao(pontos, aquec=2.0):
+    """Mbps sustentados a partir de [(segundos, bytes acumulados)]: descarta o início (partida lenta do TCP) e as quedas passageiras. Função pura."""
+    if len(pontos) < 2:
+        return None
+    util = [p for p in pontos if p[0] >= aquec]
+    if len(util) < 3:
+        util = pontos  # teste curto (conexão muito rápida): usa tudo
+    taxas = [(b1 - b0) * 8 / (t1 - t0) / 1e6 for (t0, b0), (t1, b1) in zip(util, util[1:]) if t1 > t0 and b1 >= b0]
+    if not taxas:
+        return None
+    taxas.sort(reverse=True)
+    top = taxas[:max(1, round(len(taxas) * 0.8))]
+    return round(sum(top) / len(top), 1)
+
+
+class _Corpo:
+    """Corpo de upload que conta os bytes à medida que o Windows os envia."""
+    def __init__(self, n, cont, cl):
+        self.n, self.cont, self.cl, self.pos = n, cont, cl, 0
+
+    def read(self, k=-1):
+        if self.pos >= self.n:
+            return b""
+        k = 16384 if k is None or k < 0 else min(k, 65536)
+        k = min(k, self.n - self.pos)
+        self.pos += k
+        with self.cl:
+            self.cont[0] += k
+        return _BLOCO[:k]
+
+
+def _subir(url, fim, cont, cl):
+    try:
+        while time.time() < fim and cont[0] < LIMITE_UP:
+            req = urllib.request.Request(url, data=_Corpo(2_000_000, cont, cl), method="POST",
+                                         headers={"Content-Type": "application/octet-stream", "Content-Length": "2000000", **UA})
+            urllib.request.urlopen(req, timeout=30).read()
+    except Exception as e:
+        cont[1] = str(e)[:80]
+
+
+def _medir(alvo, args, janela):
+    """Roda CONEXOES threads em paralelo e amostra o contador a cada 0,5 s. Devolve (Mbps, bytes, erro)."""
+    cont, cl = [0, ""], threading.Lock()
+    t0 = time.time()
+    ths = [threading.Thread(target=alvo, args=args + (t0 + janela, cont, cl), daemon=True) for _ in range(CONEXOES)]
+    for th in ths:
+        th.start()
+    pontos = []
+    while time.time() < t0 + janela + 0.3 and any(th.is_alive() for th in ths):
+        with cl:
+            pontos.append((time.time() - t0, cont[0]))
+        time.sleep(0.5)
+    for th in ths:
+        th.join(timeout=15)
+    with cl:
+        pontos.append((time.time() - t0, cont[0]))
+    return calcular_vazao(pontos), cont[0], cont[1]
+
+
+def medir_latencia(host, n=6):
+    v = [ping(host, 1000) for _ in range(n)]
+    ok_ = [x for x in v if x is not None]
+    return (mediana(ok_) if ok_ else None), jitter(v)
+
+
+_link = {"t": 0, "v": {}}
+
+
+def link_pc():
+    """Velocidade que a placa de rede (cabo) ou o Wi-Fi deste PC negociou com o roteador, em Mbps."""
+    if time.time() - _link["t"] < 20 and _link["v"]:
+        return _link["v"]
+    v = {}
+    out = ps("try{$i=[int](Get-NetRoute -DestinationPrefix '0.0.0.0/0'|sort RouteMetric|select -First 1).InterfaceIndex;$a=Get-NetAdapter -InterfaceIndex $i;"
+             "@{nome=$a.Name;desc=$a.InterfaceDescription;rx=[int64]$a.ReceiveLinkSpeed;tx=[int64]$a.TransmitLinkSpeed;tipo=[string]$a.PhysicalMediaType}|ConvertTo-Json -Compress}catch{}", 15)
+    try:
+        j = json.loads(out[out.index("{"):out.rindex("}") + 1])
+        v = {"nome": re.sub(r"[\x00-\x1f]", "", str(j.get("desc") or j.get("nome") or ""))[:60], "rx": round((j.get("rx") or 0) / 1e6) or None,
+             "tx": round((j.get("tx") or 0) / 1e6) or None, "tipo": str(j.get("tipo") or "")[:30]}
+    except ValueError:
+        v = {}
+    _link.update(t=time.time(), v=v)
+    return v
+
+
 def teste_velocidade():
-    """Download com 4 conexões em paralelo (tenta até 3 servidores) e upload. Usa até cerca de 90 MB."""
-    r = {"data": agora(), "down": None, "up": None, "erro": ""}
+    """Ping e oscilação, download e upload com várias conexões em paralelo, medidos neste computador até servidores na internet."""
+    r = {"data": agora(), "down": None, "up": None, "erro": "", "ping": None, "jitter": None, "ping_rot": None, "servidor": "",
+         "link_rx": None, "link_tx": None, "link_tipo": "", "link_nome": "", "conexoes": CONEXOES}
+    r["ping"], r["jitter"] = medir_latencia("1.1.1.1")
+    if info.get("gateway"):
+        r["ping_rot"] = medir_latencia(info["gateway"], 5)[0]
+    lk = link_pc()
+    r.update(link_rx=lk.get("rx"), link_tx=lk.get("tx"), link_tipo=lk.get("tipo", ""), link_nome=lk.get("nome", ""))
     erros = []
     for url in FONTES_DOWN:
-        cont, cl = [0, ""], threading.Lock()
-        t = time.time()
-        ths = [threading.Thread(target=_baixar, args=(url, t + JANELA_DOWN, cont, cl)) for _ in range(4)]
-        for th in ths:
-            th.start()
-        for th in ths:
-            th.join()
-        if cont[0] > 500_000:
-            r["down"] = round(cont[0] * 8 / (time.time() - t) / 1e6, 1)
+        mbps, total, erro = _medir(_baixar_s, (url,), JANELA_DOWN)
+        if mbps is not None and total > 500_000:
+            r["down"], r["servidor"] = mbps, url.split("/")[2]
             break
-        erros.append(f"{url.split('/')[2]}: {cont[1] or 'sem dados'}")
+        erros.append(f"{url.split('/')[2]}: {erro or 'sem dados'}")
     if r["down"] is None:
         r["erro"] = "Download falhou (" + "; ".join(erros) + ")."
-    try:
-        dados = os.urandom(4_000_000)
-        t = time.time()
-        req = urllib.request.Request(UP_URL, data=dados, method="POST",
-                                     headers={"Content-Type": "application/octet-stream", **UA})
-        urllib.request.urlopen(req, timeout=40).read()
-        r["up"] = round(len(dados) * 8 / (time.time() - t) / 1e6, 1)
-    except Exception as e:
-        r["erro"] = (r["erro"] + " Upload falhou: " + str(e)[:60]).strip()
+    mbps, total, erro = _medir(_subir, (UP_URL,), JANELA_UP)
+    if mbps is not None and total > 200_000:
+        r["up"] = mbps
+    else:
+        r["erro"] = (r["erro"] + " Upload falhou: " + (erro or "sem dados")).strip()
     return r
+
+
+def _baixar_s(url, fim, cont, cl):
+    _baixar(url, fim, cont, cl)
+
+
+def gargalo(r, plano=0):
+    """Explica onde está o limite da velocidade medida: PC/Wi-Fi, roteador ou operadora. Função pura."""
+    if not r or r.get("down") is None:
+        return None
+    d, link, tipo = r["down"], r.get("link_rx"), r.get("link_tipo") or ""
+    wifi = "802.11" in tipo
+    linhas = [f"Medido neste computador, do PC até um servidor na internet ({r.get('servidor') or 'servidor de teste'}). O caminho passa pela placa de rede, pelo roteador e pela operadora: é a velocidade que você realmente recebe."]
+    nivel = "ok"
+    if link:
+        linhas.append(f"Placa de rede deste PC: {link} Mbps negociados com o roteador ({'Wi-Fi' if wifi else 'cabo'}). Esse é o teto do trecho PC até roteador.")
+    if r.get("ping_rot") is not None:
+        linhas.append(f"Ping até o roteador: {r['ping_rot']} ms" + (f". Até a internet: {r['ping']} ms." if r.get("ping") is not None else "."))
+    if link and plano and link < plano * 0.95:
+        nivel = "aviso"
+        linhas.append(f"Limite no PC: a placa negocia só {link} Mbps, abaixo do plano de {plano} Mbps. Neste computador a velocidade contratada nunca será atingida. " + ("Chegue mais perto do roteador, use a faixa de 5 GHz ou um cabo." if wifi else "Troque o cabo (use Cat5e ou Cat6) ou a porta do roteador."))
+    elif link and d >= link * (0.55 if wifi else 0.85):
+        nivel = "aviso"
+        linhas.append(f"Limite no PC: o teste chegou perto do máximo da ligação com o roteador ({d} de {link} Mbps). O gargalo é o Wi-Fi ou a placa, não a operadora.")
+    elif plano and d < plano * 0.7:
+        nivel = "aviso"
+        linhas.append(f"O PC aguentaria mais, mas o teste deu {d} Mbps ({round(100 * d / plano)}% do plano de {plano}). O limite está no roteador ou na operadora. Teste com o cabo direto no roteador para confirmar.")
+    else:
+        linhas.append("Nenhum gargalo aparente entre o PC e a internet.")
+    return {"nivel": nivel, "linhas": linhas}
 
 
 @resiliente
@@ -554,6 +670,13 @@ def acao(caminho, d):
         return {"ok": em_fundo("canais", escanear_canais)}
     if caminho == "/api/dns-teste":
         return {"ok": em_fundo("dns", testar_dns)}
+    if caminho == "/api/ping":
+        host = str(d.get("host", "")).strip().lower()
+        if host != "roteador" and not (HOST.match(host) and (re.search(r"[a-z]", host) or IP_RE.match(host))):
+            return {"erro": "endereço inválido"}
+        return {"ok": em_fundo("ping", fazer_ping, host, min(50, max(5, int(d.get("n", 20)))))}
+    if caminho == "/api/autoteste":
+        return {"ok": em_fundo("autoteste", autoteste)}
     if caminho == "/api/lixo-analisar":
         return {"ok": em_fundo("lixo", analisar_lixo)}
     if caminho == "/api/lixo-limpar":
@@ -756,11 +879,20 @@ def montar_alvos():
             del hist[n]
 
 
+_nome_con = {"t": 0, "v": ""}
+
+
 def dados_pc():
     """Nome do computador, IP e (se for Wi-Fi) nome da rede e força do sinal."""
-    pc = {"nome": socket.gethostname()[:40], "ip": info["ip"], "wifi": "", "sinal": None}
+    pc = {"nome": socket.gethostname()[:40], "ip": info["ip"], "wifi": "", "sinal": None, "conexao": "", "tipo": "", "gateway": info.get("gateway") or ""}
     if WIN:
         pc["wifi"], pc["sinal"] = ler_wifi(rodar(["netsh", "wlan", "show", "interfaces"], 5))
+        if time.time() - _nome_con["t"] > 60:
+            out = ps("try{$i=[int](Get-NetRoute -DestinationPrefix '0.0.0.0/0'|sort RouteMetric|select -First 1).InterfaceIndex;"
+                     "(Get-NetConnectionProfile -InterfaceIndex $i).Name}catch{}", 12).strip().splitlines()
+            _nome_con.update(t=time.time(), v=re.sub(r"[\x00-\x1f]", "", out[0])[:60] if out else "")
+        pc["conexao"] = _nome_con["v"]
+    pc["tipo"] = "Wi-Fi" if pc["wifi"] else "Cabo"
     return pc
 
 
@@ -2483,7 +2615,7 @@ def resumo_otim():
 
 
 # ---- manutenção: arquivos desnecessários, saúde do PC, programas de inicialização, consumo de dados ----------
-manut = {"lixo": None, "pc": None, "inicio": None}
+manut = {"lixo": None, "pc": None, "inicio": None, "auto": None}
 ARQ_DADOS = os.path.join(BASE, "dados_uso.json")
 uso_dados, dados_lock = {}, threading.Lock()
 
@@ -2750,7 +2882,7 @@ def resumo_dados(hoje=None):
 
 
 # ---- diagnóstico: nota da rede, disponibilidade, causa da lentidão, horários, apps, rota -------------
-diag = {"res": None, "horas": None, "apps": None, "rota": None}
+diag = {"res": None, "horas": None, "apps": None, "rota": None, "ping": None}
 _cache_ini = {"t": 0, "v": None}
 
 
@@ -2978,14 +3110,88 @@ def fazer_rota(host):
     log("otimizacao", f"Rota até {host}: {len(hops)} saltos.")
 
 
+def estat_ping(amostras):
+    """mín, média, máx, oscilação e perda de uma lista de tempos (None = sem resposta). Função pura."""
+    ok_ = [x for x in amostras if x is not None]
+    return {"enviados": len(amostras), "recebidos": len(ok_), "perda": round(100 * (len(amostras) - len(ok_)) / len(amostras), 1) if amostras else 0,
+            "min": min(ok_) if ok_ else None, "med": round(sum(ok_) / len(ok_), 1) if ok_ else None, "max": max(ok_) if ok_ else None, "jitter": jitter(amostras)}
+
+
+def fazer_ping(host, n=20):
+    destino = info.get("gateway") if host == "roteador" else host
+    if not destino:
+        diag["ping"] = {"host": host, "erro": "Não encontrei o roteador.", "amostras": [], "rodando": False, "quando": agora()}
+        return
+    amostras = []
+    for i in range(n):
+        amostras.append(ping(destino, 1000))
+        diag["ping"] = {"host": destino, "nome": host, "amostras": list(amostras), "total": n, "rodando": i < n - 1, "quando": agora(), "erro": "", **estat_ping(amostras)}
+        time.sleep(0.25)
+    log("otimizacao", f"Ping {destino}: média {diag['ping']['med']} ms, perda {diag['ping']['perda']}%.")
+
+
+def autoteste():
+    """Confere cada fonte de dados da Sentinela e diz o que está funcionando e o que não. ok: True/False/None (só informação)."""
+    it = []
+    add = lambda nome, ok_, det: it.append({"nome": nome, "ok": ok_, "detalhe": det})
+    gw = info.get("gateway")
+    r1 = ping(gw, 1000) if gw else None
+    add("Roteador encontrado e respondendo", r1 is not None, f"{gw}: {r1} ms" if r1 is not None else ("Roteador não encontrado." if not gw else f"{gw} não respondeu."))
+    pe = [ping("8.8.8.8", 1500), ping("1.1.1.1", 1500)]
+    add("Internet respondendo (ping)", any(x is not None for x in pe), "Google: %s ms · Cloudflare: %s ms" % tuple("sem resposta" if x is None else x for x in pe))
+    dn = consulta_dns("1.1.1.1", "google.com", 3)
+    add("Consulta de DNS direta", dn is not None, f"{dn} ms" if dn is not None else "Sem resposta. O teste de DNS não vai funcionar.")
+    try:
+        socket.gethostbyname("google.com")
+        add("DNS do sistema resolve nomes", True, "Ok.")
+    except OSError as e:
+        add("DNS do sistema resolve nomes", False, str(e)[:60])
+    try:
+        rq = urllib.request.Request(FONTES_DOWN[0], headers={"Range": "bytes=0-999", **UA})
+        with urllib.request.urlopen(rq, timeout=8) as f:
+            f.read(1000)
+        add("Servidor do teste de velocidade alcançável", True, FONTES_DOWN[0].split("/")[2])
+    except Exception as e:
+        add("Servidor do teste de velocidade alcançável", False, str(e)[:70])
+    if WIN:
+        add("PowerShell funcionando", "OK" in ps("'OK'", 10), "Usado em segurança, DNS, limpeza e saúde do PC.")
+        lk = link_pc()
+        add("Placa de rede lida", bool(lk.get("rx")), f"{lk.get('nome')}: {lk.get('rx')} Mbps" if lk.get("rx") else "Não consegui ler a velocidade da placa.")
+        wifi, sinal = ler_wifi(rodar(["netsh", "wlan", "show", "interfaces"], 5))
+        add("Dados do Wi-Fi", True if wifi else None, f"{wifi}, sinal {sinal}%" if wifi else "Conexão por cabo: não há Wi-Fi para ler (normal).")
+        add("Firewall e antivírus consultados", "True" in ps("try{(Get-NetFirewallProfile|measure).Count -gt 0}catch{'x'}", 12) or "true" in ps("try{(Get-MpComputerStatus).AMServiceEnabled}catch{'x'}", 12).lower(), "Lidos na aba Segurança.")
+        try:
+            adm = bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:
+            adm = None
+        add("Executando como administrador", None, "Sim." if adm else "Não. Está certo: só a troca automática de DNS e algumas limpezas pedem administrador, e o Windows pergunta na hora.")
+    else:
+        add("Funções do Windows", None, "Fora do Windows, as leituras do sistema não existem.")
+    try:
+        os.makedirs(BASE, exist_ok=True)
+        pt = os.path.join(BASE, ".teste")
+        open(pt, "w").write("ok")
+        os.remove(pt)
+        add("Pasta de dados gravável", True, BASE)
+    except OSError as e:
+        add("Pasta de dados gravável", False, str(e)[:60])
+    man = baixar_manifesto()
+    add("Servidor de atualizações alcançável", bool(man and man.get("versao")), f"Última versão publicada: {man['versao']}." if man and man.get("versao") else "Não consegui ler o endereço de atualizações (veja Configurações).")
+    falhas = [x for x in it if x["ok"] is False]
+    manut["auto"] = {"quando": agora(), "itens": it, "resumo": "Tudo funcionando." if not falhas else f"{len(falhas)} item(ns) com problema."}
+
+
 def montar_diag():
     c, disp_ = contexto_diag()
-    return {"nota": nota_rede(c), "disp": disp_, "res": diag["res"], "horas": diag["horas"], "apps": diag["apps"], "rota": diag["rota"]}
+    return {"nota": nota_rede(c), "disp": disp_, "res": diag["res"], "horas": diag["horas"], "apps": diag["apps"], "rota": diag["rota"], "ping": diag.get("ping"), "auto": manut.get("auto")}
 
 
 def estado():
     dg = montar_diag()  # fora do lock: usa o mesmo lock por dentro
     dados_res = resumo_dados()
+    with lock:
+        ult_vel = dict(vel[-1]) if vel else None
+    ana_vel = gargalo(ult_vel, conf('plano'))
     with lock:
         alv = []
         for n, h in hist.items():
@@ -2996,7 +3202,7 @@ def estado():
                         "perda": round(100 * (len(h) - len(v)) / len(h)) if h else 0})
         return {"info": dict(info), "alvos": alv, "disp": {m: dict(d) for m, d in disp.items()},
                 "quedas": [dict(q) for q in quedas[-50:]][::-1],
-                "vel": {"lista": list(vel)[::-1], "rodando": vel_estado["rodando"], "erro": vel_estado["erro"]},
+                "vel": {"analise": ana_vel, "link": _link["v"], "lista": list(vel)[::-1], "rodando": vel_estado["rodando"], "erro": vel_estado["erro"]},
                 "tg": bool(cfg.get("tg_token") and cfg.get("tg_chat")),
                 "eventos": eventos[-200:][::-1], "ajustes": {k: conf(k) for k in PADRAO},
                 "versao": VERSAO, "atualizacao": dict(atualiz), "seguranca": dict(seg), "otim": resumo_otim(),
@@ -3225,7 +3431,15 @@ ol{padding-left:20px;margin:12px 0;max-width:64ch;color:var(--mut)}
 <h2>Caminho até um site (rota)</h2><div class="card"><div class="mut" style="max-width:72ch">Mostra por quais pontos a conexão passa até chegar ao site e quanto cada um demora. O primeiro é o seu roteador; se o tempo salta logo depois, o atraso está na operadora.</div>
 <div class="row" style="margin:12px 0"><input id="dgHost" placeholder="ex.: google.com" value="google.com" aria-label="Site para testar" style="max-width:260px"></div>
 <div class="tw" id="dgRotaT" hidden><table><thead><tr><th>Salto</th><th>Endereço</th><th>Tempo</th></tr></thead><tbody id="dgRota"></tbody></table></div><div class="mut" id="dgRotaTxt" style="margin-top:8px"></div>
-<div class="acts" style="margin-top:12px"><button class="btn sec" id="dgRotaBtn">Traçar rota</button></div></div></section>
+<div class="acts" style="margin-top:12px"><button class="btn sec" id="dgRotaBtn">Traçar rota</button></div></div>
+<h2>Teste de ping</h2><div class="card"><div class="mut" style="max-width:72ch">Envia 20 pings e mostra mínimo, média, máximo, oscilação e perda. Escolha "Roteador" para medir só o trecho entre este computador e o roteador (placa de rede e Wi-Fi), ou um site para medir até a internet.</div>
+<div class="row" style="margin:12px 0"><select id="pgAlvo" aria-label="Destino do ping"><option value="roteador">Roteador</option><option value="8.8.8.8">Google (8.8.8.8)</option><option value="1.1.1.1">Cloudflare (1.1.1.1)</option><option value="google.com">google.com</option><option value="outro">Outro…</option></select><input id="pgHost" placeholder="ex.: uol.com.br" aria-label="Outro destino" style="max-width:220px" hidden></div>
+<div class="stats" id="pgStats" hidden><div><b id="pgMin">-</b><span>mínimo</span></div><div><b id="pgMed">-</b><span>média</span></div><div><b id="pgMax">-</b><span>máximo</span></div><div><b id="pgJit">-</b><span>oscilação</span></div><div><b id="pgPerda">-</b><span>perda</span></div></div>
+<canvas class="strip" id="pgStrip" style="margin-top:12px" hidden></canvas><div class="mut" id="pgTxt" style="margin-top:8px"></div>
+<div class="acts" style="margin-top:12px"><button class="btn sec" id="pgBtn">Testar ping</button></div></div>
+<h2>A Sentinela está medindo certo?</h2><div class="card"><div class="mut" style="max-width:72ch">Confere cada fonte de dados (roteador, internet, DNS, servidor de velocidade, leituras do Windows, atualizações) e mostra o que está funcionando e o que não. Assim você sabe de onde vem cada número.</div>
+<div id="auLista" style="margin-top:12px;display:grid;gap:6px"></div><div class="mut" id="auTxt" style="margin-top:8px;font-weight:600"></div>
+<div class="acts" style="margin-top:12px"><button class="btn" id="auBtn">Verificar tudo</button></div></div></section>
 <section id="aparelhos" hidden><div class="aviso" id="aviso" hidden></div><h2 style="margin-top:0">Aparelhos conectados</h2><div class="mut" id="dinfo" style="margin-bottom:12px"></div>
 <div class="row" style="margin-bottom:14px"><input id="dBusca" type="search" autocomplete="off" placeholder="Buscar por nome, IP, fabricante ou tipo" aria-label="Buscar aparelho"><select id="dFiltro" aria-label="Filtrar aparelhos"><option value="">Todos</option><option value="online">Só online</option><option value="novo">Só novos</option></select><button class="btn sec" id="btnReid">Identificar de novo</button><button class="btn sec" id="btnRot">Abrir painel do roteador</button></div><div class="grid" id="lista"></div></section>
 <section id="seguranca" hidden><h2 style="margin-top:0">Segurança da rede</h2>
@@ -3289,6 +3503,11 @@ ol{padding-left:20px;margin:12px 0;max-width:64ch;color:var(--mut)}
 <div class="grid"><div class="card"><div class="n">Download</div><div class="v" id="vD">-</div><div class="mut" id="vData"></div></div>
 <div class="card"><div class="n">Upload</div><div class="v" id="vU">-</div></div>
 <div class="card"><button class="btn" id="vBtn">Testar agora</button><div class="mut" style="margin-top:8px" id="vNota"></div><div id="vErro" style="color:var(--bad);font-size:13px;margin-top:6px"></div></div></div>
+<div class="grid" style="margin-top:14px"><div class="card"><div class="n">Ping até a internet</div><div class="v" id="vPing">-</div><div class="mut">medido neste PC até 1.1.1.1</div></div>
+<div class="card"><div class="n">Ping até o roteador</div><div class="v" id="vPingR">-</div><div class="mut">medido neste PC até o seu roteador</div></div>
+<div class="card"><div class="n">Oscilação (jitter)</div><div class="v" id="vJit">-</div><div class="mut">variação entre um ping e outro</div></div>
+<div class="card"><div class="n">Placa de rede deste PC</div><div class="v" id="vLink">-</div><div class="mut" id="vLinkT"></div></div></div>
+<div class="card" style="margin-top:14px"><div class="n">De onde vêm esses números</div><div id="vAna" style="margin-top:8px;display:grid;gap:6px"></div></div>
 <div class="card" style="margin-top:14px"><div class="leg"><span><i style="background:var(--ac)"></i>Download (Mbps)</span><span><i style="background:var(--info)"></i>Upload (Mbps)</span></div><canvas class="vel" id="velGraf" role="img" aria-label="Histórico dos testes de velocidade"></canvas><div class="mut" id="velVazio"></div><div class="axis"><span id="vAxL"></span><span id="vAxR"></span></div></div>
 <div class="tw"><table><thead><tr><th>Quando</th><th>Download (Mbps)</th><th>Upload (Mbps)</th><th>Observação</th></tr></thead><tbody id="vLista"></tbody></table></div>
 <h2>Quedas de conexão</h2><div class="mut">Uma queda é registrada quando o roteador ou a internet ficam sem resposta por alguns segundos.</div>
@@ -3380,7 +3599,7 @@ function cabecalho(){const[nv,t,s]=veredito(D.alvos);$('#verMarca').textContent=
 const c=[css('--ac'),css('--warn'),css('--bad'),css('--mut')][nv];$('#lvl').style.background=c;$('#pillDot').style.background=c;document.title=t+' · Sentinela';favicon(c);
 const m=D.alvos.find(x=>x.nome==='Roteador')||D.alvos[0];$('#pillT').textContent=nv===3?'Medindo…':(nv===0?'Conectado':nv===1?'Instável':'Sem conexão')+(m&&m.atual!=null?' · '+m.atual+' ms':'');
 const nov=Object.values(D.disp).filter(v=>v.novo).length,nb=$('#nNovo');nb.hidden=!nov;nb.textContent=nov;
-$('#redeNome').textContent=D.rede.nome?'Rede: '+D.rede.nome:'Sem rede';
+{const pc=D.info.pc||{},nm=pc.wifi||pc.conexao||D.rede.nome;$('#redeNome').textContent=nm?'Rede: '+nm+(pc.tipo?' ('+pc.tipo+')':''):'Sem rede'}
 const av=$('#redeAv');av.hidden=!(D.rede.id&&D.rede.privada&&!D.rede.varrer);if(!av.hidden)$('#redeAvT').textContent='Rede nova: '+D.rede.nome+'. Estou só medindo a conexão. Procurar aparelhos aqui só é correto se a rede é sua ou se quem a administra permitiu.';
 const ns=D.seguranca.itens.filter(x=>x.nivel==='ruim'||x.nivel==='aviso').length,sb=$('#nSeg');sb.hidden=!ns;sb.textContent=ns;
 const up=D.atualizacao;$('#upd').hidden=!up.nova;if(up.nova)$('#updT').textContent='Versão '+up.nova+' disponível (você tem a '+D.versao+'). '+(up.notas||'')+(up.erro?' Não instalada: '+up.erro+'.':'');$('#updBtn').hidden=!up.nova;
@@ -3390,7 +3609,7 @@ function geral(){const a=D.alvos,m=a.find(x=>x.nome==='Roteador')||a[0];
 if(m){trace($('#trace'),m.pontos);$('#trace').setAttribute('aria-label','Latência até '+m.nome+': '+(m.atual===null?'sem resposta':m.atual+' ms agora'));
 const min=Math.round(m.pontos.length*D.ajustes.int_ping/60);$('#axL').textContent=min>=1?'há '+min+' min':'';
 $('#sA').textContent=m.atual===null?'Sem resposta':m.atual+' ms';$('#sM').textContent=(m.media??'-')+' ms';$('#sP').textContent=(m.max??'-')+' ms';$('#sL').textContent=m.perda+'%'}
-const gr=$('#gResumo');gr.textContent='';if(D.diag){const n=D.diag.nota,dp=D.diag.disp,c1=el('div','card'),c2=el('div','card'),v1=el('div','v',n.nota==null?'-':String(n.nota)),v2=el('div','v',dp.h24.pct+'%');v1.style.color=css(n.nota>=70?'--ac':n.nota>=50?'--warn':'--bad');v2.style.color=css(dp.h24.pct>=99?'--ac':dp.h24.pct>=95?'--warn':'--bad');
+const gr=$('#gResumo');gr.textContent='';{const pc=D.info.pc||{},c0=el('div','card'),v0=el('div','v',pc.wifi||pc.conexao||D.rede.nome||'Sem rede');v0.style.fontSize='24px';c0.append(el('span','n','Rede em uso'),v0,el('div','mut',(pc.tipo==='Wi-Fi'?'Wi-Fi':'Cabo de rede')+(pc.ip?' · seu IP '+pc.ip:'')+(pc.gateway?' · roteador '+pc.gateway:'')));gr.append(c0)}if(D.diag){const n=D.diag.nota,dp=D.diag.disp,c1=el('div','card'),c2=el('div','card'),v1=el('div','v',n.nota==null?'-':String(n.nota)),v2=el('div','v',dp.h24.pct+'%');v1.style.color=css(n.nota>=70?'--ac':n.nota>=50?'--warn':'--bad');v2.style.color=css(dp.h24.pct>=99?'--ac':dp.h24.pct>=95?'--warn':'--bad');
 c1.append(el('span','n','Saúde da rede'),v1,el('div','mut',n.texto||'Medindo…'));c2.append(el('span','n','Online nas últimas 24 h'),v2,el('div','mut',dp.h24.quedas+' queda(s) · '+dp.d7.pct+'% em 7 dias'));[c1,c2].forEach(c=>{c.style.cursor='pointer';c.onclick=()=>{aba='diag';mostrar()}});gr.append(c1,c2)}
 const tr=D.otim.trafego;$('#sT').textContent=tr?tr.baixa+' ↓ '+tr.envia+' ↑':'-';
 const pc=D.info.pc||{},pi=$('#pcInfo');pi.textContent='';pi.append(icone('pc'));const inf=el('div','info');inf.append(el('div','n',pc.nome||'Este computador'));
@@ -3407,7 +3626,15 @@ $('#dgHorasTxt').textContent=g.horas.melhor==null?'Ainda sem dados suficientes: 
 const AT=$('#dgApps');AT.textContent='';$('#dgAppsT').hidden=!g.apps;if(g.apps)(g.apps.lista.length?g.apps.lista:[{nome:'Nenhum programa com conexão aberta agora.',conexoes:''}]).forEach(x=>linha(AT,[x.nome,x.conexoes]));
 const RT=$('#dgRota');RT.textContent='';const r=g.rota;$('#dgRotaT').hidden=!(r&&r.hops.length);$('#dgRotaTxt').textContent=r?(r.erro||('Rota até '+r.host+': '+r.hops.length+' saltos. '+rotaDica(r.hops))):(rodando('rota')?'Traçando… leva até um minuto.':'');
 if(r)r.hops.forEach(x=>linha(RT,[x.n+(x.n===1?' (roteador)':''),x.ip||'sem resposta',x.ms==null?'-':x.ms+' ms']));
-botao($('#dgHorasBtn'),'horas','Atualizar','Calculando…');botao($('#dgAppsBtn'),'apps','Ver agora','Lendo…');botao($('#dgRotaBtn'),'rota','Traçar rota','Traçando…')}
+pingUI(g);autoUI(g);botao($('#dgHorasBtn'),'horas','Atualizar','Calculando…');botao($('#dgAppsBtn'),'apps','Ver agora','Lendo…');botao($('#dgRotaBtn'),'rota','Traçar rota','Traçando…')}
+function pingUI(g){const p=g.ping,S=$('#pgStats'),C=$('#pgStrip');botao($('#pgBtn'),'ping','Testar ping','Testando…');S.hidden=C.hidden=!p||!!p.erro||!(p.amostras&&p.amostras.length);
+if(!p){$('#pgTxt').textContent=rodando('ping')?'Testando…':'';return}
+if(p.erro){$('#pgTxt').textContent=p.erro;return}
+const f=x=>x==null?'-':x+' ms';$('#pgMin').textContent=f(p.min);$('#pgMed').textContent=f(p.med);$('#pgMax').textContent=f(p.max);$('#pgJit').textContent=f(p.jitter);$('#pgPerda').textContent=p.perda+'%';
+$('#pgTxt').textContent=(p.rodando?'Testando… '+p.enviados+' de '+p.total+'. ':'Pronto. ')+'Destino: '+p.host+'. '+(p.med==null?'Sem resposta.':p.med<=20?'Resposta ótima.':p.med<=60?'Resposta boa.':p.med<=120?'Resposta regular.':'Resposta lenta.');if(!C.hidden)batidas(C,p.amostras)}
+function autoUI(g){const a=g.auto,L=$('#auLista');L.textContent='';botao($('#auBtn'),'autoteste','Verificar tudo','Verificando…');
+if(!a){$('#auTxt').textContent=rodando('autoteste')?'Verificando…':'';return}
+a.itens.forEach(x=>{const d=el('div','spread'),l=el('span','',(x.ok===true?'✓ ':x.ok===false?'✗ ':'• ')+x.nome),r=el('span','mut',x.detalhe);l.style.color=css(x.ok===true?'--ac':x.ok===false?'--bad':'--mut');d.append(l,r);L.append(d)});$('#auTxt').textContent=a.resumo+' (verificado às '+a.quando.slice(11,16)+')'}
 function rotaDica(h){let m=0,i=-1;for(let k=1;k<h.length;k++){const a=h[k].ms,b=h[k-1].ms;if(a!=null&&b!=null&&a-b>m){m=a-b;i=k}}return m>=40?'Maior salto: +'+m+' ms no ponto '+h[i].n+'.':'Nenhum salto grande.'}
 function abrirDiag(){if(!D.diag.horas&&!rodando('horas'))post('/api/horas');if(!D.diag.res)post('/api/diag-rodar').then(ciclo)}
 const fmtB=n=>n>=1073741824?(n/1073741824).toFixed(1)+' GB':n>=1048576?Math.round(n/1048576)+' MB':n>=1024?Math.round(n/1024)+' KB':n+' B';
@@ -3471,9 +3698,10 @@ $('#btnRot').onclick=()=>post('/api/abrir-roteador').then(r=>aviso(r.ok?'Abrindo
 const ONDE={roteador:'Wi-Fi ou roteador',internet:'Internet (operadora)'};
 function dur(a,b){const t=Math.max(0,Math.round(((b?new Date(b.replace(' ','T')):new Date())-new Date(a.replace(' ','T')))/1000));return t<60?t+' s':t<3600?Math.round(t/60)+' min':Math.floor(t/3600)+' h '+Math.round(t%3600/60)+' min'}
 function linha(tb,cols){const tr=el('tr');cols.forEach(x=>tr.append(el('td','',String(x))));tb.append(tr)}
-function historico(){const v=D.vel,u=v.lista[0],A=D.ajustes;$('#vD').textContent=u&&u.down!=null?u.down+' Mbps':'-';$('#vU').textContent=u&&u.up!=null?u.up+' Mbps':'-';$('#vData').textContent=u?u.data.slice(5,16):'Nenhum teste ainda';
+function historico(){const v=D.vel,u=v.lista[0],A=D.ajustes;$('#vPing').textContent=u&&u.ping!=null?u.ping+' ms':'-';$('#vPingR').textContent=u&&u.ping_rot!=null?u.ping_rot+' ms':'-';$('#vJit').textContent=u&&u.jitter!=null?u.jitter+' ms':'-';const lk=v.link||{};$('#vLink').textContent=u&&u.link_rx?u.link_rx+' Mbps':lk.rx?lk.rx+' Mbps':'-';$('#vLinkT').textContent=(u&&u.link_nome)||lk.nome?((u&&u.link_nome)||lk.nome)+' (negociado com o roteador)':'Aparece depois do primeiro teste';
+const VA=$('#vAna');VA.textContent='';if(v.analise){v.analise.linhas.forEach(x=>VA.append(el('div','mut',x)))}else VA.append(el('div','mut','Faça um teste de velocidade para ver a análise.'));$('#vD').textContent=u&&u.down!=null?u.down+' Mbps':'-';$('#vU').textContent=u&&u.up!=null?u.up+' Mbps':'-';$('#vData').textContent=u?u.data.slice(5,16):'Nenhum teste ainda';
 const bt=$('#vBtn');bt.disabled=v.rodando;bt.textContent=v.rodando?'Testando… (leva uns 20 s)':'Testar agora';
-$('#vNota').textContent=(A.vel_on?'Teste automático a cada '+A.vel_min+' min (mude em Configurações).':'Teste automático desligado (ligue em Configurações).')+' Cada teste usa até cerca de 90 MB. É uma estimativa.';$('#vErro').textContent=v.erro?'Último teste: '+v.erro:'';
+$('#vNota').textContent=(A.vel_on?'Teste automático a cada '+A.vel_min+' min (mude em Configurações).':'Teste automático desligado (ligue em Configurações).')+' Cada teste usa de 30 a 210 MB, conforme a velocidade. Resultado em Mbps (megabits por segundo).';$('#vErro').textContent=v.erro?'Último teste: '+v.erro:'';
 $('#velVazio').textContent=v.lista.length?'':'Quando houver testes, o gráfico aparece aqui.';grafVel($('#velGraf'),v.lista);const L2=v.lista.slice(0,24);$('#vAxL').textContent=L2.length>1?L2[L2.length-1].data.slice(5,16):'';$('#vAxR').textContent=L2.length?L2[0].data.slice(5,16):'';
 const L=$('#vLista');L.textContent='';v.lista.slice(0,12).forEach(r=>linha(L,[r.data.slice(5,16),r.down??'-',r.up??'-',r.erro||'']));
 const Q=$('#qLista');Q.textContent='';if(!D.quedas.length){const tr=el('tr'),td=el('td','vazio','Nenhuma queda registrada.');td.colSpan=4;tr.append(td);Q.append(tr)}
@@ -3554,6 +3782,9 @@ $('#lxLimpar').onclick=()=>{const b=$('#lxLimpar');if(!lxConf){lxConf=setTimeout
 post('/api/lixo-limpar',{ids:Object.keys(lxSel).filter(k=>lxSel[k])}).then(r=>{aviso(r.erro||(r.ok?'Limpando…':'Já está em andamento.'));setTimeout(ciclo,1000);setTimeout(ciclo,4000)})};
 $('#pcBtn').onclick=()=>post('/api/pc-saude').then(()=>setTimeout(ciclo,1500));
 $('#inBtn').onclick=()=>post('/api/inicio-listar').then(()=>setTimeout(ciclo,1500));
+$('#pgAlvo').onchange=()=>{$('#pgHost').hidden=$('#pgAlvo').value!=='outro'};
+$('#pgBtn').onclick=()=>{const v=$('#pgAlvo').value==='outro'?$('#pgHost').value.trim():$('#pgAlvo').value;post('/api/ping',{host:v,n:20}).then(r=>{if(r.erro)aviso('Digite um destino válido, como google.com.');setTimeout(ciclo,500)})};
+$('#auBtn').onclick=()=>post('/api/autoteste').then(()=>setTimeout(ciclo,800));
 $('#dgRodar').onclick=()=>post('/api/diag-rodar').then(()=>{ciclo();aviso('Diagnóstico feito.')});
 $('#dgHorasBtn').onclick=()=>post('/api/horas').then(ciclo);
 $('#dgAppsBtn').onclick=()=>post('/api/apps').then(ciclo);

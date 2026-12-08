@@ -1,18 +1,18 @@
 {
-  "versao": "6.7",
-  "notas": "Limpeza de arquivos, saude do computador, programas de inicializacao e consumo de dados.",
+  "versao": "6.8",
+  "notas": "Ping, teste de velocidade mais fiel com origem dos dados, nome da rede em uso e autoteste.",
   "arquivos": [
     {
       "nome": "painel_rede.py",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/painel_rede.py",
-      "sha256": "09cec86b0bbba85a1291d4f731183662ecd7cbc9ae0792aef07ac8b0db88bc6f",
-      "assinatura": "68842b93179f6d25cbaf630b413702ba0718c4bc12d09b30897d8566d0cf45853ad0b68c2ad44f355b3ca70c2952cdb92381468682a2b2717563c0668789af03"
+      "sha256": "1cc08092bc0fd0f4f4ec6d15d3a2cf93a99da09db6b9845fce4bcf95c6d48ac0",
+      "assinatura": "2e58e1a821238e1ff2dcac0a61a2d6f364694de61cd3a89a057c92b5a840cb45c04c86f8de316dbdccaedadbab843ab2ad316b3d5be9eef603c38ce3dffbeb01"
     },
     {
       "nome": "fabricantes.bin",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/fabricantes.bin",
       "sha256": "acc8b9048c7ed14e4b44dee5fe1a704598c6b55607eda7ea8fead4ba3d363b9d",
-      "assinatura": "73eea58d104415ce6c74a20b9de6e197264dab031b1db700c5dd6bee6ced977d1f5525f0d6ccfdc4029bf5a1bf367014c5444f2707bdea620c2e89355f272e05"
+      "assinatura": "dd5f89b89a25933a16709de787724acad471877dd5423c3867e04c1c11a8b88a24371addfb9b0fbb033784490eb7035eae1e8793d7ce7e00274b3b2d4a788305"
     }
   ]
 }
