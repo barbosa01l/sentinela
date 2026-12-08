@@ -1,18 +1,18 @@
 {
-  "versao": "8.2",
-  "notas": "Aparelhos: confiáveis e modo inventário, grupos, aviso quando sumir, linha do tempo, exportar e imprimir, uso de internet do computador. Segurança: verificação em dois passos, saída por inatividade opcional, checagem do Windows. Correção da tela de entrada.",
+  "versao": "8.3",
+  "notas": "Copiar contas entre computadores (exportar e importar em Administração e na tela de entrada de uma Sentinela nova).",
   "arquivos": [
     {
       "nome": "painel_rede.py",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/painel_rede.py",
-      "sha256": "5438e3f1c35a862cde3803a74996c3b6f451602c243acf789f1027add90fa4c0",
-      "assinatura": "ba1c9516c96ce9614e08cca221624d2be704df908a0e8448882ea6730a9b83261d68d229d67e0df9702b42bf3c53a2c4791dd4c94a17e7a2ad89d21e1f729605"
+      "sha256": "5ccca348e270a2b32a8e5f791b31beeea02b65497493ffd747baa048345d839d",
+      "assinatura": "77b1e90c552a9eab934ae65741ffdabb858c2a8f900c1b3f3897440fb79fd401a036acad96e04347417eebeb24142378c3540da511bf5787ba7d7333ad0e4604"
     },
     {
       "nome": "fabricantes.bin",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/fabricantes.bin",
       "sha256": "acc8b9048c7ed14e4b44dee5fe1a704598c6b55607eda7ea8fead4ba3d363b9d",
-      "assinatura": "86dc938c7fa043999a60d45e633ba41b93b6684bf6668cbde0d65896bdb27193c27b858c1fe82d90d1403548293afcea2b7e1f0064171c361e0cefaeca765d0b"
+      "assinatura": "d47fa7eb8e4849da860d6ea077109b776900b1147e4bc33deb64f6de1435278476bb0e2b20c8908e812d09092c6cd6d9270b4adb7bb2e572602992b1f2acc302"
     }
   ]
 }

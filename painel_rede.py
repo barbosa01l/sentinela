@@ -16,7 +16,7 @@ try:
 except ImportError:
     winsound = None
 
-VERSAO = "8.2"
+VERSAO = "8.3"
 NOME = "Sentinela"
 INTERVALO_PING = 3      # segundos entre medições
 INTERVALO_SCAN = 60     # segundos entre varreduras de aparelhos
@@ -4682,7 +4682,7 @@ NOME_USU = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,31}$")
 PAPEIS = {"admin": "Administrador", "leitura": "Só visualizar"}
 SO_LEITURA_OK = {"/api/sair", "/api/painel-trocar", "/api/tema", "/api/atividade", "/api/totp-iniciar", "/api/totp-ativar", "/api/totp-desativar"}
 ROTAS_USU = {"/api/usuario-criar", "/api/usuario-remover", "/api/usuario-papel", "/api/usuario-senha", "/api/recuperacao-nova",
-              "/api/sessoes-encerrar", "/api/bloqueio-liberar", "/api/usuario-totp-zerar", "/api/ocioso"}
+              "/api/sessoes-encerrar", "/api/bloqueio-liberar", "/api/usuario-totp-zerar", "/api/ocioso", "/api/contas-exportar", "/api/contas-importar"}
 ALFA_CHAVE = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 sessoes = {}                 # token -> {"ini", "usuario", "papel", "trocar"}; só na memória
 sen_lock = threading.Lock()
@@ -4884,23 +4884,30 @@ def novo_usuario(nome, senha, papel, por, trocar=False):
             "criado": agora(), "ultimo": "", "trocar": bool(trocar), "por": por[:32]}
 
 
+def conta_valida(u):
+    """Conta limpa e conferida, ou None se vier estragada ou com valores absurdos. Função pura."""
+    try:
+        nome = str(u["nome"])
+        if not NOME_USU.match(nome) or u.get("papel") not in PAPEIS:
+            return None
+        bytes.fromhex(str(u["sal"])); bytes.fromhex(str(u["hash"])); it = int(u["it"])
+        if not 1000 <= it <= 5_000_000 or not 16 <= len(str(u["sal"])) <= 128 or not 32 <= len(str(u["hash"])) <= 128:
+            return None
+    except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+        return None
+    return {"nome": nome, "papel": u["papel"], "sal": str(u["sal"]), "hash": str(u["hash"]), "it": it, "criado": str(u.get("criado", ""))[:19],
+            "ultimo": str(u.get("ultimo", ""))[:19], "trocar": bool(u.get("trocar")), "por": str(u.get("por", ""))[:32], "totp": str(u.get("totp", ""))[:300]}
+
+
 def ler_usuarios():
     """Contas válidas do arquivo (ignora linhas estragadas ou com valores absurdos)."""
     d = ler_json(ARQ_USU, {})
     out, vistos = [], set()
     for u in d.get("usuarios", []) if isinstance(d.get("usuarios"), list) else []:
-        try:
-            nome = str(u["nome"])
-            if not NOME_USU.match(nome) or u.get("papel") not in PAPEIS or nome.lower() in vistos:
-                continue
-            bytes.fromhex(str(u["sal"])); bytes.fromhex(str(u["hash"])); it = int(u["it"])
-            if not 1000 <= it <= 5_000_000:
-                continue
-        except (KeyError, ValueError, TypeError, AttributeError):
-            continue
-        vistos.add(nome.lower())
-        out.append({"nome": nome, "papel": u["papel"], "sal": str(u["sal"]), "hash": str(u["hash"]), "it": it, "criado": str(u.get("criado", ""))[:19],
-                    "ultimo": str(u.get("ultimo", ""))[:19], "trocar": bool(u.get("trocar")), "por": str(u.get("por", ""))[:32], "totp": str(u.get("totp", ""))[:300]})
+        c = conta_valida(u) if isinstance(u, dict) else None
+        if c and c["nome"].lower() not in vistos:
+            vistos.add(c["nome"].lower())
+            out.append(c)
     return out
 
 
@@ -4936,6 +4943,71 @@ def chave_confere(chave, rec):
     if not rec or len(c) != 25 or any(x not in ALFA_CHAVE for x in c):
         return False
     return secrets.compare_digest(derivar_senha(c, bytes.fromhex(rec["sal"]), rec["it"]), bytes.fromhex(rec["hash"]))
+
+
+FORMATO_CONTAS = "sentinela-contas"
+
+
+def selo_contas(lista):
+    return hashlib.sha256(json.dumps(lista, sort_keys=True, ensure_ascii=True).encode()).hexdigest()
+
+
+def montar_arquivo_contas():
+    """Arquivo para levar as contas a outro computador: nome, tipo e a senha já embaralhada (ninguém lê a senha). Não leva a verificação em dois passos."""
+    us = [{k: u[k] for k in ("nome", "papel", "sal", "it", "hash", "criado", "por")} for u in ler_usuarios()]
+    return {"formato": FORMATO_CONTAS, "v": 1, "criado": agora(), "de": socket.gethostname()[:40], "selo": selo_contas(us), "usuarios": us, "recup": ler_recup()}
+
+
+def ler_contas_arquivo(obj):
+    """(contas, chave_de_recuperação, erro). Confere formato, selo (arquivo alterado ou cortado) e cada conta. Função pura."""
+    if not isinstance(obj, dict) or obj.get("formato") != FORMATO_CONTAS or obj.get("v") != 1:
+        return [], None, "Este arquivo não é um arquivo de contas da Sentinela."
+    bruto = obj.get("usuarios")
+    if not isinstance(bruto, list) or not bruto or len(bruto) > 50:
+        return [], None, "O arquivo não tem contas, ou tem mais de 50."
+    try:
+        if selo_contas(bruto) != obj.get("selo"):
+            return [], None, "O arquivo está corrompido ou foi alterado. Gere outro no computador de origem."
+    except (TypeError, ValueError):
+        return [], None, "Arquivo inválido."
+    lista, vistos = [], set()
+    for u in bruto:
+        c = conta_valida(u) if isinstance(u, dict) else None
+        if not c:
+            return [], None, "O arquivo tem uma conta inválida. Gere outro no computador de origem."
+        if c["nome"].lower() in vistos:
+            return [], None, "O arquivo tem nomes de usuário repetidos."
+        vistos.add(c["nome"].lower())
+        c.update(ultimo="", trocar=False, totp="")
+        lista.append(c)
+    rec = obj.get("recup")
+    try:
+        bytes.fromhex(str(rec["sal"])); bytes.fromhex(str(rec["hash"])); rec = {"sal": str(rec["sal"]), "hash": str(rec["hash"]), "it": int(rec["it"])}
+    except (KeyError, ValueError, TypeError):
+        rec = None
+    return lista, rec, ""
+
+
+def importar_contas(obj, inicial=False):
+    """Soma ao painel as contas do arquivo que ainda não existem aqui (não mexe nas que já existem). 'inicial' = painel novo, sem nenhum usuário."""
+    lista, rec, erro = ler_contas_arquivo(obj)
+    if erro:
+        return {"erro": erro}
+    with sen_lock:
+        atuais = ler_usuarios()
+        if inicial and (atuais or modo_acesso() != "criar"):
+            return {"erro": "Este painel já tem usuários. Entre e importe pela página Administração."}
+        nomes = {u["nome"].lower() for u in atuais}
+        novos = [u for u in lista if u["nome"].lower() not in nomes]
+        if len(atuais) + len(novos) > 50:
+            return {"erro": "Passaria do limite de 50 usuários."}
+        if not atuais and not any(u["papel"] == "admin" for u in novos):
+            return {"erro": "O arquivo não tem nenhum administrador."}
+        gravar_usuarios(atuais + novos, None if ler_recup() else rec)
+    log("seguranca", f"Contas importadas de outro computador: {len(novos)} nova(s), {len(lista) - len(novos)} já existia(m).")
+    if novos:
+        avisar(f"{len(novos)} conta(s) foram importadas de outro computador para o painel da Sentinela.", "seguranca")
+    return {"ok": True, "novos": len(novos), "ja_existiam": len(lista) - len(novos)}
 
 
 def migrar_senha_antiga():
@@ -5181,6 +5253,13 @@ def gerir_usuarios(caminho, d, sess):
             gravar_usuarios(ler_usuarios(), rec)
         log("seguranca", f"{adm} gerou uma nova chave de recuperação.")
         return {"ok": True, "chave": chave}
+    if caminho == "/api/contas-exportar":
+        arq = montar_arquivo_contas()
+        log("seguranca", f"{adm} exportou as contas para levar a outro computador.")
+        avisar(f"{adm} baixou o arquivo de contas do painel da Sentinela.", "seguranca")
+        return {"ok": True, "arquivo": arq}
+    if caminho == "/api/contas-importar":
+        return importar_contas(d.get("arquivo"))
     if caminho == "/api/ocioso":
         try:
             m = int(d.get("minutos", 0))
@@ -5414,12 +5493,13 @@ class H(BaseHTTPRequestHandler):
                    and self.headers.get("Content-Type", "").startswith("application/json")
                    and self.headers.get("Sec-Fetch-Site", "same-origin") in ("same-origin", "none")
                    and origem in (None, f"http://127.0.0.1:{PORTA[0]}", f"http://localhost:{PORTA[0]}"))
-        publica = caminho in ("/api/login", "/api/painel-criar", "/api/recuperar")
+        publica = caminho in ("/api/login", "/api/painel-criar", "/api/recuperar", "/api/contas-importar-inicial")
+        limite = 65536 if caminho in ("/api/contas-importar", "/api/contas-importar-inicial") else 4096
         token_ok = secrets.compare_digest(self.headers.get("X-Token", "").encode(), TOKEN.encode())
-        if base_ok and tam <= 4096 and not publica and token_ok and not self.auth_ok(True):
+        if base_ok and tam <= limite and not publica and token_ok and not self.auth_ok(True):
             return self.enviar(b'{"erro":"login"}', "application/json", 401)  # sessão expirou: volta para a tela de entrada
         ok = base_ok and (publica or (token_ok and self.auth_ok()))
-        if not ok or tam > 4096:
+        if not ok or tam > limite:
             if self.cookie_ok() or not self.host_ok():  # janela antiga sem cookie válido não conta como ataque
                 registrar_bloqueio("pedido de alteração recusado")
             return self.enviar(b'{"erro":"negado"}', "application/json", 403)
@@ -5449,6 +5529,9 @@ class H(BaseHTTPRequestHandler):
                 if tok:
                     extra = [("Set-Cookie", f"auth={tok}; Path=/; HttpOnly; SameSite=Strict")]
                 return self.enviar(json.dumps(r).encode(), "application/json", 200 if tok else 400, extra)
+            if caminho == "/api/contas-importar-inicial":
+                r = importar_contas(d.get("arquivo"), True)
+                return self.enviar(json.dumps(r).encode(), "application/json", 200 if r.get("ok") else 400)
             if caminho == "/api/atividade":
                 return self.enviar(json.dumps({"ok": tocar_sessao(self.cookie("auth"))}).encode(), "application/json")
             if caminho == "/api/sair":
@@ -5507,6 +5590,7 @@ details{font-size:13.5px;color:var(--mut)}summary{cursor:pointer}
 <div id="msg" role="alert"></div>
 <button class="p" id="ent" type="submit"></button>
 </form>
+<details id="imp" hidden><summary>Já tenho o arquivo de contas de outro computador</summary><p style="margin-top:8px">Na Sentinela de origem, entre como administrador, abra Administração e clique em "Baixar arquivo de contas". Escolha o arquivo aqui: as mesmas contas passam a existir neste computador, com as mesmas senhas.</p><input type="file" id="arqC" accept=".sentinela,.json,application/json" style="margin-top:8px"></details>
 <details id="mig"><summary>Atualizou a Sentinela?</summary><p style="margin-top:8px">Se antes você entrava só com uma senha, o seu usuário agora é <b>admin</b>, com a mesma senha de antes. Depois de entrar, abra Administração para criar as contas de cada pessoa e gerar a chave de recuperação.</p></details>
 <details id="esq"><summary>Esqueci a senha</summary><p style="margin-top:8px">Quem tem a <b>chave de recuperação</b> (mostrada ao administrador quando a conta foi criada) pode redefinir a senha. Sem a chave, peça a um administrador para redefinir a sua senha.</p><button class="p" id="goRec" type="button" style="margin-top:8px;width:100%">Usar a chave de recuperação</button></details>
 <div id="cv" hidden>
@@ -5524,9 +5608,13 @@ $('#sub').textContent=c?'Cada pessoa vai ter o próprio usuário e senha. Comece
 ent.textContent=c?'Criar administrador e entrar':r?'Redefinir a senha e entrar':'Entrar';
 $('#l2').hidden=!(c||r);$('#sen2').required=c||r;$('#lc').hidden=!r;$('#chv').required=r;
 $('#sen').autocomplete=(c||r)?'new-password':'current-password';$('#usu').autocomplete=c?'off':'username';
-$('#esq').hidden=c||r;$('#mig').hidden=c||r;if(b&&modo==='login'){modo='recuperar';tela();return}
+$('#esq').hidden=c||r;$('#mig').hidden=c||r;$('#imp').hidden=!c;if(b&&modo==='login'){modo='recuperar';tela();return}
 $('#ls').firstChild.textContent=(c||r)?'Senha nova':'Senha';if(c)$('#ls').firstChild.textContent='Senha'}
 tela();
+$('#arqC').onchange=async e=>{const f=e.target.files[0];if(!f)return;if(f.size>60000){erro('Arquivo grande demais para ser um arquivo de contas.');return}
+let o;try{o=JSON.parse(await f.text())}catch(x){erro('Este arquivo não é válido.');return}
+try{const r=await fetch('/api/contas-importar-inicial',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({arquivo:o})});const j=await r.json();
+if(j.ok){erro('');location.reload()}else erro(j.erro||'Não consegui importar.')}catch(x){erro('A Sentinela não respondeu.')}};
 $('#goRec').onclick=()=>{modo='recuperar';erro('');tela()};
 const erro=t=>{$('#msg').textContent=t};
 $('#ver').onchange=e=>{$('#sen').type=$('#sen2').type=e.target.checked?'text':'password'};
@@ -5587,6 +5675,9 @@ button.s,a.b.s{background:var(--sec);color:var(--ink)}button.r{background:var(--
 <select id="nPapel" aria-label="Tipo de conta"><option value="leitura">Só visualizar</option><option value="admin">Administrador</option></select>
 <button id="nGer" class="s" type="button">Gerar senha</button><button id="nCri" type="button">Criar usuário</button></div>
 <p class="mut">A pessoa precisa trocar a senha provisória no primeiro acesso. “Só visualizar” vê o painel, mas não muda nada. Só administradores abrem esta página.</p></section>
+<section><h2>Copiar contas para outro computador</h2>
+<p class="mut">Cada computador tem as suas próprias contas. Para ter as mesmas em outro computador, baixe o arquivo aqui e importe lá (na tela de entrada de uma Sentinela nova, ou aqui mesmo em outra já usada). A senha de cada pessoa vai embaralhada: ninguém consegue ler. A verificação em dois passos não é copiada, cada um liga de novo. Mudanças feitas depois não se copiam sozinhas: baixe de novo. Apague o arquivo depois de usar e não o envie por e-mail ou mensagem.</p>
+<div class="row"><button id="ctExp" type="button">Baixar arquivo de contas</button><button id="ctImpBt" class="s" type="button">Importar arquivo de contas</button><input id="ctImp" type="file" accept=".sentinela,.json,application/json" hidden></div></section>
 <section><h2>Saída automática por inatividade</h2>
 <p class="mut">Hoje fica desligada: o painel só bloqueia quando a pessoa sai. Se ligar, quem ficar parado pelo tempo escolhido precisa entrar de novo. 0 = desligada.</p>
 <div class="row"><input id="oc" type="number" min="0" max="480" style="width:110px" aria-label="Minutos de inatividade"><span class="mut">minutos</span><button id="ocSalvar" class="s" type="button">Salvar</button></div></section>
@@ -5606,6 +5697,12 @@ const r=await post(u,{...o,senha_admin:$('#adm').value});if(r.ok){msg(ok||'Feito
 function gerar(){const a='abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';const b=new Uint32Array(14);crypto.getRandomValues(b);let t='';for(const x of b)t+=a[x%a.length];return t.slice(0,4)+'-'+t.slice(4,9)+'-'+t.slice(9)+'7'}
 $('#nGer').onclick=()=>{$('#nSen').value=gerar()};
 $('#nCri').onclick=async()=>{const r=await agir('/api/usuario-criar',{nome:$('#nNome').value,senha:$('#nSen').value,papel:$('#nPapel').value},'Usuário criado. Passe o usuário e a senha provisória a ele, pessoalmente.');if(r&&r.ok){$('#nNome').value='';$('#nSen').value=''}};
+$('#ctExp').onclick=async()=>{const r=await agir('/api/contas-exportar',{},'Arquivo gerado. Guarde em lugar seguro e apague depois de importar.');
+if(r&&r.arquivo){const b=new Blob([JSON.stringify(r.arquivo,null,1)],{type:'application/json'}),a=document.createElement('a');a.href=URL.createObjectURL(b);a.download='Contas Sentinela '+new Date().toISOString().slice(0,10)+'.sentinela';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),4000)}};
+$('#ctImpBt').onclick=()=>{if(!$('#adm').value){msg('Digite a sua senha no campo acima.');$('#adm').focus();return}$('#ctImp').click()};
+$('#ctImp').onchange=async e=>{const f=e.target.files[0];e.target.value='';if(!f)return;if(f.size>60000){msg('Arquivo grande demais para ser um arquivo de contas.');return}
+let o;try{o=JSON.parse(await f.text())}catch(x){msg('Este arquivo não é válido.');return}
+const r=await post('/api/contas-importar',{arquivo:o,senha_admin:$('#adm').value});if(r.ok){msg(r.novos+' conta(s) nova(s) importada(s)'+(r.ja_existiam?' ('+r.ja_existiam+' já existia(m) aqui e não foi(ram) alterada(s))':'')+'.',1);await carregar()}else msg(r.erro||'Não consegui importar.')};
 $('#ocSalvar').onclick=()=>agir('/api/ocioso',{minutos:parseInt($('#oc').value||'0',10)},'Salvo.');
 $('#rcNova').onclick=async()=>{const r=await agir('/api/recuperacao-nova',{},'Nova chave gerada.');if(r&&r.chave){$('#chaveTxt').textContent=r.chave;$('#chaveBox').style.display='block'}};
 function btn(t,c,f){const b=el('button',c,t);b.type='button';b.onclick=f;return b}
