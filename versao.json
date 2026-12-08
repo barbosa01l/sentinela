@@ -1,18 +1,18 @@
 {
-  "versao": "6.4",
-  "notas": "Teste da atualização automática: se você está vendo a versão 6.4, funcionou.",
+  "versao": "6.5",
+  "notas": "Agora a versão em uso aparece no canto superior esquerdo, embaixo do nome Sentinela.",
   "arquivos": [
     {
       "nome": "painel_rede.py",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/painel_rede.py",
-      "sha256": "a5f405c0976a85736093fa427e3a8325ea4370dff692624f037dd5b8c9281b94",
-      "assinatura": "b3d65326e5c5069b019c29870cb6039d8efefecd14813b8ce519342c7b0e6286344dde368e704138ce8cb128d321ccf531ec2561f2f4c9880c17d306fc749a08"
+      "sha256": "1eedc6e655399b34e3bf0e288ea883c06d6ca84ed6aa699048c8df446a7c6b79",
+      "assinatura": "8ffe7afc7aca6459dad013b7b88786e224e536297b103d075d18f4d8b5517f31174b06b6823396d59198932ad31162ee3306344852ea677461c131b0a7a0970f"
     },
     {
       "nome": "fabricantes.bin",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/fabricantes.bin",
       "sha256": "acc8b9048c7ed14e4b44dee5fe1a704598c6b55607eda7ea8fead4ba3d363b9d",
-      "assinatura": "6427d83bb073017a57667ccaa601d8f71bf8c8e9d95908ea03f450bdbdca7652d79d501df6b430b2769d1e6a232a14b90afc2d53e163ac51ae5e54d800fa9e04"
+      "assinatura": "ef2233a4383e32da29906acf4efbf4a88654cb232109de4ce317956bd661ebbc5c5d54a47a6777635a89d8829a209a515081908d2c551eedccbe21a4bb7b7308"
     }
   ]
 }

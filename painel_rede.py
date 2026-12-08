@@ -16,7 +16,7 @@ try:
 except ImportError:
     winsound = None
 
-VERSAO = "6.4"
+VERSAO = "6.5"
 NOME = "Sentinela"
 INTERVALO_PING = 3      # segundos entre medições
 INTERVALO_SCAN = 60     # segundos entre varreduras de aparelhos
@@ -2649,7 +2649,7 @@ ol{padding-left:20px;margin:12px 0;max-width:64ch;color:var(--mut)}
 @media(prefers-reduced-motion:reduce){#toast{transition:none}.prog i{transition:none}}
 @media(max-width:780px){body{grid-template-columns:1fr}aside{position:static;height:auto;flex-direction:row;flex-wrap:wrap;align-items:center}nav{flex-direction:row;flex-wrap:wrap}.logo{margin:0 12px 0 0}.foot{display:none}main{padding:18px 14px}h1{font-size:28px}}
 </style></head><body>
-<aside><div class="logo"><svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true"><rect width="30" height="30" rx="8" fill="#10a07c"/><rect x="6" y="17" width="4" height="7" rx="1.5" fill="#fff"/><rect x="13" y="12" width="4" height="12" rx="1.5" fill="#fff"/><rect x="20" y="6" width="4" height="18" rx="1.5" fill="#fff"/></svg>Sentinela</div>
+<aside><div class="logo"><svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true"><rect width="30" height="30" rx="8" fill="#10a07c"/><rect x="6" y="17" width="4" height="7" rx="1.5" fill="#fff"/><rect x="13" y="12" width="4" height="12" rx="1.5" fill="#fff"/><rect x="20" y="6" width="4" height="18" rx="1.5" fill="#fff"/></svg><span>Sentinela<small id="verMarca" style="display:block;font-size:11px;font-weight:400;opacity:.7"></small></span></div>
 <nav id="nav">
 <button data-a="geral" aria-current="true"><svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="3 12 7 12 10 4 14 20 17 12 21 12"/></svg><span>Visão geral</span></button>
 <button data-a="aparelhos"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg><span>Aparelhos</span><span class="badge" id="nNovo" hidden></span></button>
@@ -2808,7 +2808,7 @@ const tipo=(v,i)=>TIPO_ICONE[tipoChave(v,i)]||'outro';
 const nomeTipo=(v,i)=>(D.tipos||{})[tipoChave(v,i)]||''
 const privado=m=>/^[0-9a-f][26ae]-/.test(m);
 function matiz(s){let h=0;for(const ch of s)h=(h*47+ch.charCodeAt(0)*13)%360;return`hsl(${h} 40% 40%)`}
-function cabecalho(){const[nv,t,s]=veredito(D.alvos);$('#ver').textContent=t;$('#sub').textContent=s;
+function cabecalho(){const[nv,t,s]=veredito(D.alvos);$('#verMarca').textContent='versão '+D.versao;$('#ver').textContent=t;$('#sub').textContent=s;
 const c=[css('--ac'),css('--warn'),css('--bad'),css('--mut')][nv];$('#lvl').style.background=c;$('#pillDot').style.background=c;document.title=t+' · Sentinela';favicon(c);
 const m=D.alvos.find(x=>x.nome==='Roteador')||D.alvos[0];$('#pillT').textContent=nv===3?'Medindo…':(nv===0?'Conectado':nv===1?'Instável':'Sem conexão')+(m&&m.atual!=null?' · '+m.atual+' ms':'');
 const nov=Object.values(D.disp).filter(v=>v.novo).length,nb=$('#nNovo');nb.hidden=!nov;nb.textContent=nov;
