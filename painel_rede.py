@@ -1,0 +1,3073 @@
+"""
+Sentinela - monitor, segurança e otimização da rede de casa (Windows). Só biblioteca padrão do Python.
+Mede ping/latência, lista os aparelhos do Wi-Fi, registra quedas e velocidade e mostra tudo
+numa janela própria. O servidor só aceita conexões deste computador (127.0.0.1), exige uma
+chave de abertura + cookie de sessão e só varre redes privadas. Use só na sua própria rede.
+"""
+import base64, csv, hashlib, ipaddress, json, math, os, re, secrets, socket, subprocess, sys, threading, time, urllib.request, webbrowser, zlib
+from urllib.parse import parse_qs, urlsplit
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+try:
+    import winsound
+except ImportError:
+    winsound = None
+
+VERSAO = "6.3"
+NOME = "Sentinela"
+INTERVALO_PING = 3      # segundos entre medições
+INTERVALO_SCAN = 60     # segundos entre varreduras de aparelhos
+HISTORICO = 600         # pontos mantidos na tela (~30 min)
+BASE = (os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "PainelDeRede")
+        if os.name == "nt" else os.path.dirname(os.path.abspath(__file__)))
+os.makedirs(BASE, exist_ok=True)  # nomes dos aparelhos e histórico ficam aqui
+ARQ_PING = os.path.join(BASE, "ping_log.csv")
+ARQ_DISP = os.path.join(BASE, "dispositivos.json")
+ARQ_CFG = os.path.join(BASE, "config.json")
+ARQ_Q = os.path.join(BASE, "quedas.json")
+ARQ_V = os.path.join(BASE, "velocidade.json")
+VEL_MINUTOS = 60        # teste de velocidade automático a cada hora
+UA = {"User-Agent": "Mozilla/5.0 PainelDaRede"}
+SEM_JANELA = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+WIN = os.name == "nt"
+
+lock = threading.Lock()
+ultimo = [time.time(), False]  # último acesso da janela do painel; houve janela?
+OCULTO = "--oculto" in sys.argv
+TOKEN = secrets.token_urlsafe(16)  # senha de sessão: sem ela nenhuma alteração é aceita
+PORTA = [0]
+cfg, quedas, pendentes = {}, [], []
+vel = deque(maxlen=48)
+vel_estado = {"rodando": False, "erro": ""}
+vel_evt = threading.Event()
+dren_lock = threading.Lock()
+q_est = {"falhas": 0}
+MAC = re.compile(r"^([0-9a-f]{2}(-[0-9a-f]{2}){5}|este-pc)$")
+HOST = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,59}$")
+ARQ_E = os.path.join(BASE, "eventos.json")
+ARQ_S = os.path.join(BASE, "sessao.json")
+ARQ_REDES = os.path.join(BASE, "redes.json")
+KEY = secrets.token_urlsafe(24)   # chave de abertura: sem ela a página não é entregue
+SID = secrets.token_urlsafe(24)   # cookie de sessão (HttpOnly, SameSite=Strict)
+BASE_ALVOS = ["Roteador", "Google DNS (8.8.8.8)", "Cloudflare (1.1.1.1)", "Site (google.com)"]
+PADRAO = {"int_ping": 3, "int_scan": 60, "lat_alta": 150, "vel_on": True, "vel_min": 180,
+          "alerta_novo": True, "alerta_queda": True, "bipe": True, "inicio_win": False, "extras": [], "tema": "auto",
+          "notif_win": True, "segundo_plano": False, "plano": 0, "url_versao": "", "atualizar_auto": True, "dns_auto": False}
+eventos, ev_lock = [], threading.Lock()
+hist, alvos, disp = {}, {}, {}
+info = {"pc": {}, "gateway": None, "ip": None, "rede": None, "scan": None, "escaneando": False}
+
+
+def agora():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _codepage():
+    """Os comandos do Windows (netsh, ping, arp...) respondem na página de código do console, não em UTF-8."""
+    if WIN:
+        try:
+            import ctypes
+            return "cp%d" % ctypes.windll.kernel32.GetOEMCP()
+        except Exception:
+            return "cp850"
+    return "utf-8"
+
+
+CP = _codepage()
+
+
+def rodar(cmd, t=10):
+    try:
+        b = subprocess.run(cmd, capture_output=True, timeout=t, creationflags=SEM_JANELA).stdout
+    except (subprocess.TimeoutExpired, OSError):
+        return ""
+    try:
+        return b.decode(CP, "ignore")
+    except LookupError:
+        return b.decode("utf-8", "ignore")
+
+
+def ping(host, ms=1000):
+    cmd = ["ping", "-n", "1", "-w", str(ms), host] if WIN else ["ping", "-c", "1", "-W", "1", host]
+    return ler_ping(rodar(cmd, 5))
+
+
+def tcp(host, porta=443):
+    t = time.time()
+    try:
+        socket.create_connection((host, porta), timeout=2).close()
+        return max(1, round((time.time() - t) * 1000))
+    except OSError:
+        return None
+
+
+IP_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){3}$")
+
+
+def resiliente(f):
+    """Se a tarefa falhar por um erro inesperado, registra e tenta de novo (nunca para em silêncio)."""
+    def corpo(*a):
+        while True:
+            try:
+                return f(*a)
+            except Exception as e:
+                log("sistema", f"Erro interno em {f.__name__}: {str(e)[:80]}. Tentando de novo.")
+                time.sleep(10)
+    corpo.__name__ = f.__name__
+    return corpo
+
+
+def ler_ping(texto):
+    """Latência em ms a partir da saída do ping (português ou inglês); None se não respondeu."""
+    m = re.search(r"(?:tempo|time)\s*[=<]\s*([\d.,]+)\s*ms", texto, re.I)
+    if not m:
+        return None
+    try:
+        return max(1, round(float(m.group(1).replace(",", "."))))
+    except ValueError:
+        return None
+
+
+def ler_rotas(texto):
+    """(gateway, ip deste PC, rede) a partir de 'route print -4'. Com várias rotas padrão, vale a de menor métrica."""
+    linhas = [ln.split() for ln in texto.splitlines()]
+    padrao = [(int(t[4]), t[2], t[3]) for t in linhas
+              if len(t) >= 5 and t[0] == "0.0.0.0" and t[1] == "0.0.0.0"
+              and IP_RE.match(t[2]) and IP_RE.match(t[3]) and t[4].isdigit()]
+    if not padrao:
+        return None, None, None
+    _, gw, ip = min(padrao)
+    rede = None
+    for t in linhas:
+        if (len(t) >= 4 and IP_RE.match(t[0]) and IP_RE.match(t[1]) and ip in t[2:]
+                and t[0] != "0.0.0.0" and t[1] != "255.255.255.255"):
+            try:
+                r = ipaddress.ip_network(f"{t[0]}/{t[1]}", strict=False)
+                if ipaddress.ip_address(ip) in r and r.num_addresses > 2:
+                    rede = r
+                    break
+            except ValueError:
+                continue
+    return gw, ip, rede
+
+
+def rede_segura(ip, rede):
+    """Só varre redes privadas de tamanho razoável; fora disso não varre nada."""
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return None
+    if a.version != 4 or not a.is_private or a.is_loopback or a.is_link_local:
+        return None
+    if rede is None or rede.prefixlen < 22:
+        rede = ipaddress.ip_network(f"{ip}/24", strict=False)
+    return rede
+
+
+def descobrir_rede():
+    ip = None
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))  # não envia nada: só descobre qual placa de rede seria usada
+        ip = s.getsockname()[0]
+        s.close()
+    except OSError:
+        pass
+    gw, rede = None, None
+    if WIN:
+        gw, ip2, rede = ler_rotas(rodar(["route", "print", "-4"]))
+        ip = ip2 or ip
+    else:
+        m = re.search(r"default via (\d+\.\d+\.\d+\.\d+)", rodar(["ip", "route", "show", "default"]))
+        gw = m.group(1) if m else None
+    return gw, ip, (rede_segura(ip, rede) if ip else None)
+
+
+def ler_arp(texto, rede):
+    """{mac: ip} dos aparelhos da rede, a partir de 'arp -a'."""
+    achados = {}
+    for ip, mac in re.findall(r"(\d+\.\d+\.\d+\.\d+)\s+([0-9a-f]{2}(?:[-:][0-9a-f]{2}){5})", texto, re.I):
+        mac = mac.lower().replace(":", "-")
+        if mac in ("ff-ff-ff-ff-ff-ff", "00-00-00-00-00-00") or mac.startswith("01-00-5e"):
+            continue
+        try:
+            a = ipaddress.ip_address(ip)
+        except ValueError:
+            continue
+        if a in rede and a not in (rede.broadcast_address, rede.network_address):
+            achados[mac] = ip
+    return achados
+
+
+def ler_wifi(texto):
+    """(nome da rede Wi-Fi, sinal em %) a partir de 'netsh wlan show interfaces'."""
+    m = re.search(r"^\s*SSID\s*:\s*(.+?)\s*$", texto, re.M)
+    n = re.search(r"^\s*(?:Sinal|Signal)\s*:\s*(\d+)\s*%", texto, re.M | re.I)
+    return (m.group(1)[:40] if m else ""), (int(n.group(1)) if n else None)
+
+
+def ler_chave_wifi(texto):
+    """Senha em 'netsh wlan show profile ... key=clear' (inglês ou português)."""
+    m = re.search(r"^\s*(?:Key Content|Conte.{1,4}do d[ae] chave)\s*:\s*(.+?)\s*$", texto, re.M | re.I)
+    return m.group(1) if m else ""
+
+
+def senha_wifi_atual():
+    """(ssid, senha) da rede Wi-Fi conectada, lida do Windows. Nunca é salva nem registrada."""
+    if not WIN:
+        return "", ""
+    ssid = ler_wifi(rodar(["netsh", "wlan", "show", "interfaces"], 5))[0]
+    if not ssid:
+        return "", ""
+    return ssid, ler_chave_wifi(rodar(["netsh", "wlan", "show", "profile", "name=" + ssid, "key=clear"], 8))
+
+
+arp_pares = []
+
+
+def salvar_disp():
+    salvar_json(arq_disp(), disp)
+
+
+def varrer(rede):
+    ips = [str(i) for i in rede.hosts()]
+    with ThreadPoolExecutor(max_workers=64) as ex:
+        list(ex.map(lambda i: ping(i, 300), ips))
+    texto = rodar(["arp", "-a"])
+    arp_pares[:] = ler_arp_pares(texto, rede)
+    return ler_arp(texto, rede)
+
+
+def ler_json(arq, padrao):
+    try:
+        with open(arq, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, type(padrao)) else padrao
+    except (OSError, ValueError):
+        return padrao
+
+
+def salvar_json(arq, dados, forte=False):
+    """Grava em arquivo temporário e troca de uma vez, para um corte de energia não corromper nada."""
+    try:
+        tmp = arq + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(dados, f, indent=2, ensure_ascii=False)
+        os.replace(tmp, arq)
+    except OSError:
+        if forte:
+            raise
+
+
+def _blob():
+    import ctypes
+    from ctypes import wintypes
+
+    class BLOB(ctypes.Structure):
+        _fields_ = [("cb", wintypes.DWORD), ("pb", ctypes.POINTER(ctypes.c_char))]
+    return ctypes, BLOB
+
+
+def _dpapi(dados, funcao):
+    ctypes, BLOB = _blob()
+    buf = ctypes.create_string_buffer(dados, len(dados))
+    ent, sai = BLOB(len(dados), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char))), BLOB()
+    if not getattr(ctypes.windll.crypt32, funcao)(ctypes.byref(ent), None, None, None, None, 0, ctypes.byref(sai)):
+        raise OSError(funcao)
+    r = ctypes.string_at(sai.pb, sai.cb)
+    ctypes.windll.kernel32.LocalFree(sai.pb)
+    return r
+
+
+def proteger(txt):
+    """Criptografa o token com a conta do Windows (DPAPI); se falhar, guarda sem criptografia."""
+    if WIN:
+        try:
+            return "w:" + base64.b64encode(_dpapi(txt.encode(), "CryptProtectData")).decode()
+        except Exception:
+            pass
+    return "p:" + txt
+
+
+def revelar(v):
+    try:
+        if v.startswith("w:"):
+            return _dpapi(base64.b64decode(v[2:]), "CryptUnprotectData").decode()
+        return v[2:] if v.startswith("p:") else None
+    except Exception:
+        return None
+
+
+def telegram(texto):
+    tok = revelar(cfg.get("tg_token", ""))
+    chat = cfg.get("tg_chat")
+    if not tok or not chat:
+        return False
+    try:
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{tok}/sendMessage",
+            data=json.dumps({"chat_id": chat, "text": texto}).encode(),
+            headers={"Content-Type": "application/json", **UA})
+        urllib.request.urlopen(req, timeout=10).read()
+        return True
+    except Exception:
+        return False
+
+
+def avisar(texto, cat=None):
+    """Põe o aviso na fila; é enviado quando houver internet."""
+    if cat in ("novo", "queda", "seguranca"):
+        notificar(NOME, texto)
+    if (cat == "novo" and not conf("alerta_novo")) or (cat == "queda" and not conf("alerta_queda")):
+        return
+    if cfg.get("tg_token") and cfg.get("tg_chat"):
+        pendentes.append(texto)
+        del pendentes[:-20]
+
+
+def drenar():
+    if not dren_lock.acquire(False):
+        return
+    try:
+        while pendentes:
+            if telegram(pendentes[0]):
+                log("alerta", "Aviso enviado ao Telegram.")
+                pendentes.pop(0)
+            else:
+                break
+    finally:
+        dren_lock.release()
+
+
+def acompanhar(res):
+    """Registra quedas: 2 rodadas seguidas sem resposta abrem uma queda; a volta fecha."""
+    rot_ok = res.get("Roteador", 0) is not None
+    ext_ok = any(v is not None for k, v in res.items() if k != "Roteador")
+    msg = None
+    with lock:
+        aberta = bool(quedas) and quedas[-1].get("fim") is None
+        if rot_ok and ext_ok:
+            q_est["falhas"] = 0
+            if aberta:
+                q = quedas[-1]
+                q["fim"] = agora()
+                salvar_json(ARQ_Q, quedas)
+                onde = "do Wi-Fi/roteador" if q["tipo"] == "roteador" else "da internet"
+                msg = f"A conexão voltou. Queda {onde} das {q['inicio'][11:]} às {q['fim'][11:]}."
+        else:
+            q_est["falhas"] += 1
+            if q_est["falhas"] == 2 and not aberta:
+                quedas.append({"inicio": agora(), "fim": None, "tipo": "roteador" if not rot_ok else "internet"})
+                del quedas[:-200]
+                salvar_json(ARQ_Q, quedas)
+                onde = "do Wi-Fi/roteador" if quedas[-1]["tipo"] == "roteador" else "da internet"
+                log("queda", f"Queda {onde} começou.")
+                notificar(NOME, f"A conexão caiu (queda {onde}).")
+    if msg:
+        log("queda", msg)
+        avisar(msg, "queda")
+    if ext_ok and pendentes:
+        threading.Thread(target=drenar, daemon=True).start()
+
+
+FONTES_DOWN = ["https://speed.cloudflare.com/__down?bytes=10000000",
+               "https://proof.ovh.net/files/10Mb.dat",
+               "http://speedtest.tele2.net/10MB.zip"]
+UP_URL = "https://speed.cloudflare.com/__up"
+LIMITE_DOWN = 80_000_000   # teto de dados baixados por teste (bytes)
+JANELA_DOWN = 10           # segundos de download
+
+
+def _baixar(url, fim, cont, cl):
+    try:
+        while time.time() < fim and cont[0] < LIMITE_DOWN:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=10) as f:
+                while time.time() < fim and cont[0] < LIMITE_DOWN:
+                    b = f.read(65536)
+                    if not b:
+                        break
+                    with cl:
+                        cont[0] += len(b)
+    except Exception as e:
+        cont[1] = str(e)[:80]
+
+
+def teste_velocidade():
+    """Download com 4 conexões em paralelo (tenta até 3 servidores) e upload. Usa até cerca de 90 MB."""
+    r = {"data": agora(), "down": None, "up": None, "erro": ""}
+    erros = []
+    for url in FONTES_DOWN:
+        cont, cl = [0, ""], threading.Lock()
+        t = time.time()
+        ths = [threading.Thread(target=_baixar, args=(url, t + JANELA_DOWN, cont, cl)) for _ in range(4)]
+        for th in ths:
+            th.start()
+        for th in ths:
+            th.join()
+        if cont[0] > 500_000:
+            r["down"] = round(cont[0] * 8 / (time.time() - t) / 1e6, 1)
+            break
+        erros.append(f"{url.split('/')[2]}: {cont[1] or 'sem dados'}")
+    if r["down"] is None:
+        r["erro"] = "Download falhou (" + "; ".join(erros) + ")."
+    try:
+        dados = os.urandom(4_000_000)
+        t = time.time()
+        req = urllib.request.Request(UP_URL, data=dados, method="POST",
+                                     headers={"Content-Type": "application/octet-stream", **UA})
+        urllib.request.urlopen(req, timeout=40).read()
+        r["up"] = round(len(dados) * 8 / (time.time() - t) / 1e6, 1)
+    except Exception as e:
+        r["erro"] = (r["erro"] + " Upload falhou: " + str(e)[:60]).strip()
+    return r
+
+
+@resiliente
+def loop_vel():
+    vel_evt.wait(45)  # dá tempo de a janela abrir
+    while True:
+        manual = vel_evt.is_set()
+        fora = bool(quedas) and quedas[-1].get("fim") is None
+        if manual and fora:
+            vel_estado["erro"] = "A conexão está fora do ar agora, então o teste foi adiado. Tente de novo quando ela voltar."
+            log("velocidade", "Teste de velocidade adiado: a conexão está fora do ar agora.")
+        if (conf("vel_on") or manual) and not fora:
+            vel_estado["rodando"] = True
+            r = teste_velocidade()
+            vel_estado["rodando"], vel_estado["erro"] = False, r["erro"]
+            if r["down"] is not None or r["up"] is not None:
+                with lock:
+                    vel.append(r)
+                    salvar_json(ARQ_V, list(vel))
+                log("velocidade", f"Velocidade: {r['down']} Mbps de download e {r['up']} Mbps de upload. {r['erro']}".strip())
+            else:
+                log("velocidade", "O teste de velocidade falhou. " + r["erro"])
+        vel_evt.clear()
+        vel_evt.wait(conf("vel_min") * 60)
+
+
+def acao(caminho, d):
+    if caminho == "/api/nome":
+        mac = str(d["mac"])
+        if not MAC.match(mac):
+            return {"erro": "mac inválido"}
+        with lock:
+            if mac in disp:
+                disp[mac]["nome"] = re.sub(r"[\x00-\x1f]", "", str(d.get("nome", "")))[:40]
+                disp[mac]["novo"] = False
+                salvar_disp()
+        return {}
+    if caminho == "/api/velocidade":
+        vel_evt.set()
+        return {}
+    if caminho == "/api/ajustes":
+        def lim(k, a, b):
+            return min(b, max(a, int(d[k])))
+        novo = {"int_ping": lim("int_ping", 2, 30), "int_scan": lim("int_scan", 30, 600),
+                "vel_min": lim("vel_min", 15, 1440), "lat_alta": lim("lat_alta", 50, 1000)}
+        for k in ("vel_on", "alerta_novo", "alerta_queda", "bipe", "inicio_win", "notif_win", "segundo_plano", "atualizar_auto"):
+            novo[k] = bool(d.get(k, conf(k)))
+        novo["plano"] = lim("plano", 0, 10000) if "plano" in d else conf("plano")
+        url = str(d.get("url_versao", conf("url_versao"))).strip()
+        novo["url_versao"] = url if re.match(r"^https://[\w.-]+(:\d+)?/[\w./%~+-]{0,200}$", url) else ""
+        ex, usados = [], set(BASE_ALVOS)
+        for e in list(d.get("extras", []))[:5]:
+            nome = re.sub(r"[\x00-\x1f]", "", str(e["nome"])).strip().lstrip("=+-@")[:30]
+            host = str(e["host"]).strip()
+            if nome and nome not in usados and HOST.match(host):
+                ex.append({"nome": nome, "host": host})
+                usados.add(nome)
+        novo["extras"] = ex
+        cfg.update(novo)
+        salvar_json(ARQ_CFG, cfg, True)
+        montar_alvos()
+        aplicar_inicio(novo["inicio_win"])
+        log("sistema", "Configurações alteradas.")
+        return {"ok": True}
+    if caminho == "/api/config":
+        tok, chat = str(d["token"]).strip(), str(d["chat"]).strip()
+        if not (re.match(r"^\d{5,}:[A-Za-z0-9_-]{30,}$", tok) and re.match(r"^-?\d{3,}$", chat)):
+            return {"erro": "Token ou chat id com formato inválido. Confira se copiou inteiro."}
+        cfg["tg_token"], cfg["tg_chat"] = proteger(tok), chat
+        salvar_json(ARQ_CFG, cfg, True)
+        log("alerta", "Alertas do Telegram ligados.")
+        return {"ok": True}
+    if caminho == "/api/telegram-teste":
+        ok = telegram("Teste da Sentinela: os alertas estão funcionando.")
+        log("alerta", "Teste de aviso no Telegram: " + ("enviado." if ok else "falhou."))
+        return {"ok": ok}
+    if caminho == "/api/telegram-remover":
+        cfg.pop("tg_token", None)
+        cfg.pop("tg_chat", None)
+        salvar_json(ARQ_CFG, cfg, True)
+        log("alerta", "Alertas do Telegram desligados.")
+        return {}
+    if caminho == "/api/tema":
+        t = str(d.get("tema", ""))
+        if t not in ("auto", "claro", "escuro"):
+            return {"erro": "tema inválido"}
+        cfg["tema"] = t
+        salvar_json(ARQ_CFG, cfg, True)
+        return {"ok": True}
+    if caminho == "/api/limpar":
+        with lock:
+            quedas.clear()
+            vel.clear()
+            q_est["falhas"] = 0
+            for arq in (ARQ_Q, ARQ_V, ARQ_PING, ARQ_PING + ".antigo"):
+                try:
+                    os.remove(arq)
+                except OSError:
+                    pass
+        with ev_lock:
+            eventos.clear()
+            try:
+                os.remove(ARQ_E)
+            except OSError:
+                pass
+        log("sistema", "Histórico e registro apagados.")
+        return {"ok": True}
+    if caminho == "/api/tipo":
+        mac, t = str(d["mac"]), str(d.get("tipo", ""))
+        if not MAC.match(mac) or (t and t not in TIPOS_PT):
+            return {"erro": "dados inválidos"}
+        with lock:
+            if mac in disp:
+                if t:
+                    disp[mac]["tipo_manual"] = t
+                else:
+                    disp[mac].pop("tipo_manual", None)
+                disp[mac]["tipo"], disp[mac]["tipo_motivo"] = classificar(disp[mac], disp[mac]["ip"] == info["gateway"])
+                salvar_disp()
+        return {"ok": True}
+    if caminho == "/api/reidentificar":
+        with lock:
+            for dd in disp.values():
+                dd["ident_t"] = 0
+        return {"ok": True}
+    if caminho == "/api/seguranca":
+        return {"ok": em_fundo("seguranca", coletar_seguranca)}
+    if caminho == "/api/canais":
+        return {"ok": em_fundo("canais", escanear_canais)}
+    if caminho == "/api/dns-teste":
+        return {"ok": em_fundo("dns", testar_dns)}
+    if caminho == "/api/dns-aplicar":
+        par = DNS_PARES.get(str(d.get("servidor", "")))
+        if not par:
+            return {"erro": "servidor não permitido"}
+        return {"ok": em_fundo("dnsmudar", trocar_dns, par)}
+    if caminho == "/api/dns-voltar":
+        return {"ok": em_fundo("dnsmudar", voltar_dns)}
+    if caminho == "/api/dns-auto":
+        cfg["dns_auto"] = bool(d.get("ligado"))
+        salvar_json(ARQ_CFG, cfg, True)
+        log("sistema", "Troca automática de DNS " + ("ligada." if cfg["dns_auto"] else "desligada."))
+        return {"ok": True}
+    if caminho == "/api/carga-teste":
+        fora = bool(quedas) and quedas[-1].get("fim") is None
+        if fora:
+            return {"erro": "A conexão está fora do ar agora."}
+        return {"ok": em_fundo("carga", testar_carga)}
+    if caminho == "/api/atualizacao":
+        return {"ok": em_fundo("atualizacao", checar_atualizacao)}
+    if caminho == "/api/atualizar-agora":
+        if not man_pend:
+            return {"erro": "Nenhuma atualização pendente."}
+        return {"ok": em_fundo("atualizar", instalar_atualizacao)}
+    if caminho == "/api/abrir-roteador":
+        gw = info["gateway"]
+        if gw and IP_RE.match(gw) and ipaddress.ip_address(gw).is_private:
+            webbrowser.open(f"http://{gw}/")
+            return {"ok": True}
+        return {"erro": "Roteador não identificado."}
+    if caminho == "/api/relatorio":
+        try:
+            with open(ARQ_REL, "w", encoding="utf-8") as f:
+                f.write(gerar_relatorio(estado()))
+            if WIN:
+                os.startfile(ARQ_REL)
+        except OSError:
+            return {"erro": "Não consegui criar o relatório."}
+        log("sistema", "Relatório da rede criado.")
+        return {"ok": True}
+    if caminho == "/api/encerrar":
+        log("sistema", "Sentinela encerrada pelo usuário.")
+        threading.Timer(0.5, lambda: os._exit(0)).start()
+        return {"ok": True}
+    if caminho == "/api/rede-nome":
+        i = str(d["id"])
+        if i not in redes_conh:
+            return {"erro": "rede desconhecida"}
+        nome = re.sub(r"[\x00-\x1f<>]", "", str(d.get("nome", ""))).strip()[:40]
+        if not nome:
+            return {"erro": "dê um nome"}
+        redes_conh[i]["nome"] = nome
+        salvar_json(ARQ_REDES, redes_conh, True)
+        return {"ok": True}
+    if caminho == "/api/rede-varrer":
+        i = str(d["id"])
+        if i not in redes_conh:
+            return {"erro": "rede desconhecida"}
+        redes_conh[i]["varrer"] = bool(d["varrer"])
+        salvar_json(ARQ_REDES, redes_conh, True)
+        log("sistema", f"Busca de aparelhos {'autorizada' if d['varrer'] else 'desligada'} na rede {redes_conh[i]['nome']}.")
+        return {"ok": True}
+    if caminho == "/api/rede-esquecer":
+        i = str(d["id"])
+        if i not in redes_conh or i == perfil["id"]:
+            return {"erro": "não dá para esquecer a rede atual"}
+        nome = redes_conh.pop(i)["nome"]
+        salvar_json(ARQ_REDES, redes_conh, True)
+        try:
+            os.remove(os.path.join(BASE, f"dispositivos_{i}.json"))
+        except OSError:
+            pass
+        log("sistema", f"Rede {nome} esquecida.")
+        return {"ok": True}
+    if caminho == "/api/wifi-senha":
+        ssid, senha = senha_wifi_atual()
+        return {"ssid": ssid, "senha": senha}
+    if caminho == "/api/senha-gerar":
+        senha, bits = gerar_senha(int(d.get("tamanho", 16)), "facil" if d.get("tipo") != "max" else "max")
+        return {"senha": senha, "bits": bits, "forca": forca_senha(bits)}
+    if caminho == "/api/rot-check":
+        item_, marcado = str(d["item"]), bool(d["marcado"])
+        r = redes_conh.get(perfil["id"])
+        if item_ not in ROT_ITENS or r is None:
+            return {"erro": "item inválido"}
+        lista = set(r.get("lista", []))
+        (lista.add if marcado else lista.discard)(item_)
+        r["lista"] = sorted(lista)
+        salvar_json(ARQ_REDES, redes_conh, True)
+        return {"ok": True}
+    if caminho == "/api/senha-trocada":
+        r = redes_conh.get(perfil["id"])
+        if r is None:
+            return {"erro": "rede desconhecida"}
+        r["senha_trocada"] = datetime.now().strftime("%Y-%m-%d")
+        salvar_json(ARQ_REDES, redes_conh, True)
+        log("seguranca", "Troca da senha do roteador registrada.")
+        return {"ok": True}
+    if caminho == "/api/limpeza":
+        ac = str(d.get("acao", ""))
+        if ac not in LIMPEZAS and ac != "tudo":
+            return {"erro": "ação inválida"}
+        return {"ok": em_fundo("limpeza", limpar, ac, bool(d.get("admin")))}
+    if caminho == "/api/abrir-pasta":
+        if WIN:
+            try:
+                os.startfile(BASE)
+            except OSError:
+                return {"erro": "Não consegui abrir a pasta."}
+        return {"ok": True}
+    return {"erro": "desconhecido"}
+
+
+def conf(k):
+    return cfg.get(k, PADRAO[k])
+
+
+def log(tipo, texto):
+    with ev_lock:
+        eventos.append({"quando": agora(), "tipo": tipo, "texto": texto})
+        del eventos[:-500]
+        try:
+            salvar_json(ARQ_E, eventos)
+        except OSError:
+            pass
+
+
+def q(t):
+    return t.replace("'", "''")
+
+
+def aplicar_inicio(ligar):
+    """Liga/desliga a abertura junto com o Windows (atalho na pasta Inicializar)."""
+    if not WIN:
+        return
+    try:
+        pasta = os.path.join(os.environ["APPDATA"], "Microsoft", "Windows", "Start Menu", "Programs", "Startup")
+        antigo = os.path.join(pasta, "Painel da rede.lnk")
+        if os.path.exists(antigo):
+            os.remove(antigo)
+        lnk = os.path.join(pasta, "Sentinela.lnk")
+        if not ligar:
+            if os.path.exists(lnk):
+                os.remove(lnk)
+            return
+        import sys
+        exe = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+        script = os.path.abspath(__file__)
+        ps = ("$l=(New-Object -ComObject WScript.Shell).CreateShortcut('%s');$l.TargetPath='%s';"
+              "$l.Arguments='-I \"%s\"%s';$l.WorkingDirectory='%s';$l.IconLocation='%s';$l.Save()"
+              % (q(lnk), q(exe), q(script), " --oculto" if conf("segundo_plano") else "", q(os.path.dirname(script)), q(os.path.join(os.path.dirname(script), "icone.ico"))))
+        subprocess.run(["powershell", "-NoProfile", "-Command", ps], creationflags=SEM_JANELA, timeout=20, check=True)
+    except Exception:
+        log("sistema", "Não consegui alterar a abertura junto com o Windows.")
+
+
+def montar_alvos():
+    gw = info["gateway"]
+    novos = {}
+    if gw:
+        novos["Roteador"] = lambda: ping(gw)
+    novos["Google DNS (8.8.8.8)"] = lambda: ping("8.8.8.8")
+    novos["Cloudflare (1.1.1.1)"] = lambda: ping("1.1.1.1")
+    novos["Site (google.com)"] = lambda: tcp("google.com")
+    for e in conf("extras"):
+        novos[e["nome"]] = (lambda h: (lambda: ping(h)))(e["host"])
+    with lock:
+        alvos.clear()
+        alvos.update(novos)
+        for n in novos:
+            hist.setdefault(n, deque(maxlen=HISTORICO))
+        for n in [n for n in hist if n not in novos]:
+            del hist[n]
+
+
+def dados_pc():
+    """Nome do computador, IP e (se for Wi-Fi) nome da rede e força do sinal."""
+    pc = {"nome": socket.gethostname()[:40], "ip": info["ip"], "wifi": "", "sinal": None}
+    if WIN:
+        pc["wifi"], pc["sinal"] = ler_wifi(rodar(["netsh", "wlan", "show", "interfaces"], 5))
+    return pc
+
+
+@resiliente
+def loop_pc():
+    while True:
+        try:
+            info["pc"] = dados_pc()
+        except Exception:
+            pass
+        time.sleep(15)
+
+
+def nome_host(ip):
+    try:
+        return re.sub(r"[^\w-]", "", socket.gethostbyaddr(ip)[0].split(".")[0])[:40]
+    except Exception:
+        return ""
+
+
+# ---- várias redes: cada rede tem a sua lista de aparelhos ------------------------------
+redes_conh = {}          # id -> dados da rede
+perfil = {"id": None}
+
+
+def achar_mac(texto, ip):
+    """Endereço físico de um IP, a partir de 'arp -a'."""
+    m = re.search(r"(?<![\d.])%s\s+([0-9a-f]{2}(?:[-:][0-9a-f]{2}){5})" % re.escape(ip or "x"), texto, re.I)
+    return m.group(1).lower().replace(":", "-") if m else None
+
+
+def id_rede(gw_mac, ssid, gw):
+    """Identifica a rede pelo endereço físico do roteador (ou, sem ele, pelo nome do Wi-Fi e IP do roteador)."""
+    return hashlib.sha1((gw_mac or f"{ssid}|{gw}").encode()).hexdigest()[:10]
+
+
+def descobrir_perfil():
+    gw, ip, rede = descobrir_rede()
+    mac, ssid = None, ""
+    if gw:
+        for _ in range(2):
+            ping(gw, 300)
+            mac = achar_mac(rodar(["arp", "-a"]), gw)
+            if mac:
+                break
+    if WIN:
+        ssid = ler_wifi(rodar(["netsh", "wlan", "show", "interfaces"], 5))[0]
+    return {"gw": gw, "ip": ip, "rede": rede, "gw_mac": mac, "ssid": ssid}
+
+
+def arq_disp():
+    return os.path.join(BASE, f"dispositivos_{perfil['id']}.json") if perfil["id"] else ARQ_DISP
+
+
+def mesma_rede(d):
+    r = redes_conh.get(perfil["id"]) if perfil["id"] else None
+    return bool(r and d["gw"] == r.get("gw") and (not d["gw_mac"] or not r.get("gw_mac") or d["gw_mac"] == r.get("gw_mac")))
+
+
+def varrer_liberado():
+    r = redes_conh.get(perfil["id"])
+    return bool(r and r.get("varrer"))
+
+
+def trocar_rede(d):
+    """Passa a acompanhar a rede d. Redes novas começam só com a medição de conexão: procurar aparelhos exige autorização."""
+    pid = id_rede(d["gw_mac"], d["ssid"], d["gw"]) if d["gw"] else None
+    aviso_gemea = None
+    with lock:
+        if perfil["id"] and perfil["id"] in redes_conh:
+            salvar_json(arq_disp(), disp)
+        primeira_vez = not redes_conh
+        migrar = primeira_vez and os.path.exists(ARQ_DISP)
+        novo = bool(pid) and pid not in redes_conh
+        if novo:
+            nome = d["ssid"] or ("Rede " + (d["gw"] or ""))
+            igual = [r for r in redes_conh.values() if d["ssid"] and r.get("ssid") == d["ssid"] and r.get("gw") == d["gw"]]
+            if igual:
+                aviso_gemea = f"Você está numa rede chamada {d['ssid']}, igual à sua rede salva, mas com outro roteador."
+            redes_conh[pid] = {"nome": nome[:40], "ssid": d["ssid"], "gw": d["gw"], "gw_mac": d["gw_mac"], "primeira": agora(),
+                               "varrer": primeira_vez}  # a primeira rede (a de quem instalou) já vale como autorizada
+        if pid:
+            r = redes_conh[pid]
+            r.update(gw=d["gw"], ssid=d["ssid"] or r.get("ssid", ""), ultima=agora())
+            if d["gw_mac"]:
+                r["gw_mac"] = d["gw_mac"]
+            salvar_json(ARQ_REDES, redes_conh)
+        perfil["id"] = pid
+        info.update(gateway=d["gw"], ip=d["ip"], rede=str(d["rede"]) if d["rede"] else None, perfil=pid, arp_alerta="")
+        if migrar and pid:
+            salvar_json(arq_disp(), ler_json(ARQ_DISP, {}))
+        disp.clear()
+        disp.update(ler_json(arq_disp(), {}))  # sem rede identificada, usa a lista antiga (compatibilidade)
+        for x in disp.values():
+            x["online"] = False
+        seg.update(itens=[], nota=None, quando=None)
+        otim.update(canais=None, dns=None, carga=None, gemea=None)
+        ssdp_cache.update(t=0, dados={})
+    montar_alvos()
+    nome = redes_conh[pid]["nome"] if pid else "sem rede"
+    log("sistema", f"Rede atual: {nome}." + (" Rede nova: só estou medindo a conexão; procurar aparelhos precisa da sua autorização." if novo and not redes_conh[pid]["varrer"] else ""))
+    if aviso_gemea:
+        log("seguranca", "ATENÇÃO: " + aviso_gemea)
+        avisar("Atenção: " + aviso_gemea + " Se você não trocou o roteador, não confie nesta rede.", "seguranca")
+
+
+@resiliente
+def loop_rede():
+    """Percebe quando o computador muda de rede (outro Wi-Fi, cabo, VPN) e troca a lista de aparelhos."""
+    while True:
+        time.sleep(20)
+        d = descobrir_perfil()
+        if d["gw"] and not mesma_rede(d):
+            trocar_rede(d)
+            info["pc"] = dados_pc()
+        elif d["gw"]:  # mesma rede: o IP do computador pode ter mudado
+            info["ip"], info["rede"] = d["ip"], (str(d["rede"]) if d["rede"] else None)
+
+
+@resiliente
+def loop_scan():
+    ciclo1, tentou, visto = True, set(), None
+    while True:
+        if not info["rede"] or not varrer_liberado():
+            info["escaneando"] = False
+            time.sleep(5)
+            continue
+        if visto != perfil["id"]:
+            visto, ciclo1, tentou = perfil["id"], True, set()
+        rede = ipaddress.ip_network(info["rede"])
+        pid_ciclo = perfil["id"]
+        with lock:
+            primeira = not any(m != "este-pc" for m in disp)
+            info["escaneando"] = True
+        achados = varrer(rede)
+        if pid_ciclo != perfil["id"]:  # mudou de rede no meio da varredura: descarta
+            continue
+        mac_gw, susp, motivo = suspeita_arp(list(arp_pares), info["gateway"], None)
+        if motivo != info.get("arp_alerta", ""):
+            info["arp_alerta"] = motivo
+            if susp:
+                log("seguranca", "ATENÇÃO: " + motivo)
+                avisar("Atenção: possível ataque na sua rede. " + motivo, "seguranca")
+        with lock:
+            for mac, ip in achados.items():
+                rot = ip == info["gateway"]
+                if mac not in disp:
+                    disp[mac] = {"ip": ip, "nome": "Roteador" if rot else "", "primeira": agora(),
+                                 "novo": not primeira and not rot}
+                    if not primeira and not rot:
+                        log("aparelho", f"Aparelho novo na rede: {ip} ({mac}).")
+                        avisar(f"Aparelho novo na rede {redes_conh.get(perfil['id'], {}).get('nome', '')}: {ip} ({mac}).", "novo")
+                        if winsound and conf("bipe"):
+                            winsound.Beep(1000, 400)
+                elif not ciclo1 and not disp[mac].get("online"):
+                    log("aparelho", f"{disp[mac].get('nome') or ip} entrou na rede.")
+                disp[mac]["ip"], disp[mac]["ultima"] = ip, agora()
+            for mac, d in disp.items():
+                if mac == "este-pc":
+                    continue
+                if not ciclo1 and d.get("online") and mac not in achados:
+                    log("aparelho", f"{d.get('nome') or d['ip']} saiu da rede.")
+                d["online"] = mac in achados
+            if info["ip"]:
+                d = disp.setdefault("este-pc", {"ip": info["ip"], "nome": socket.gethostname()[:40],
+                                                "primeira": agora(), "novo": False})
+                d.update(ip=info["ip"], online=True, ultima=agora(), meu=True)
+            salvar_disp()
+            pend = [(m, d["ip"]) for m, d in disp.items()
+                    if m != "este-pc" and d.get("online") and not d.get("nome") and not d.get("host") and m not in tentou]
+        if pend:  # tenta descobrir o nome que o aparelho usa na rede
+            tentou.update(m for m, _ in pend)
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                nomes = list(ex.map(lambda x: nome_host(x[1]), pend))
+            with lock:
+                for (m, _), n in zip(pend, nomes):
+                    if n and m in disp:
+                        disp[m]["host"] = n
+                salvar_disp()
+        with lock:
+            info["scan"], info["escaneando"] = agora(), False
+        ciclo1 = False
+        time.sleep(conf("int_scan"))
+
+
+
+@resiliente
+def loop_ping():
+    ciclos = 0
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        while True:
+            t0 = time.time()
+            with lock:
+                snap = dict(alvos)
+            nomes = list(snap)
+            res = list(ex.map(lambda n: snap[n](), nomes))
+            quando = agora()
+            with lock:
+                for n, ms in zip(nomes, res):
+                    hist.setdefault(n, deque(maxlen=HISTORICO)).append(ms)
+            ciclos += 1
+            try:  # se o arquivo estiver aberto no Excel, só pula esta gravação
+                if ciclos % 200 == 1 and os.path.exists(ARQ_PING) and os.path.getsize(ARQ_PING) > 10_000_000:
+                    os.replace(ARQ_PING, ARQ_PING + ".antigo")
+                novo = not os.path.exists(ARQ_PING)
+                with open(ARQ_PING, "a", newline="", encoding="utf-8") as f:
+                    w = csv.writer(f)
+                    if novo:
+                        w.writerow(["data_hora", "alvo", "latencia_ms"])
+                    for n, ms in zip(nomes, res):
+                        w.writerow([quando, n, "" if ms is None else ms])
+            except OSError:
+                pass
+            acompanhar(dict(zip(nomes, res)))
+            time.sleep(max(0.2, conf("int_ping") - (time.time() - t0)))
+
+
+# ---------------------------------------------------------------------------
+# v4: identificação de aparelhos, segurança, otimização, avisos do Windows
+# ---------------------------------------------------------------------------
+ocupado = set()
+ocupado_lock = threading.Lock()
+ARQ_REL = os.path.join(BASE, "Relatorio da rede.html")
+seg = {"itens": [], "nota": None, "quando": None, "rodando": False}
+otim = {"canais": None, "dns": None, "carga": None, "rodando": [], "trafego": None, "wifi_det": {}}
+atualiz = {"nova": None, "url": "", "notas": "", "checado": None, "erro": ""}
+ssdp_cache = {"t": 0, "dados": {}}
+net_ant = [None]
+
+
+def em_fundo(chave, f, *a):
+    """Roda f(*a) numa thread, no máximo uma de cada tipo por vez. Devolve False se já estava rodando."""
+    with ocupado_lock:
+        if chave in ocupado:
+            return False
+        ocupado.add(chave)
+        otim["rodando"] = sorted(ocupado)
+
+    def corpo():
+        try:
+            f(*a)
+        except Exception as e:
+            log("sistema", f"Erro em {chave}: {str(e)[:80]}")
+        finally:
+            with ocupado_lock:
+                ocupado.discard(chave)
+                otim["rodando"] = sorted(ocupado)
+    threading.Thread(target=corpo, daemon=True).start()
+    return True
+
+
+def ps(cmd, t=25):
+    """Roda um comando PowerShell e devolve o texto em UTF-8 (vazio fora do Windows ou se falhar)."""
+    if not WIN:
+        return ""
+    try:
+        b = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                            "[Console]::OutputEncoding=[Text.Encoding]::UTF8;" + cmd],
+                           capture_output=True, timeout=t, creationflags=SEM_JANELA).stdout
+        return b.decode("utf-8", "ignore")
+    except (subprocess.TimeoutExpired, OSError):
+        return ""
+
+
+def notificar(titulo, texto):
+    """Aviso no canto da tela do Windows (balão). O texto vai por variável de ambiente, nunca na linha de comando."""
+    if not WIN or not conf("notif_win"):
+        return
+
+    def corpo():
+        script = ("Add-Type -AssemblyName System.Windows.Forms,System.Drawing;"
+                  "$n=New-Object System.Windows.Forms.NotifyIcon;$n.Icon=[System.Drawing.SystemIcons]::Information;"
+                  "$n.Visible=$true;$n.ShowBalloonTip(8000,$env:PAINEL_T,$env:PAINEL_X,'Info');"
+                  "Start-Sleep -Seconds 9;$n.Dispose()")
+        try:
+            subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], timeout=30,
+                           creationflags=SEM_JANELA, env={**os.environ, "PAINEL_T": titulo[:60], "PAINEL_X": texto[:250]})
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+    threading.Thread(target=corpo, daemon=True).start()
+
+
+# ---- fabricantes (banco OUI embutido) --------------------------------------
+_oui = {}
+
+
+def carregar_oui(caminho=None):
+    caminho = caminho or os.path.join(os.path.dirname(os.path.abspath(__file__)), "fabricantes.bin")
+    try:
+        with open(caminho, "rb") as f:
+            raw = zlib.decompress(f.read())
+        n = int.from_bytes(raw[:4], "big")
+        nomes = raw[4:4 + n].decode("utf-8").split("\n")
+        resto = raw[4 + n:]
+        return {int.from_bytes(resto[i:i + 3], "big"): nomes[int.from_bytes(resto[i + 3:i + 5], "big")]
+                for i in range(0, len(resto) // 5 * 5, 5)}
+    except (OSError, zlib.error, ValueError, IndexError):
+        return {}
+
+
+def privado(mac):
+    """Endereço Wi-Fi 'privado' (aleatório): o segundo dígito é 2, 6, a ou e."""
+    return bool(re.match(r"^[0-9a-f][26ae]-", mac or ""))
+
+
+def fabricante(mac):
+    if not re.match(r"^([0-9a-f]{2}-){5}[0-9a-f]{2}$", mac or "") or privado(mac):
+        return ""
+    return _oui.get(int(mac[:8].replace("-", ""), 16), "")
+
+
+# ---- sondagens: NetBIOS, mDNS, SSDP/UPnP, portas, página web ---------------
+NB_REQ = b"\x13\x37\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x20CKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\x00\x00\x21\x00\x01"
+
+
+def ler_nbstat(r):
+    """Nome NetBIOS (o que o Windows mostra) a partir da resposta a um pedido NBSTAT."""
+    try:
+        i = 14 if r[12] & 0xC0 == 0xC0 else 12 + 34
+        i += 10
+        n = r[i]
+        i += 1
+        for _ in range(n):
+            nome, suf, flags = r[i:i + 15], r[i + 15], int.from_bytes(r[i + 16:i + 18], "big")
+            i += 18
+            if suf == 0 and not flags & 0x8000:
+                return re.sub(r"[^\w-]", "", nome.decode("ascii", "ignore").strip())[:40]
+    except IndexError:
+        pass
+    return ""
+
+
+def montar_dns(nome, tipo=1, id_=None, qu=False):
+    id_ = secrets.randbits(16) if id_ is None else id_
+    corpo = b"".join(bytes([len(p)]) + p.encode("ascii") for p in nome.strip(".").split(".")) + b"\x00"
+    return (id_.to_bytes(2, "big") + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + corpo
+            + tipo.to_bytes(2, "big") + (b"\x80\x01" if qu else b"\x00\x01"))
+
+
+def _nome_dns(r, i, prof=0):
+    """Lê um nome DNS (com compressão) e devolve (nome, posição seguinte)."""
+    partes, fim, saltos = [], None, 0
+    while True:
+        n = r[i]
+        if n == 0:
+            i += 1
+            break
+        if n & 0xC0 == 0xC0:
+            if fim is None:
+                fim = i + 2
+            i = ((n & 0x3F) << 8) | r[i + 1]
+            saltos += 1
+            if saltos > 10:
+                raise IndexError
+            continue
+        partes.append(r[i + 1:i + 1 + n].decode("utf-8", "ignore"))
+        i += 1 + n
+    return ".".join(partes), (fim if fim is not None else i)
+
+
+def ler_resposta_dns(r, id_=None):
+    """(rcode, [respostas]) de uma resposta DNS. Cada resposta é (tipo, texto). None se o pacote é inválido."""
+    try:
+        if len(r) < 12 or (id_ is not None and int.from_bytes(r[:2], "big") != id_) or not r[2] & 0x80:
+            return None
+        rcode = r[3] & 0x0F
+        qd, an = int.from_bytes(r[4:6], "big"), int.from_bytes(r[6:8], "big")
+        i = 12
+        for _ in range(qd):
+            _, i = _nome_dns(r, i)
+            i += 4
+        saida = []
+        for _ in range(an):
+            _, i = _nome_dns(r, i)
+            tipo, rdl = int.from_bytes(r[i:i + 2], "big"), int.from_bytes(r[i + 8:i + 10], "big")
+            i += 10
+            if tipo == 12:
+                saida.append((tipo, _nome_dns(r, i)[0]))
+            elif tipo == 1 and rdl == 4:
+                saida.append((tipo, ".".join(str(b) for b in r[i:i + 4])))
+            i += rdl
+        return rcode, saida
+    except (IndexError, ValueError):
+        return None
+
+
+def udp(ip, porta, pacote, t=1.0, tam=2048):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(t)
+    try:
+        s.sendto(pacote, (ip, porta))
+        return s.recvfrom(tam)[0]
+    except OSError:
+        return b""
+    finally:
+        s.close()
+
+
+def sonda_nbstat(ip):
+    return ler_nbstat(udp(ip, 137, NB_REQ, 0.8))
+
+
+def sonda_mdns(ip):
+    """Pergunta ao próprio aparelho (mDNS unicast) qual é o nome dele, ex.: Sala-TV.local."""
+    ptr = ".".join(reversed(ip.split("."))) + ".in-addr.arpa"
+    r = ler_resposta_dns(udp(ip, 5353, montar_dns(ptr, 12, 0, True), 1.0))
+    if r:
+        for tipo, txt in r[1]:
+            if tipo == 12:
+                return re.sub(r"[^\w-]", "", txt.split(".")[0])[:40]
+    return ""
+
+
+def ler_ssdp(texto):
+    """Cabeçalhos de uma resposta SSDP em minúsculas."""
+    h = {}
+    for ln in texto.splitlines()[1:]:
+        k, _, v = ln.partition(":")
+        if v:
+            h[k.strip().lower()] = v.strip()
+    return h
+
+
+def ler_upnp(xml):
+    """Nome, fabricante e modelo do aparelho a partir do XML de descrição UPnP (sem interpretar XML)."""
+    def campo(t):
+        m = re.search(r"<%s>([^<]{1,80})</%s>" % (t, t), xml)
+        return re.sub(r"[\x00-\x1f<>&]", "", m.group(1)).strip() if m else ""
+    return {"nome": campo("friendlyName"), "fab": campo("manufacturer"), "modelo": campo("modelName")}
+
+
+def ssdp_descobrir(rede, espera=3.0):
+    """Envia um M-SEARCH e coleta {ip: {server, location}} dos aparelhos que respondem."""
+    achados = {}
+    msg = ("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: ssdp:all\r\n\r\n").encode()
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.settimeout(0.5)
+        s.sendto(msg, ("239.255.255.250", 1900))
+        fim = time.time() + espera
+        while time.time() < fim:
+            try:
+                dados, (ip, _) = s.recvfrom(4096)
+            except socket.timeout:
+                continue
+            if ipaddress.ip_address(ip) in rede:
+                h = ler_ssdp(dados.decode("utf-8", "ignore"))
+                achados.setdefault(ip, {}).update({k: h[k][:120] for k in ("server", "location") if k in h})
+    except (OSError, ValueError):
+        pass
+    finally:
+        s.close()
+    return achados
+
+
+def baixar_descricao(ip, location):
+    """Baixa o XML de descrição UPnP, só se ele estiver no próprio aparelho (mesmo IP) e for http."""
+    u = urlsplit(location or "")
+    if u.scheme != "http" or u.hostname != ip or (u.port or 80) not in range(1, 65536):
+        return {}
+    try:
+        with urllib.request.urlopen(urllib.request.Request(location, headers=UA), timeout=2) as f:
+            return ler_upnp(f.read(65536).decode("utf-8", "ignore"))
+    except Exception:
+        return {}
+
+
+PORTAS = {21: "FTP", 22: "SSH", 23: "Telnet", 53: "DNS", 80: "Web", 139: "NetBIOS", 443: "Web seguro", 445: "Arquivos (SMB)",
+          548: "Arquivos Apple", 554: "Câmera (RTSP)", 631: "Impressão", 1883: "MQTT", 3000: "webOS", 3389: "Área remota (RDP)",
+          5555: "ADB", 5900: "VNC", 7000: "AirPlay", 8001: "Samsung TV", 8008: "Chromecast", 8009: "Chromecast",
+          8060: "Roku", 8080: "Web alternativa", 9100: "Impressão", 62078: "iPhone/iPad"}
+
+
+def sonda_portas(ip):
+    def um(p):
+        try:
+            socket.create_connection((ip, p), timeout=0.5).close()
+            return p
+        except OSError:
+            return None
+    with ThreadPoolExecutor(max_workers=len(PORTAS)) as ex:
+        return sorted(p for p in ex.map(um, PORTAS) if p)
+
+
+def ler_titulo(html, cab_server=""):
+    m = re.search(r"<title[^>]*>([^<]{1,80})", html, re.I)
+    t = re.sub(r"[\x00-\x1f<>&\"']", "", m.group(1)).strip() if m else ""
+    return t[:60] or re.sub(r"[\x00-\x1f<>&\"']", "", cab_server)[:40]
+
+
+def sonda_web(ip, portas):
+    if 80 not in portas:
+        return ""
+    try:
+        with urllib.request.urlopen(urllib.request.Request(f"http://{ip}/", headers=UA), timeout=2) as f:
+            return ler_titulo(f.read(8192).decode("utf-8", "ignore"), f.headers.get("Server", ""))
+    except Exception as e:
+        cab = getattr(e, "headers", None)
+        return ler_titulo("", cab.get("Server", "") if cab else "")
+
+
+TIPOS_PT = {"roteador": "Roteador", "rede": "Equipamento de rede", "celular": "Celular ou tablet", "computador": "Computador",
+            "tv": "TV ou streaming", "impressora": "Impressora", "camera": "Câmera", "console": "Videogame",
+            "assistente": "Caixa de som inteligente", "iot": "Dispositivo inteligente", "armazenamento": "Armazenamento (NAS)",
+            "outro": "Não identificado"}
+# (fabricante em minúsculas contém ...) -> tipo
+FAB_TIPO = [
+    (("hikvision", "dahua", "reolink", "foscam", "ezviz", "imou", "axis comm", "wyze", "amcrest", "vivotek"), "camera"),
+    (("nintendo", "sony interactive"), "console"),
+    (("espressif", "tuya", "shelly", "itead", "sonoff", "hangzhou", "yeelight", "broadlink", "philips lighting", "signify",
+      "ecobee", "nest labs", "sengled", "lifx", "meross", "smartthings"), "iot"),
+    (("roku", "vizio", "tcl", "hisense", "skyworth", "chromecast", "arcadyan"), "tv"),
+    (("epson", "brother", "lexmark", "xerox", "ricoh", "kyocera", "canon", "konica"), "impressora"),
+    (("synology", "qnap", "western digital", "buffalo"), "armazenamento"),
+    (("tp-link", "d-link", "netgear", "intelbras", "ubiquiti", "mikrotik", "zyxel", "tenda", "cisco", "aruba", "huawei technologies",
+      "zte", "mercusys", "linksys", "fiberhome", "multilaser", "technicolor", "sagemcom", "askey", "ruijie", "eero"), "rede"),
+    (("apple",), "apple"),
+    (("samsung", "xiaomi", "oneplus", "oppo", "vivo", "realme", "motorola", "honor", "nothing", "murata", "fn-link"), "celular"),
+    (("dell", "lenovo", "asustek", "giga-byte", "micro-star", "intel", "liteon", "azurewave", "microsoft", "raspberry", "realtek",
+      "hon hai", "foxconn", "compal", "quanta", "pegatron", "acer", "msi", "hewlett", "hp inc", "gigabyte", "wistron", "inventec",
+      "mediatek", "qualcomm", "broadcom"), "computador"),
+]
+
+
+def classificar(d, gateway=False):
+    """(tipo, motivo curto) de um aparelho, usando o que se sabe dele. Sempre devolve algum tipo."""
+    if d.get("tipo_manual") in TIPOS_PT:
+        return d["tipo_manual"], "definido por você"
+    if d.get("meu"):
+        return "computador", "este computador"
+    if gateway:
+        return "roteador", "é o gateway"
+    fab = (d.get("fab") or d.get("upnp_fab") or "").lower()
+    nome = " ".join([d.get("nome") or "", d.get("host") or "", d.get("nb") or "", d.get("mdns") or "",
+                     d.get("upnp_nome") or "", d.get("modelo") or ""]).lower()
+    portas = set(d.get("portas") or [])
+    srv = (d.get("ssdp_server") or "").lower()
+    if re.search(r"iphone|ipad|galaxy|android|pixel|redmi|xiaomi|poco|moto|oneplus|huawei|honor|\bsm-|celular|phone", nome):
+        return "celular", "pelo nome"
+    if re.search(r"macbook|imac|desktop|laptop|notebook|\bpc\b|-pc|pc-|ideapad|thinkpad|inspiron|vivobook|windows", nome):
+        return "computador", "pelo nome"
+    if re.search(r"\btv\b|^tv|-tv|tv-|roku|chromecast|firestick|fire-tv|bravia|webos|tizen|apple-?tv|androidtv|shield", nome):
+        return "tv", "pelo nome"
+    if re.search(r"echo|alexa|google-?home|nest-?(mini|audio|hub)|homepod|sonos", nome):
+        return "assistente", "pelo nome"
+    if re.search(r"impress|print|laserjet|deskjet|officejet|epson|brother|canon|pixma", nome):
+        return "impressora", "pelo nome"
+    if re.search(r"xbox|playstation|ps[345]|nintendo|switch", nome):
+        return "console", "pelo nome"
+    if portas & {8008, 8009, 8060, 8001, 3000} or "dlna" in srv and "tv" in nome:
+        return "tv", "portas de TV/streaming"
+    if portas & {631, 9100}:
+        return "impressora", "portas de impressão"
+    if 554 in portas:
+        return "camera", "porta de vídeo (RTSP)"
+    if 62078 in portas:
+        return "celular", "sincronização de iPhone/iPad"
+    if portas & {3389, 445, 139} and not portas & {631, 9100}:
+        return "computador", "compartilhamento do Windows"
+    for chaves, tipo in FAB_TIPO:
+        if any(c in fab for c in chaves):
+            if tipo == "apple":
+                if portas & {7000} and not portas & {62078}:
+                    return "tv", "Apple com AirPlay"
+                return "celular", "fabricante Apple"
+            if tipo == "rede" and 80 not in portas and 443 not in portas:
+                return "iot", "fabricante de equipamento de rede"
+            return tipo, "pelo fabricante"
+    if privado(d.get("mac_real") or ""):
+        return "celular", "endereço Wi-Fi privado (provável)"
+    return "outro", "sem informações suficientes"
+
+
+def identificar(mac, ip, ssdp):
+    """Junta tudo o que dá para descobrir de um aparelho. Chamado em threads, sem travar o lock."""
+    r = {"nb": sonda_nbstat(ip), "mdns": sonda_mdns(ip)}
+    r["portas"] = sonda_portas(ip)
+    r["web"] = sonda_web(ip, r["portas"])
+    s = ssdp.get(ip) or {}
+    r["ssdp_server"] = s.get("server", "")
+    up = baixar_descricao(ip, s.get("location")) if s.get("location") else {}
+    r["upnp_nome"], r["upnp_fab"], r["modelo"] = up.get("nome", ""), up.get("fab", ""), up.get("modelo", "")
+    return r
+
+
+@resiliente
+def loop_ident():
+    """Descobre fabricante, tipo, nome e portas de cada aparelho. Cada um é refeito a cada 6 horas."""
+    while True:
+        time.sleep(8)
+        if not varrer_liberado():
+            continue
+        with lock:
+            gw = info["gateway"]
+            fila = [(m, d["ip"]) for m, d in disp.items()
+                    if m != "este-pc" and d.get("online") and time.time() - d.get("ident_t", 0) > 6 * 3600]
+        if not fila:
+            time.sleep(10)
+            continue
+        if time.time() - ssdp_cache["t"] > 300 and info.get("rede"):
+            ssdp_cache["dados"] = ssdp_descobrir(ipaddress.ip_network(info["rede"]))
+            ssdp_cache["t"] = time.time()
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            res = list(ex.map(lambda x: identificar(x[0], x[1], ssdp_cache["dados"]), fila))
+        with lock:
+            for (m, ip), r in zip(fila, res):
+                if m in disp:
+                    d = disp[m]
+                    novas = (set(r["portas"]) - set(d.get("portas") or [])) & set(PORTAS_RUINS) if d.get("ident_t") else set()
+                    if novas:
+                        txt = f"{d.get('nome') or ip} abriu uma porta de risco: " + ", ".join(f"{p} ({PORTAS_RUINS[p]})" for p in sorted(novas)) + "."
+                        log("seguranca", txt)
+                        avisar(txt, "seguranca")
+                    d.update(r)
+                    d["ident_t"] = time.time()
+                    d["fab"] = fabricante(m)
+                    d["mac_real"] = m
+                    d["tipo"], d["tipo_motivo"] = classificar(d, ip == gw)
+            salvar_disp()
+
+
+# ---- segurança ---------------------------------------------------------------
+DNS_CONHECIDOS = {"1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9", "149.112.112.112", "208.67.222.222", "208.67.220.220",
+                  "94.140.14.14", "94.140.15.15", "76.76.2.0", "76.76.10.0"}
+PORTAS_RUINS = {23: "Telnet (sem criptografia)", 21: "FTP (sem criptografia)", 5900: "VNC (controle remoto)",
+                3389: "Área de trabalho remota", 5555: "Depuração Android (ADB)"}
+
+
+def ler_wifi_seg(texto):
+    """(autenticação, criptografia, canal, tipo de rádio) da conexão Wi-Fi atual, em 'netsh wlan show interfaces'."""
+    def c(rx):
+        m = re.search(rx, texto, re.M | re.I)
+        return m.group(1).strip() if m else ""
+    canal = c(r"^\s*(?:Canal|Channel)\s*:\s*(\d+)")
+    return (c(r"^\s*(?:Autentica\S*|Authentication)\s*:\s*(.+)$"), c(r"^\s*(?:Criptografia|Cipher)\s*:\s*(.+)$"),
+            int(canal) if canal else None, c(r"^\s*(?:Tipo de r\S*dio|Radio type)\s*:\s*(.+)$"))
+
+
+def ler_netstat(texto):
+    """Portas TCP abertas para a rede neste computador (as que escutam em 0.0.0.0 ou [::])."""
+    portas = set()
+    for m in re.finditer(r"^\s*TCP\s+(?:0\.0\.0\.0|\[::\]):(\d+)\s+\S+\s+(?:LISTENING|OUVINDO|ESCUTANDO)\s+\d+", texto, re.M | re.I):
+        portas.add(int(m.group(1)))
+    return sorted(portas)
+
+
+def ler_arp_pares(texto, rede):
+    """[(ip, mac)] de 'arp -a', sem perder aparelhos que usam o mesmo endereço físico para vários IPs."""
+    pares = []
+    for ip, mac in re.findall(r"(\d+\.\d+\.\d+\.\d+)\s+([0-9a-f]{2}(?:[-:][0-9a-f]{2}){5})", texto, re.I):
+        mac = mac.lower().replace(":", "-")
+        try:
+            a = ipaddress.ip_address(ip)
+        except ValueError:
+            continue
+        if (mac not in ("ff-ff-ff-ff-ff-ff", "00-00-00-00-00-00") and not mac.startswith("01-00-5e")
+                and a in rede and a not in (rede.broadcast_address, rede.network_address)):
+            pares.append((ip, mac))
+    return pares
+
+
+def suspeita_arp(pares, gw, gw_mac_antigo):
+    """Sinais de ataque na rede: o 'roteador' mudou de endereço físico, ou outro aparelho responde pelo IP do roteador."""
+    mac_gw = next((m for i, m in pares if i == gw), None)
+    if not mac_gw:
+        return None, False, ""
+    outros = [i for i, m in pares if m == mac_gw and i != gw]
+    if outros:
+        return mac_gw, True, f"O mesmo aparelho responde pelo roteador ({gw}) e por {outros[0]}."
+    if gw_mac_antigo and gw_mac_antigo != mac_gw:
+        return mac_gw, True, "O endereço físico do roteador mudou. Pode ser troca de equipamento ou um ataque."
+    return mac_gw, False, ""
+
+
+def item(nivel, titulo, detalhe, dica=""):
+    return {"nivel": nivel, "titulo": titulo, "detalhe": detalhe, "dica": dica}
+
+
+def avaliar_seguranca(c):
+    """Transforma o que foi coletado em uma lista de verificações e uma nota de 0 a 100. Função pura."""
+    it = []
+    auth = (c.get("wifi_auth") or "").lower()
+    if auth:
+        cif = (c.get("wifi_cipher") or "").lower()
+        if "wpa3" in auth or "sae" in auth:
+            it.append(item("ok", "Wi-Fi com WPA3", "Sua rede usa a criptografia mais moderna."))
+        elif "wpa2" in auth and "ccmp" in cif or ("wpa2" in auth and not cif):
+            it.append(item("ok", "Wi-Fi com WPA2 (AES)", "Criptografia forte. Se o roteador aceitar, WPA3 é ainda melhor."))
+        elif "wpa2" in auth:
+            it.append(item("aviso", "Wi-Fi com WPA2, mas com criptografia fraca", f"A criptografia em uso é {c.get('wifi_cipher')}.",
+                           "No roteador, escolha WPA2 com AES (ou WPA3) e desligue o TKIP."))
+        elif "wpa" in auth:
+            it.append(item("ruim", "Wi-Fi com WPA antigo", "Esse padrão tem falhas conhecidas.", "No roteador, mude para WPA2/WPA3."))
+        elif "wep" in auth or auth in ("open", "aberta", "aberto") or "abert" in auth:
+            it.append(item("ruim", "Wi-Fi sem proteção adequada", "Qualquer pessoa por perto pode entrar ou espiar o tráfego.",
+                           "No roteador, ative WPA2 ou WPA3 com uma senha longa."))
+        else:
+            it.append(item("info", "Segurança do Wi-Fi", f"Padrão detectado: {c.get('wifi_auth')}."))
+    fw = c.get("firewall")
+    if isinstance(fw, dict) and fw:
+        off = [n for n, v in fw.items() if v is False]
+        it.append(item("ruim", "Firewall do Windows desligado", "Perfil sem proteção: " + ", ".join(off) + ".",
+                       "Abra Segurança do Windows > Firewall e proteção de rede e ligue.") if off else
+                  item("ok", "Firewall do Windows ligado", "Todos os perfis estão protegidos."))
+    df = c.get("defender")
+    if isinstance(df, dict):
+        if df.get("tempo_real") is False:
+            it.append(item("ruim", "Antivírus em tempo real desligado", "O Microsoft Defender não está vigiando agora.",
+                           "Abra Segurança do Windows > Proteção contra vírus e ameaças e ligue."))
+        elif isinstance(df.get("assinatura_dias"), int) and df["assinatura_dias"] > 7:
+            it.append(item("aviso", "Antivírus desatualizado", f"A base de ameaças tem {df['assinatura_dias']} dias.",
+                           "Abra o Windows Update e instale as atualizações."))
+        elif df.get("tempo_real"):
+            it.append(item("ok", "Antivírus ativo e atualizado", "Microsoft Defender protegendo em tempo real."))
+    elif c.get("coletou") and df is None:
+        it.append(item("info", "Antivírus", "Não consegui ler o estado do Defender (pode haver outro antivírus instalado)."))
+    dias = c.get("atualizacao_dias")
+    if isinstance(dias, int):
+        if dias > 60:
+            it.append(item("aviso", "Windows sem atualizações recentes", f"A última atualização instalada tem {dias} dias.",
+                           "Abra Configurações > Windows Update e instale o que estiver pendente."))
+        else:
+            it.append(item("ok", "Windows atualizado", f"Última atualização instalada há {dias} dias."))
+    if c.get("rdp") is True:
+        it.append(item("aviso", "Área de trabalho remota ligada neste computador", "Quem estiver na sua rede pode tentar entrar.",
+                       "Se você não usa, desligue em Configurações > Sistema > Área de Trabalho Remota."))
+    abertas = [p for p in (c.get("portas_pc") or []) if p in PORTAS_RUINS]
+    if abertas:
+        it.append(item("aviso", "Portas sensíveis abertas neste computador", ", ".join(f"{p} ({PORTAS_RUINS[p]})" for p in abertas) + ".",
+                       "Feche os programas que usam essas portas se você não precisa deles."))
+    elif c.get("portas_pc") is not None and c.get("coletou"):
+        it.append(item("ok", "Nenhuma porta sensível aberta neste computador", f"{len(c['portas_pc'])} portas escutando, nenhuma de risco alto."))
+    dns = [d for d in (c.get("dns") or []) if IP_RE.match(d)]
+    if dns:
+        gw = c.get("gateway")
+        estranhos = [d for d in dns if d not in DNS_CONHECIDOS and d != gw and not ipaddress.ip_address(d).is_private]
+        if estranhos:
+            it.append(item("aviso", "DNS desconhecido", "Seu DNS é " + ", ".join(estranhos) + ". Um DNS adulterado pode levar a sites falsos.",
+                           "Se você não escolheu esse DNS, troque por 1.1.1.1 ou 8.8.8.8 e confira o roteador."))
+        else:
+            it.append(item("ok", "DNS confiável", "Servidores: " + ", ".join(dns) + "."))
+    if c.get("uac") == 0:
+        it.append(item("ruim", "Controle de Conta de Usuário desligado", "Programas podem mudar o sistema sem pedir sua confirmação.",
+                       "Abra Configurações de Controle de Conta de Usuário no menu Iniciar e suba o controle."))
+    elif c.get("uac") == 1:
+        it.append(item("ok", "Controle de Conta de Usuário ligado", "O Windows pede confirmação antes de mudanças no sistema."))
+    if c.get("gemea"):
+        it.append(item("ruim", "Rede falsa com o mesmo nome da sua", "Há uma rede chamada " + str(c["gemea"])[:40] + ", sem senha, por perto. Pode ser um ponto de acesso falso para roubar dados.",
+                       "Não conecte nela. Confira se o seu aparelho está na rede certa e, se não reconhecer, avise quem administra o local."))
+    if c.get("bloqueios"):
+        it.append(item("aviso" if c["bloqueios"] >= 5 else "info", f"{c['bloqueios']} tentativa(s) suspeita(s) de acessar o painel foram bloqueadas",
+                       "Algum programa ou site tentou falar com a Sentinela sem a chave correta. Nada foi alterado.",
+                       "Se isso se repetir, feche programas desconhecidos e rode um antivírus."))
+    if c.get("senha_dias") is not None or c.get("rot_ok") is not None:
+        sd = c.get("senha_dias")
+        if sd is None:
+            it.append(item("info", "Troca da senha do roteador não registrada", "A Sentinela não sabe quando a senha do Wi-Fi e a do painel do roteador foram trocadas pela última vez.",
+                           "Na aba Roteador, gere uma senha forte, troque no roteador e clique em Já troquei."))
+        elif sd > 365:
+            it.append(item("info", "Senha do roteador antiga", f"A última troca registrada foi há {sd} dias.", "Vale trocar pelo menos uma vez por ano, na aba Roteador."))
+        else:
+            it.append(item("ok", "Senha do roteador trocada recentemente", f"Última troca registrada há {sd} dias."))
+    if c.get("smb1") == 1:
+        it.append(item("ruim", "SMBv1 ligado neste computador", "Protocolo antigo de arquivos, usado por vírus como o WannaCry.",
+                       "Desligue em Painel de Controle > Programas > Ativar ou desativar recursos do Windows > Suporte a Compartilhamento de Arquivos SMB 1.0."))
+    if c.get("upnp_gw"):
+        it.append(item("info", "UPnP ligado no roteador", "Programas da sua rede podem abrir portas para a internet sem avisar.",
+                       "Se você não usa jogos ou consoles que exigem isso, desligue o UPnP no painel do roteador."))
+    if c.get("integridade") == "alterado":
+        it.append(item("ruim", "O programa foi modificado depois de instalado", "Os arquivos da Sentinela não são mais os que o instalador gravou.",
+                       "Rode o instalador de novo para restaurar. Se você não mexeu, verifique se há algo estranho neste computador."))
+    elif c.get("integridade") == "ok":
+        it.append(item("ok", "Programa íntegro", "Os arquivos da Sentinela são exatamente os do instalador."))
+    if c.get("arp_suspeito"):
+        it.append(item("ruim", "Sinal de ataque na rede local (ARP)", c["arp_suspeito"],
+                       "Se você não trocou o roteador, desconecte aparelhos desconhecidos e troque a senha do Wi-Fi."))
+    devs = c.get("aparelhos") or []
+    for d in devs:
+        ruins = [p for p in (d.get("portas") or []) if p in (23, 21, 5900, 5555)]
+        if ruins:
+            nome = d.get("nome") or d.get("host") or d.get("ip")
+            it.append(item("aviso", f"{nome} tem portas inseguras abertas",
+                           ", ".join(f"{p} ({PORTAS_RUINS[p]})" for p in ruins) + ".",
+                           "Atualize o aparelho ou desative esse serviço nas configurações dele."))
+    novos = [d for d in devs if d.get("novo")]
+    if novos:
+        it.append(item("aviso", f"{len(novos)} aparelho(s) novo(s) ainda não confirmado(s)", ", ".join((d.get("nome") or d["ip"]) for d in novos[:5]) + ".",
+                       "Em Aparelhos, clique em É meu aparelho nos que você reconhece. Se algum não for seu, troque a senha do Wi-Fi."))
+    elif devs:
+        it.append(item("ok", "Todos os aparelhos foram confirmados", f"{len(devs)} aparelhos conhecidos na rede."))
+    desc = [d for d in devs if d.get("online") and d.get("tipo") == "outro" and not d.get("nome")]
+    if desc:
+        it.append(item("info", f"{len(desc)} aparelho(s) online sem identificação", ", ".join(d["ip"] for d in desc[:6]) + ".",
+                       "Dê um nome a eles em Aparelhos. Se não reconhecer, pode ser intruso."))
+    if c.get("roteador_http") and not c.get("roteador_https"):
+        it.append(item("info", "Painel do roteador sem HTTPS", "Ao entrar no roteador, a senha trafega sem criptografia dentro da sua rede.",
+                       "Entre no painel só de um aparelho confiável e use uma senha forte e única."))
+    peso = {"ruim": 22, "aviso": 8}
+    nota = max(0, 100 - sum(peso.get(x["nivel"], 0) for x in it)) if it else None
+    return it, nota
+
+
+def coletar_seguranca():
+    """Coleta os fatos (Windows) e monta a avaliação. Fora do Windows só avalia o que a rede mostra."""
+    c = {"gateway": info["gateway"], "coletou": WIN}
+    if WIN:
+        c["wifi_auth"], c["wifi_cipher"], c["canal"], c["radio"] = ler_wifi_seg(rodar(["netsh", "wlan", "show", "interfaces"], 6))
+        c["portas_pc"] = ler_netstat(rodar(["netstat", "-an", "-p", "tcp"], 15))
+        out = ps("$r=@{};"
+                 "try{$r.fw=@{};Get-NetFirewallProfile|%{$r.fw[$_.Name]=[bool]$_.Enabled}}catch{};"
+                 "try{$m=Get-MpComputerStatus;$r.df=@{tempo_real=[bool]$m.RealTimeProtectionEnabled;assinatura_dias=[int]$m.AntivirusSignatureAge}}catch{};"
+                 "try{$r.rdp=((Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server').fDenyTSConnections -eq 0)}catch{};"
+                 "try{$h=Get-HotFix|?{$_.InstalledOn}|sort InstalledOn -Descending|select -First 1;if($h){$r.hf=[int]((Get-Date)-$h.InstalledOn).TotalDays}}catch{};"
+                 "try{$r.uac=[int](Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System').EnableLUA}catch{};"
+                 "try{$v=(Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\LanmanServer\\Parameters').SMB1;if($v -ne $null){$r.smb1=[int]$v}}catch{};"
+                 "try{$r.dns=@(Get-DnsClientServerAddress -AddressFamily IPv4|%{$_.ServerAddresses}|select -Unique)}catch{};"
+                 "$r|ConvertTo-Json -Compress -Depth 4")
+        try:
+            j = json.loads(out[out.index("{"):out.rindex("}") + 1])
+        except ValueError:
+            j = {}
+        c["firewall"] = j.get("fw") if isinstance(j.get("fw"), dict) else None
+        c["defender"] = j.get("df") if isinstance(j.get("df"), dict) else None
+        c["rdp"] = j.get("rdp") if isinstance(j.get("rdp"), bool) else None
+        c["atualizacao_dias"] = j.get("hf") if isinstance(j.get("hf"), int) else None
+        c["smb1"] = j.get("smb1") if isinstance(j.get("smb1"), int) else None
+        c["uac"] = j.get("uac") if isinstance(j.get("uac"), int) else None
+        d = j.get("dns")
+        c["dns"] = [x for x in ([d] if isinstance(d, str) else d or []) if isinstance(x, str)]
+    with lock:
+        c["aparelhos"] = [{"ip": d["ip"], "nome": d.get("nome"), "host": d.get("host"), "portas": d.get("portas"), "novo": d.get("novo"),
+                           "tipo": d.get("tipo"), "online": d.get("online")} for m, d in disp.items() if m != "este-pc"]
+        gwd = next((d for d in disp.values() if d["ip"] == info["gateway"]), {})
+    c["roteador_http"] = 80 in (gwd.get("portas") or [])
+    c["roteador_https"] = 443 in (gwd.get("portas") or [])
+    c["arp_suspeito"] = info.get("arp_alerta", "")
+    c["integridade"] = info.get("integridade")
+    rr = redes_conh.get(perfil["id"], {})
+    c["senha_dias"] = dias_desde(rr.get("senha_trocada"))
+    c["rot_ok"] = len(rr.get("lista", [])) if rr else None
+    c["bloqueios"] = bloq["total"]
+    c["gemea"] = otim.get("gemea")
+    c["upnp_gw"] = bool(ssdp_cache["dados"].get(info["gateway"]))
+    itens, nota = avaliar_seguranca(c)
+    with lock:
+        seg.update(itens=itens, nota=nota, quando=agora())
+    log("seguranca", f"Verificação de segurança: nota {nota}/100, {sum(1 for i in itens if i['nivel'] in ('ruim', 'aviso'))} ponto(s) de atenção.")
+
+
+@resiliente
+def loop_seg():
+    time.sleep(40)
+    while True:
+        em_fundo("seguranca", coletar_seguranca)
+        time.sleep(30 * 60)
+
+
+# ---- otimização: canais Wi-Fi, DNS, bufferbloat, tráfego --------------------
+def ler_redes_wifi(texto):
+    """[{ssid, bssid, sinal, canal}] das redes vizinhas, a partir de 'netsh wlan show networks mode=bssid'."""
+    redes, ssid, auth, vistos = [], "", "", False
+    atual = None
+    for ln in texto.splitlines():
+        m = re.match(r"^\s*SSID\s+\d+\s*:\s*(.*)$", ln)
+        if m:
+            ssid, auth, vistos = m.group(1).strip(), "", False
+            continue
+        m = re.match(r"^\s*(?:Autentica\S*|Authentication)\s*:\s*(.+?)\s*$", ln, re.I)
+        if m and not vistos:  # a autenticação vem no cabeçalho da rede, antes dos BSSID
+            auth = m.group(1)
+            continue
+        m = re.match(r"^\s*BSSID\s+\d+\s*:\s*([0-9a-fA-F:-]{17})", ln)
+        if m:
+            vistos = True
+            atual = {"ssid": ssid[:32], "auth": auth, "bssid": m.group(1).lower().replace(":", "-"), "sinal": None, "canal": None}
+            redes.append(atual)
+            continue
+        if atual:
+            m = re.match(r"^\s*(?:Sinal|Signal)\s*:\s*(\d+)\s*%", ln, re.I)
+            if m:
+                atual["sinal"] = int(m.group(1))
+            m = re.match(r"^\s*(?:Canal|Channel)\s*:\s*(\d+)", ln, re.I)
+            if m:
+                atual["canal"] = int(m.group(1))
+    return [r for r in redes if r["canal"] and r["sinal"] is not None]
+
+
+def achar_gemea(redes, meu_ssid, meu_bssid, minha_auth):
+    """Nome de uma rede com o MESMO nome da sua, sem senha, enquanto a sua tem senha: assinatura de ponto de acesso falso."""
+    if not meu_ssid or re.search(r"abert|open|nenhum|none", minha_auth or "", re.I) or not minha_auth:
+        return None
+    for r in redes:
+        if r["ssid"] == meu_ssid and r["bssid"] != meu_bssid and re.search(r"abert|open|wep", r.get("auth", ""), re.I):
+            return r["ssid"]
+    return None
+
+
+def analisar_canais(redes, meu_canal, meu_bssid=None):
+    """Compara o seu canal com os canais livres. Em 2,4 GHz canais próximos se atrapalham (só 1, 6 e 11 não se sobrepõem)."""
+    if not meu_canal:
+        return None
+    outras = [r for r in redes if r["bssid"] != meu_bssid]
+    r = {"meu_canal": meu_canal, "vizinhas": len(outras), "banda": "2,4 GHz" if meu_canal <= 14 else "5 GHz"}
+    if meu_canal <= 14:
+        def carga(c):
+            return sum(x["sinal"] * max(0, 1 - abs(x["canal"] - c) / 5) for x in outras if x["canal"] <= 14)
+        pontos = {c: round(carga(c)) for c in (1, 6, 11)}
+        pontos[meu_canal] = round(carga(meu_canal))
+        melhor = min((1, 6, 11), key=lambda c: (pontos[c], abs(c - meu_canal)))
+        r.update(pontos=pontos, melhor=melhor, mesmo=sum(1 for x in outras if x["canal"] == meu_canal))
+        agora_, mel = pontos[meu_canal], pontos[melhor]
+        r["tem_5"] = any(x["canal"] > 14 for x in redes if x["ssid"] and x["ssid"] == next((y["ssid"] for y in redes if y["bssid"] == meu_bssid), None))
+        if melhor != meu_canal and agora_ - mel >= 40 and agora_ > mel * 1.3:
+            r["dica"] = f"O canal {meu_canal} está disputado por {r['mesmo']} rede(s) vizinha(s). Trocar o canal do roteador para {melhor} deve melhorar."
+            r["nivel"] = "aviso"
+        elif meu_canal not in (1, 6, 11) and agora_ > mel:
+            r["dica"] = f"O canal {meu_canal} se sobrepõe a canais vizinhos. Os canais 1, 6 e 11 são os mais limpos; o {melhor} é o menos disputado."
+            r["nivel"] = "aviso"
+        else:
+            r["dica"] = "Seu canal está bem posicionado em relação às redes vizinhas."
+            r["nivel"] = "ok"
+        if r["tem_5"]:
+            r["dica"] += " Sua rede também aparece em 5 GHz: se o aparelho ficar perto do roteador, prefira essa faixa (mais rápida)."
+    else:
+        mesmo = sum(1 for x in outras if x["canal"] == meu_canal)
+        r.update(mesmo=mesmo, nivel="ok" if mesmo <= 2 else "aviso",
+                 dica="Você está em 5 GHz, a faixa mais rápida e menos congestionada." +
+                      ("" if mesmo <= 2 else f" Há {mesmo} redes no mesmo canal; mude o canal do roteador."))
+    return r
+
+
+def escanear_canais():
+    if not WIN:
+        return
+    meu = rodar(["netsh", "wlan", "show", "interfaces"], 6)
+    auth, cif, canal, radio = ler_wifi_seg(meu)
+    mb = re.search(r"^\s*BSSID\s*:\s*([0-9a-fA-F:-]{17})", meu, re.M)
+    redes = ler_redes_wifi(rodar(["netsh", "wlan", "show", "networks", "mode=bssid"], 15))
+    if not canal:
+        otim["canais"] = {"erro": "Você não está conectado por Wi-Fi (ou o Windows não informou o canal)."}
+    elif not redes:
+        otim["canais"] = {"meu_canal": canal, "erro": "O Windows não deixou ler as redes vizinhas. Ative a Localização em Configurações > Privacidade e segurança > Localização."}
+    else:
+        otim["canais"] = analisar_canais(redes, canal, mb.group(1).lower().replace(":", "-") if mb else None)
+    otim["wifi_det"] = {"auth": auth, "radio": radio, "canal": canal}
+    nome, _ = ler_wifi(meu)
+    novo = achar_gemea(redes, nome, mb.group(1).lower().replace(":", "-") if mb else None, auth)
+    if novo and not otim.get("gemea"):
+        log("seguranca", f"ATENÇÃO: há uma rede sem senha com o mesmo nome da sua ({novo}).")
+        avisar(f"Atenção: existe uma rede sem senha com o mesmo nome da sua ({novo}). Não conecte nela.", "seguranca")
+    otim["gemea"] = novo
+
+
+@resiliente
+def loop_canais():
+    time.sleep(25)
+    while True:
+        em_fundo("canais", escanear_canais)
+        time.sleep(300)
+
+
+DNS_TESTE = [("Cloudflare", "1.1.1.1"), ("Google", "8.8.8.8"), ("Quad9", "9.9.9.9"), ("OpenDNS", "208.67.222.222"), ("AdGuard", "94.140.14.14")]
+DOMINIOS = ["google.com", "youtube.com", "globo.com", "uol.com.br", "netflix.com", "whatsapp.com", "mercadolivre.com.br", "instagram.com"]
+
+
+def consulta_dns(servidor, nome, t=2.0):
+    """Tempo (ms) de uma consulta DNS direta ao servidor; None se falhar."""
+    id_ = secrets.randbits(16)
+    t0 = time.time()
+    r = ler_resposta_dns(udp(servidor, 53, montar_dns(nome, 1, id_), t), id_)
+    return max(1, round((time.time() - t0) * 1000)) if r and r[0] == 0 and r[1] else None
+
+
+def mediana(v):
+    v = sorted(v)
+    return v[len(v) // 2] if v else None
+
+
+def comparar_dns(medidas, atual):
+    """medidas: {nome: (servidor, [ms ou None])}. Devolve a lista ordenada e uma recomendação."""
+    linhas = []
+    for nome, (srv, ms) in medidas.items():
+        ok = [x for x in ms if x is not None]
+        linhas.append({"nome": nome, "servidor": srv, "ms": mediana(ok), "falhas": len(ms) - len(ok), "atual": srv in atual})
+    linhas.sort(key=lambda x: (x["ms"] is None, x["ms"] or 0))
+    melhor = linhas[0] if linhas and linhas[0]["ms"] is not None else None
+    meu = next((x for x in linhas if x["atual"] and x["ms"] is not None), None)
+    rec = ""
+    if melhor and meu and not melhor["atual"] and meu["ms"] - melhor["ms"] >= 10 and meu["ms"] > melhor["ms"] * 1.3:
+        rec = f"O DNS {melhor['nome']} ({melhor['servidor']}) respondeu em {melhor['ms']} ms, contra {meu['ms']} ms do que você usa agora. Vale trocar."
+    elif melhor and not meu:
+        rec = f"O mais rápido foi o {melhor['nome']} ({melhor['servidor']}), com {melhor['ms']} ms."
+    elif melhor:
+        rec = "O DNS que você usa já está entre os mais rápidos."
+    return linhas, rec
+
+
+def testar_dns():
+    atual = []
+    if WIN:
+        atual = [d for d in ps("(Get-DnsClientServerAddress -AddressFamily IPv4|%{$_.ServerAddresses}|select -Unique) -join ' '", 10).split() if IP_RE.match(d)]
+    elif info["gateway"]:
+        atual = [info["gateway"]]
+    cand = {("Seu DNS atual" if i == 0 else f"Seu DNS atual ({i + 1})"): (s, None) for i, s in enumerate(atual[:2])}
+    for n, s in DNS_TESTE:
+        if s not in atual:
+            cand[n] = (s, None)
+    tarefas = [(n, s, d) for n, (s, _) in cand.items() for d in DOMINIOS]
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        tempos = list(ex.map(lambda x: consulta_dns(x[1], x[2]), tarefas))
+    medidas = {n: (s, [t_ for (n2, _, _), t_ in zip(tarefas, tempos) if n2 == n]) for n, (s, _) in cand.items()}
+    linhas, rec = comparar_dns(medidas, set(atual))
+    melhor = next((x for x in linhas if x["ms"] is not None), None)
+    sug = {"nome": melhor["nome"], "servidor": melhor["servidor"], "ms": melhor["ms"]} if melhor and not melhor["atual"] and melhor["servidor"] in DNS_PARES else None
+    otim["dns"] = {"quando": agora(), "linhas": linhas, "rec": rec, "melhor": sug}
+    log("otimizacao", "Teste de DNS: " + (rec or "sem resultado."))
+
+
+# ---- trocar o DNS do computador -------------------------------------------------
+# Só servidores da lista abaixo (os mesmos do teste) podem ser aplicados; o Windows pede confirmação de administrador.
+DNS_PARES = {"1.1.1.1": ["1.1.1.1", "1.0.0.1"], "8.8.8.8": ["8.8.8.8", "8.8.4.4"], "9.9.9.9": ["9.9.9.9", "149.112.112.112"],
+             "208.67.222.222": ["208.67.222.222", "208.67.220.220"], "94.140.14.14": ["94.140.14.14", "94.140.15.15"]}
+ARQ_DNS = os.path.join(BASE, "dns_antes.json")
+dns_est = {"msg": "", "pendente": None, "dominio": None, "admin": None, "ultima": ""}
+
+
+def ip_valido(x):
+    try:
+        return isinstance(x, str) and ipaddress.ip_address(x).version == 4
+    except ValueError:
+        return False
+
+
+def adaptador_dns():
+    """{i: índice da conexão principal, d: DNS atuais, est: DNS fixo?, dom: PC em domínio?, adm: já é administrador?}"""
+    out = ps("$r=@{};try{$i=[int](Get-NetRoute -DestinationPrefix '0.0.0.0/0'|sort RouteMetric|select -First 1).InterfaceIndex;$r.i=$i;"
+             "$r.d=@((Get-DnsClientServerAddress -InterfaceIndex $i -AddressFamily IPv4).ServerAddresses);"
+             "$g=(Get-NetAdapter -InterfaceIndex $i).InterfaceGuid;"
+             "$ns=(Get-ItemProperty ('HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\'+$g)).NameServer;$r.est=[bool]$ns}catch{};"
+             "try{$r.dom=[bool](Get-CimInstance Win32_ComputerSystem).PartOfDomain}catch{};"
+             "try{$r.adm=([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)}catch{};"
+             "$r|ConvertTo-Json -Compress", 20)
+    try:
+        j = json.loads(out[out.index("{"):out.rindex("}") + 1])
+    except ValueError:
+        return {}
+    d = j.get("d")
+    d = [d] if isinstance(d, str) else d or []
+    r = {"i": j.get("i") if isinstance(j.get("i"), int) and j.get("i") > 0 else None, "d": [x for x in d if ip_valido(x)],
+         "est": bool(j.get("est")), "dom": bool(j.get("dom")), "adm": bool(j.get("adm"))}
+    dns_est["dominio"], dns_est["admin"] = r["dom"], r["adm"]
+    return r
+
+
+def definir_dns(indice, servidores, elevar):
+    """Aplica servidores (lista) ou volta ao automático (None) na conexão. Devolve True/False. Só recebe valores já validados."""
+    if not (isinstance(indice, int) and indice > 0) or (servidores and not all(ip_valido(x) for x in servidores)):
+        return False
+    cmd = ("Set-DnsClientServerAddress -InterfaceIndex %d -ServerAddresses ('%s')" % (indice, "','".join(servidores))) if servidores         else "Set-DnsClientServerAddress -InterfaceIndex %d -ResetServerAddresses" % indice
+    cmd += ";Clear-DnsClientCache"
+    if "OK" in ps("$ErrorActionPreference='Stop';try{" + cmd + ";'OK'}catch{'ERRO'}", 20):
+        return True
+    if not elevar:
+        return False
+    import base64
+    b64 = base64.b64encode(("$ErrorActionPreference='Stop';" + cmd).encode("utf-16-le")).decode()
+    out = ps("try{$p=Start-Process -FilePath powershell -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','%s' -Verb RunAs -Wait -PassThru -WindowStyle Hidden;"
+             "'RC='+$p.ExitCode}catch{'CANCELADO'}" % b64, 90)
+    return "RC=0" in out
+
+
+def trocar_dns(servidores, auto=False):
+    """Troca o DNS por um par confiável, confere se funciona e desfaz sozinha se não funcionar."""
+    a = adaptador_dns()
+    if not a.get("i"):
+        dns_est["msg"] = "Não consegui identificar a sua conexão."
+        return False
+    if not servidores or servidores not in DNS_PARES.values():
+        dns_est["msg"] = "Servidor não permitido."
+        return False
+    if os.path.exists(ARQ_DNS) and set(a["d"]) <= {x for v in DNS_PARES.values() for x in v}:
+        antes = ler_json(ARQ_DNS, {})  # já era um DNS nosso: mantém o original guardado
+    else:
+        antes = {"indice": a["i"], "servidores": a["d"] if a["est"] else [], "quando": agora()}
+        salvar_json(ARQ_DNS, antes, True)
+    if not definir_dns(a["i"], servidores, not auto):
+        dns_est["msg"] = "Não foi trocado: " + ("o computador precisa estar como administrador." if auto else "você não confirmou, ou o Windows recusou.")
+        return False
+    time.sleep(1.5)
+    if consulta_dns(servidores[0], "google.com", 3) is None:
+        voltar_dns(silencioso=True)
+        dns_est["msg"] = "O novo DNS não respondeu, então voltei ao anterior. Nada mudou."
+        log("otimizacao", "DNS " + servidores[0] + " não respondeu; configuração anterior restaurada.")
+        return False
+    dns_est["msg"] = f"Pronto: agora você usa o DNS {servidores[0]}."
+    dns_est["pendente"], dns_est["ultima"] = None, agora()
+    log("otimizacao", f"DNS trocado para {servidores[0]}" + (" (automático)." if auto else "."))
+    return True
+
+
+def voltar_dns(silencioso=False):
+    """Devolve o DNS ao que estava antes da Sentinela mexer (ou ao automático do roteador)."""
+    a = adaptador_dns()
+    antes = ler_json(ARQ_DNS, {})
+    idx = a.get("i") or antes.get("indice")
+    srv = [x for x in antes.get("servidores", []) if ip_valido(x)][:4] or None
+    if not definir_dns(idx, srv, True):
+        if not silencioso:
+            dns_est["msg"] = "Não consegui voltar o DNS (confirmação não dada)."
+        return False
+    try:
+        os.remove(ARQ_DNS)
+    except OSError:
+        pass
+    if not silencioso:
+        dns_est["msg"] = "DNS devolvido ao que era antes."
+        log("otimizacao", "DNS devolvido à configuração anterior.")
+    return True
+
+
+def avaliar_dns_auto():
+    """Se o teste achou um DNS bem mais rápido: aplica (se já for administrador) ou avisa para o usuário aplicar com um clique."""
+    d = otim.get("dns") or {}
+    m = d.get("melhor")
+    if not m or "Vale trocar" not in (d.get("rec") or "") or m["servidor"] not in DNS_PARES:
+        dns_est["pendente"] = None
+        return
+    a = adaptador_dns()
+    if a.get("dom"):  # computador de empresa: o DNS interno é necessário
+        return
+    if conf("dns_auto") and a.get("adm") and varrer_liberado():
+        if trocar_dns(DNS_PARES[m["servidor"]], auto=True):
+            notificar("Sentinela", f"Troquei o DNS para {m['nome']}: {m['ms']} ms, bem mais rápido que o anterior.")
+        return
+    novo = dns_est["pendente"] is None or dns_est["pendente"]["servidor"] != m["servidor"]
+    dns_est["pendente"] = {"nome": m["nome"], "servidor": m["servidor"], "ms": m["ms"]}
+    if conf("dns_auto") and novo:
+        notificar("Sentinela", f"Achei um DNS mais rápido ({m['nome']}). Abra Otimização para trocar com um clique.")
+
+
+def loop_dns_auto():
+    time.sleep(150)
+    while True:
+        if conf("dns_auto") and varrer_liberado():
+            if em_fundo("dns", testar_dns):
+                time.sleep(40)
+            avaliar_dns_auto()
+        time.sleep(6 * 3600)
+
+
+def nota_carga(ms):
+    """Nota do bufferbloat (quanto a latência sobe quando a internet está ocupada)."""
+    return ("A", "Excelente") if ms < 30 else ("B", "Bom") if ms < 60 else ("C", "Regular") if ms < 150 else ("D", "Ruim")
+
+
+def testar_carga():
+    """Mede a latência parada e durante um download pesado; a diferença é o bufferbloat."""
+    alvo = "1.1.1.1"
+    parado = [x for x in (tcp(alvo) for _ in range(8)) if x]
+    if len(parado) < 4:
+        otim["carga"] = {"erro": "Não consegui medir a latência até a internet agora.", "quando": agora()}
+        return
+    cont, cl, fim = [0, ""], threading.Lock(), time.time() + 9
+    ths = [threading.Thread(target=_baixar, args=(FONTES_DOWN[0], fim, cont, cl)) for _ in range(4)]
+    for t in ths:
+        t.start()
+    time.sleep(1.5)
+    carregado = []
+    while time.time() < fim - 0.5:
+        x = tcp(alvo)
+        carregado.append(x if x else 2000)
+        time.sleep(0.25)
+    for t in ths:
+        t.join()
+    if cont[0] < 300_000 or len(carregado) < 4:
+        otim["carga"] = {"erro": "O download de teste falhou, então não deu para medir sob carga.", "quando": agora()}
+        return
+    p, c = mediana(parado), mediana(carregado)
+    nota, texto = nota_carga(c - p)
+    otim["carga"] = {"quando": agora(), "parado": p, "carregado": c, "aumento": c - p, "nota": nota, "texto": texto,
+                     "mbps": round(cont[0] * 8 / 7.5 / 1e6, 1)}
+    log("otimizacao", f"Teste sob carga: latência {p} ms parada e {c} ms com a internet ocupada (nota {nota}).")
+
+
+def ler_netstat_e(texto):
+    m = re.search(r"^\s*Bytes\s+(\d+)\s+(\d+)", texto, re.M | re.I)
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def bytes_rede():
+    if WIN:
+        return ler_netstat_e(rodar(["netstat", "-e"], 5))
+    try:
+        rx = tx = 0
+        for ln in open("/proc/net/dev").read().splitlines()[2:]:
+            nome, _, v = ln.partition(":")
+            if nome.strip() != "lo":
+                v = v.split()
+                rx, tx = rx + int(v[0]), tx + int(v[8])
+        return rx, tx
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+@resiliente
+def loop_trafego():
+    while True:
+        b, t = bytes_rede(), time.time()
+        if b and net_ant[0] and t > net_ant[0][1] and b[0] >= net_ant[0][0][0] and b[1] >= net_ant[0][0][1]:
+            dt = t - net_ant[0][1]
+            otim["trafego"] = {"baixa": round((b[0] - net_ant[0][0][0]) * 8 / dt / 1e6, 2),
+                               "envia": round((b[1] - net_ant[0][0][1]) * 8 / dt / 1e6, 2)}
+        net_ant[0] = (b, t) if b else None
+        time.sleep(4)
+
+
+def jitter(pontos):
+    v = [x for x in pontos if x is not None]
+    return round(sum(abs(a - b) for a, b in zip(v, v[1:])) / (len(v) - 1), 1) if len(v) > 2 else None
+
+
+def qualidade_chamadas(media, jit, perda):
+    """Nota simples para chamadas de vídeo e jogos online."""
+    if media is None or perda is None:
+        return None
+    pts = 100 - max(0, media - 40) * 0.4 - (jit or 0) * 1.5 - perda * 6
+    pts = max(0, min(100, round(pts)))
+    return pts, ("Excelente" if pts >= 85 else "Boa" if pts >= 65 else "Regular" if pts >= 40 else "Ruim")
+
+
+def recomendacoes(ctx):
+    """Plano de otimização em ordem de importância. ctx: sinal, canais, dns, carga, vel, plano, jit, perda, aparelhos, quedas7."""
+    r = []
+    s = ctx.get("sinal")
+    if s is not None and s < 40:
+        r.append(("ruim", "Sinal do Wi-Fi fraco", f"O sinal neste computador está em {s}%. Chegue mais perto do roteador, tire-o de trás de móveis/paredes ou use um repetidor."))
+    elif s is not None and s < 65:
+        r.append(("aviso", "Sinal do Wi-Fi mediano", f"Sinal de {s}%. Deixar o roteador em local alto e central ajuda."))
+    c = ctx.get("canais") or {}
+    if c.get("nivel") == "aviso":
+        r.append(("aviso", "Troque o canal do Wi-Fi", c.get("dica", "")))
+    cg = ctx.get("carga") or {}
+    if cg.get("nota") in ("C", "D"):
+        r.append(("aviso", "A conexão trava quando está ocupada", f"A latência sobe {cg['aumento']} ms durante downloads (nota {cg['nota']}). No roteador, procure QoS, SQM ou Smart Queue e limite a velocidade a cerca de 90% da contratada."))
+    d = ctx.get("dns") or {}
+    if d.get("rec") and "Vale trocar" in d["rec"]:
+        r.append(("aviso", "Troque o DNS", d["rec"]))
+    v, plano = ctx.get("vel"), ctx.get("plano") or 0
+    if v and plano and v < plano * 0.7:
+        r.append(("aviso", "Velocidade abaixo do contratado", f"O melhor teste recente deu {v} Mbps, {round(100 * v / plano)}% dos {plano} Mbps do plano. Teste com cabo; se continuar baixo, fale com a operadora."))
+    if (ctx.get("jit") or 0) > 25:
+        r.append(("aviso", "A latência oscila muito", f"Variação média de {ctx['jit']} ms entre medições. Isso atrapalha chamadas de vídeo e jogos."))
+    if (ctx.get("perda") or 0) >= 5:
+        r.append(("ruim", "Há perda de pacotes", f"{ctx['perda']}% das medições ao roteador falharam. Verifique cabos, distância e interferência."))
+    if ctx.get("quedas7", 0) >= 3:
+        r.append(("aviso", "Quedas frequentes", f"{ctx['quedas7']} quedas nos últimos 7 dias. Guarde o Histórico para mostrar à operadora."))
+    if ctx.get("online", 0) >= 25:
+        r.append(("info", "Muitos aparelhos conectados", f"{ctx['online']} aparelhos online. Roteadores simples sofrem com tantos; considere um modelo melhor."))
+    return [{"nivel": n, "titulo": t, "texto": x} for n, t, x in r]
+
+
+# ---- atualização do programa --------------------------------------------------
+# ---- atualização dentro do programa (assinada) ---------------------------------------
+# Chave pública que confere as atualizações. A chave privada fica só com quem lança a versão.
+CHAVE_PUBLICA = bytes.fromhex("0856bf86d2cc94881b7072413e9e1db7f97729f83886fd34df481cd196e88793")
+URL_PADRAO = "https://raw.githubusercontent.com/barbosa01l/sentinela/main/versao.json"  # endereço https do versao.json; vazio = só o que o usuário configurar
+ARQS_ATUALIZAVEIS = {"painel_rede.py": 4_000_000, "fabricantes.bin": 2_000_000}
+man_pend = {}
+
+_P = 2 ** 255 - 19
+_Q = 2 ** 252 + 27742317777372353535851937790883648493
+_D = -121665 * pow(121666, _P - 2, _P) % _P
+_I = pow(2, (_P - 1) // 4, _P)
+
+
+def _x_de(y, sinal):
+    if y >= _P:
+        return None
+    x2 = (y * y - 1) * pow(_D * y * y + 1, _P - 2, _P) % _P
+    if x2 == 0:
+        return None if sinal else 0
+    x = pow(x2, (_P + 3) // 8, _P)
+    if (x * x - x2) % _P:
+        x = x * _I % _P
+    if (x * x - x2) % _P:
+        return None
+    return _P - x if (x & 1) != sinal else x
+
+
+_GY = 4 * pow(5, _P - 2, _P) % _P
+_GX = _x_de(_GY, 0)
+_G = (_GX, _GY, 1, _GX * _GY % _P)
+
+
+def _somar(A, B):
+    a, b = (A[1] - A[0]) * (B[1] - B[0]) % _P, (A[1] + A[0]) * (B[1] + B[0]) % _P
+    c, d = 2 * A[3] * B[3] * _D % _P, 2 * A[2] * B[2] % _P
+    e, f, g, h = b - a, d - c, d + c, b + a
+    return (e * f % _P, g * h % _P, f * g % _P, e * h % _P)
+
+
+def _mult(s, A):
+    R = (0, 1, 1, 0)
+    while s:
+        if s & 1:
+            R = _somar(R, A)
+        A = _somar(A, A)
+        s >>= 1
+    return R
+
+
+def _ponto(b):
+    if len(b) != 32:
+        return None
+    y = int.from_bytes(b, "little")
+    x = _x_de(y & ((1 << 255) - 1), y >> 255)
+    return None if x is None else (x, y & ((1 << 255) - 1), 1, x * (y & ((1 << 255) - 1)) % _P)
+
+
+def ed25519_verificar(pub, msg, sig):
+    """Confere uma assinatura Ed25519 (RFC 8032) só com a biblioteca padrão."""
+    import hashlib
+    if len(pub) != 32 or len(sig) != 64:
+        return False
+    A, R = _ponto(pub), _ponto(sig[:32])
+    s = int.from_bytes(sig[32:], "little")
+    if A is None or R is None or s >= _Q:
+        return False
+    h = int.from_bytes(hashlib.sha512(sig[:32] + pub + msg).digest(), "little") % _Q
+    E, F = _mult(s, _G), _somar(R, _mult(h, A))
+    return (E[0] * F[2] - F[0] * E[2]) % _P == 0 and (E[1] * F[2] - F[1] * E[2]) % _P == 0
+
+
+def mensagem_assinada(versao, nome, sha):
+    return f"sentinela|{versao}|{nome}|{sha}".encode()
+
+
+def versao_tupla(v):
+    try:
+        return tuple(int(x) for x in str(v).split("."))
+    except ValueError:
+        return (0,)
+
+
+def validar_manifesto(man, baixar, chave=None):
+    """Baixa e confere cada arquivo do manifesto. Devolve (arquivos {nome: bytes}, erro). Só aceita o que tem assinatura válida."""
+    import hashlib
+    chave = chave or CHAVE_PUBLICA
+    try:
+        versao = str(man["versao"])
+        itens = man["arquivos"]
+        if not isinstance(itens, list) or not itens or len(itens) > 4:
+            return None, "manifesto inválido"
+    except (KeyError, TypeError):
+        return None, "manifesto inválido"
+    if versao_tupla(versao) <= versao_tupla(VERSAO):
+        return None, "sem versão nova"
+    saida = {}
+    for it_ in itens:
+        try:
+            nome, url, sha, sig = str(it_["nome"]), str(it_["url"]), str(it_["sha256"]).lower(), bytes.fromhex(str(it_["assinatura"]))
+        except (KeyError, TypeError, ValueError):
+            return None, "arquivo mal descrito no manifesto"
+        if nome not in ARQS_ATUALIZAVEIS or nome in saida or not url.startswith("https://"):
+            return None, f"arquivo não permitido: {nome[:30]}"
+        dados = baixar(url, ARQS_ATUALIZAVEIS[nome])
+        if dados is None:
+            return None, f"não consegui baixar {nome}"
+        if hashlib.sha256(dados).hexdigest() != sha:
+            return None, f"{nome}: o conteúdo não bate com o código informado"
+        if not ed25519_verificar(chave, mensagem_assinada(versao, nome, sha), sig):
+            return None, f"{nome}: ASSINATURA INVÁLIDA"
+        saida[nome] = dados
+    if "painel_rede.py" not in saida:
+        return None, "o manifesto não traz o programa"
+    try:
+        src = saida["painel_rede.py"].decode("utf-8")
+        compile(src, "painel_rede.py", "exec")
+    except (UnicodeDecodeError, SyntaxError, ValueError):
+        return None, "o programa novo tem erro de sintaxe"
+    m = re.search(r'^VERSAO = "([\d.]+)"', src, re.M)
+    if not m or m.group(1) != versao:
+        return None, "a versão dentro do programa não confere com o manifesto"
+    return saida, ""
+
+
+def baixar_limitado(url, limite):
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=20) as f:
+            dados = f.read(limite + 1)
+        return dados if len(dados) <= limite else None
+    except Exception:
+        return None
+
+
+def aplicar_arquivos(arquivos, pasta, versao):
+    """Grava os arquivos já conferidos (com cópia de segurança), testa o programa novo e atualiza o código de integridade."""
+    import hashlib
+    for nome, dados in arquivos.items():
+        with open(os.path.join(pasta, nome + ".novo"), "wb") as f:
+            f.write(dados)
+    py = os.path.join(os.path.dirname(sys.executable), "python.exe")
+    py = py if os.path.exists(py) else sys.executable
+    teste = ("import importlib.machinery as m,importlib.util as u,sys;l=m.SourceFileLoader('t',sys.argv[1]);s=u.spec_from_loader('t',l);"
+             "x=u.module_from_spec(s);l.exec_module(x);print('VERSAO='+x.VERSAO)")
+    rc, out = rodar_rc([py, "-I", "-c", teste, os.path.join(pasta, "painel_rede.py.novo")], 30)
+    if f"VERSAO={versao}" not in (out or ""):
+        for nome in arquivos:
+            try:
+                os.remove(os.path.join(pasta, nome + ".novo"))
+            except OSError:
+                pass
+        return False, "o programa novo não passou no teste de abertura"
+    for nome in arquivos:
+        atual = os.path.join(pasta, nome)
+        if os.path.exists(atual):
+            with open(atual, "rb") as a, open(atual + ".bak", "wb") as b:
+                b.write(a.read())
+        os.replace(atual + ".novo", atual)
+    man = {}
+    for nome in ARQS_ATUALIZAVEIS:
+        try:
+            with open(os.path.join(pasta, nome), "rb") as f:
+                man[nome] = hashlib.sha256(f.read()).hexdigest()
+        except OSError:
+            pass
+    salvar_json(os.path.join(pasta, "integridade.json"), man)
+    return True, ""
+
+
+def reiniciar():
+    exe = sys.executable
+    args = [exe, "-I", os.path.abspath(__file__), "--reiniciar"] + ([] if ultimo[1] else ["--oculto"])
+    subprocess.Popen(args, creationflags=SEM_JANELA)
+    threading.Timer(1.5, lambda: os._exit(0)).start()
+
+
+def baixar_manifesto():
+    url = cfg.get("url_versao") or URL_PADRAO
+    if not url.startswith("https://"):
+        return None
+    dados = baixar_limitado(url, 65536)
+    try:
+        man = json.loads(dados) if dados else None
+    except ValueError:
+        man = None
+    return man if isinstance(man, dict) else None
+
+
+def checar_atualizacao(forcar=False):
+    """Procura versão nova. Se houver e a atualização automática estiver ligada, confere a assinatura, instala e reinicia."""
+    if not (cfg.get("url_versao") or URL_PADRAO).startswith("https://"):
+        return
+    atualiz["checado"] = agora()
+    man = baixar_manifesto()
+    if not man:
+        log("sistema", "Não consegui verificar atualizações agora.")
+        return
+    try:
+        nova = str(man["versao"])
+    except KeyError:
+        return
+    if versao_tupla(nova) <= versao_tupla(VERSAO):
+        atualiz.update(nova=None, notas="")
+        return
+    atualiz.update(nova=nova, notas=str(man.get("notas", ""))[:200])
+    man_pend.clear()
+    man_pend.update(man)
+    log("sistema", f"Versão {nova} disponível.")
+    if conf("atualizar_auto") or forcar:
+        instalar_atualizacao()
+
+
+def instalar_atualizacao():
+    if not man_pend:
+        return
+    arquivos, erro = validar_manifesto(dict(man_pend), baixar_limitado)
+    if not arquivos:
+        atualiz["erro"] = erro
+        log("seguranca", f"Atualização recusada: {erro}.")
+        if "ASSINATURA" in erro or "não bate" in erro:
+            avisar(f"A Sentinela recusou uma atualização suspeita ({erro}).", "seguranca")
+        return
+    ok, erro = aplicar_arquivos(arquivos, os.path.dirname(os.path.abspath(__file__)), str(man_pend["versao"]))
+    if not ok:
+        atualiz["erro"] = erro
+        log("sistema", f"Atualização não instalada: {erro}.")
+        return
+    atualiz["erro"] = ""
+    log("sistema", f"Atualizada para a versão {man_pend['versao']}. Reiniciando.")
+    notificar(NOME, f"Atualizada para a versão {man_pend['versao']}.")
+    reiniciar()
+
+
+@resiliente
+def loop_atualizacao():
+    time.sleep(60)
+    while True:
+        em_fundo("atualizacao", checar_atualizacao)
+        time.sleep(6 * 3600)
+
+
+# ---- relatório ------------------------------------------------------------------
+def gerar_relatorio(e):
+    import html as H_
+    x = lambda t: H_.escape(str(t if t is not None else ""))
+    p = [f"<!doctype html><meta charset=utf-8><title>Relatório da rede</title><style>body{{font:15px/1.5 Segoe UI,sans-serif;max-width:900px;margin:30px auto;padding:0 16px;color:#123}}"
+         "table{border-collapse:collapse;width:100%;margin:8px 0 22px}td,th{border-bottom:1px solid #ccd;padding:6px 10px;text-align:left}h1,h2{margin:20px 0 6px}"
+         ".ruim{color:#b22}.aviso{color:#a60}.ok{color:#176}</style>",
+         f"<h1>Relatório da rede</h1><p>Gerado em {x(agora())} pela Sentinela {x(VERSAO)}. Computador: {x(e['info']['pc'].get('nome'))} · Roteador: {x(e['info']['gateway'])}</p>"]
+    s = e["seguranca"]
+    p.append(f"<h2>Segurança: nota {x(s['nota'])}/100</h2><table>")
+    p += [f"<tr><td class={x(i['nivel'])}>{x(i['nivel']).upper()}</td><td><b>{x(i['titulo'])}</b><br>{x(i['detalhe'])}<br><i>{x(i['dica'])}</i></td></tr>" for i in s["itens"]]
+    p.append("</table><h2>Aparelhos</h2><table><tr><th>Nome</th><th>Tipo</th><th>Fabricante</th><th>IP</th><th>Endereço físico</th><th>Portas abertas</th></tr>")
+    for m, d in sorted(e["disp"].items(), key=lambda kv: kv[1].get("ip", "")):
+        p.append(f"<tr><td>{x(d.get('nome') or d.get('host') or d.get('nb') or d.get('mdns'))}</td><td>{x(TIPOS_PT.get(d.get('tipo'), ''))}</td><td>{x(d.get('fab'))}</td>"
+                 f"<td>{x(d.get('ip'))}</td><td>{x(m)}</td><td>{x(', '.join(str(q) for q in d.get('portas') or []))}</td></tr>")
+    p.append("</table><h2>Recomendações</h2><ul>")
+    p += [f"<li class={x(r['nivel'])}><b>{x(r['titulo'])}</b>: {x(r['texto'])}</li>" for r in e["otim"]["recomendacoes"]] or ["<li>Nada a corrigir agora.</li>"]
+    p.append("</ul><h2>Velocidade (últimos testes)</h2><table><tr><th>Quando</th><th>Download</th><th>Upload</th></tr>")
+    p += [f"<tr><td>{x(v['data'])}</td><td>{x(v['down'])} Mbps</td><td>{x(v['up'])} Mbps</td></tr>" for v in e["vel"]["lista"][:10]]
+    p.append("</table><h2>Quedas</h2><table><tr><th>Início</th><th>Fim</th><th>Onde</th></tr>")
+    p += [f"<tr><td>{x(q['inicio'])}</td><td>{x(q.get('fim') or 'em andamento')}</td><td>{x(q['tipo'])}</td></tr>" for q in e["quedas"][:30]]
+    p.append("</table>")
+    return "".join(p)
+
+
+# ---- limpeza de caches ------------------------------------------------------------
+limp = {"itens": []}
+LIMPEZAS = {
+    "dns": ("Cache de DNS", ["ipconfig", "/flushdns"],
+            "Faz o computador esquecer os endereços de sites guardados. Resolve sites que não abrem, abrem errado ou ficaram lentos depois de uma troca de DNS."),
+    "netbios": ("Cache de nomes do Windows", ["nbtstat", "-R"],
+                "Esquece os nomes de computadores e impressoras da rede local. Ajuda quando um aparelho aparece com o nome antigo ou não é encontrado."),
+    "arp": ("Cache de aparelhos da rede (ARP)", ["netsh", "interface", "ip", "delete", "arpcache"],
+            "Esquece quais endereços físicos pertencem a quais IPs. Ajuda quando um aparelho trocou de IP e o computador continua falando com o endereço antigo."),
+    "ip": ("Renovar o IP deste computador", ["ipconfig", "/renew"],
+           "Pede um endereço novo ao roteador. A conexão pode cair por alguns segundos."),
+}
+PEDE_ADMIN = re.compile(r"eleva|elevat|administrador|administrator|negado|denied|privil|permiss", re.I)
+
+
+def rodar_rc(cmd, t=25):
+    """(código de saída, texto). Código None se o comando não existe ou demorou demais."""
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=t, creationflags=SEM_JANELA)
+    except (subprocess.TimeoutExpired, OSError):
+        return None, ""
+    try:
+        return r.returncode, (r.stdout + r.stderr).decode(CP, "ignore")
+    except LookupError:
+        return r.returncode, (r.stdout + r.stderr).decode("utf-8", "ignore")
+
+
+def interpretar_limpeza(rc, texto):
+    """(ok, precisa_admin, mensagem) a partir do resultado de um comando de limpeza."""
+    if rc is None:
+        return False, False, "Este comando só existe no Windows (ou demorou demais)."
+    if PEDE_ADMIN.search(texto or ""):
+        return False, True, "O Windows exige permissão de administrador para isso."
+    if rc == 0:
+        return True, False, "Feito."
+    linha = next((x.strip() for x in (texto or "").splitlines() if x.strip()), "")
+    return False, False, ("Não funcionou: " + linha[:100]) if linha else "Não funcionou."
+
+
+def limpar_item(chave, admin=False):
+    nome, cmd, _ = LIMPEZAS[chave]
+    if admin and WIN:
+        # só o comando fixo da lista é elevado, e o Windows mostra a janela de confirmação ao usuário
+        args = ",".join("'%s'" % a for a in cmd[1:])
+        out = ps("try{$p=Start-Process -FilePath '%s' -ArgumentList %s -Verb RunAs -Wait -PassThru -WindowStyle Hidden;"
+                 "'RC='+$p.ExitCode}catch{'CANCELADO'}" % (cmd[0], args), 90)
+        m = re.search(r"RC=(-?\d+)", out)
+        if not m:
+            ok, adm, msg = False, False, "Você não autorizou, ou o Windows não abriu a confirmação."
+        else:
+            ok, adm, msg = (True, False, "Feito (com permissão de administrador).") if m.group(1) == "0" else (False, False, "Não funcionou, mesmo como administrador.")
+    else:
+        rc, texto = rodar_rc(cmd)
+        ok, adm, msg = interpretar_limpeza(rc, texto)
+        if chave == "dns" and not ok and WIN:  # outro caminho, que dispensa administrador
+            if "OK" in ps("$ErrorActionPreference='Stop';Clear-DnsClientCache;'OK'", 15):
+                ok, adm, msg = True, False, "Feito."
+    r = {"acao": chave, "nome": nome, "ok": ok, "admin": adm, "texto": msg, "quando": agora()}
+    with lock:
+        limp["itens"] = [x for x in limp["itens"] if x["acao"] != chave] + [r]
+    log("otimizacao", f"Limpeza: {nome}: {msg}")
+    return r
+
+
+def limpar(chave, admin=False):
+    for c in (["dns", "netbios", "arp"] if chave == "tudo" else [chave]):
+        limpar_item(c, admin)
+
+
+# ---- integridade do programa instalado -------------------------------------------
+def checar_integridade():
+    """Compara o programa e o banco de fabricantes com os códigos gravados pelo instalador."""
+    import hashlib
+    pasta = os.path.dirname(os.path.abspath(__file__))
+    man = ler_json(os.path.join(pasta, "integridade.json"), {})
+    if not man:
+        return "sem-manifesto"
+    try:
+        for nome, esperado in man.items():
+            with open(os.path.join(pasta, nome), "rb") as f:
+                if hashlib.sha256(f.read()).hexdigest() != esperado:
+                    return "alterado"
+    except OSError:
+        return "alterado"
+    return "ok"
+
+
+# ---- roteador: senha forte e lista de cuidados ------------------------------------------
+SENHA_FACIL = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"   # sem 0, O, 1, I: não confunde ao digitar
+SENHA_MAX = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#$*-_+=?"
+
+
+def gerar_senha(tamanho=16, tipo="facil"):
+    """Senha aleatória com o gerador seguro do sistema. Nada é guardado. Devolve (senha, bits de entropia)."""
+    if tipo == "facil":
+        n = min(48, max(12, int(tamanho)))
+        c = [secrets.choice(SENHA_FACIL) for _ in range(n)]
+        return "-".join("".join(c[i:i + 4]) for i in range(0, n, 4)), round(n * math.log2(len(SENHA_FACIL)))
+    n = min(63, max(12, int(tamanho)))
+    while True:
+        c = [secrets.choice(SENHA_MAX) for _ in range(n)]
+        if (any(x.islower() for x in c) and any(x.isupper() for x in c) and any(x.isdigit() for x in c)
+                and any(x in "!@#$*-_+=?" for x in c)):
+            return "".join(c), round(n * math.log2(len(SENHA_MAX)))
+
+
+def forca_senha(bits):
+    return "Muito forte" if bits >= 80 else "Forte" if bits >= 60 else "Média"
+
+
+ROT_ITENS = {
+    "senha_wifi": "Troquei a senha do Wi-Fi por uma forte (12 caracteres ou mais)",
+    "senha_admin": "Troquei a senha do painel do roteador (e o usuário padrão, se o modelo deixar)",
+    "wpa": "O Wi-Fi usa WPA2 com AES ou WPA3 (nunca WEP, TKIP ou aberto)",
+    "wps": "Desliguei o WPS (conectar por botão ou PIN)",
+    "remoto": "Desliguei o acesso ao painel do roteador pela internet",
+    "upnp": "Desliguei o UPnP, se não preciso dele",
+    "firmware": "Atualizei o firmware do roteador",
+    "convidados": "Criei uma rede de convidados para visitas e aparelhos inteligentes",
+}
+DICAS_MARCA = [
+    (("tp-link", "tplink", "mercusys", "archer"), "TP-Link: a senha do Wi-Fi costuma ficar em Sem fio (ou Wireless) > Configurações; a do painel, em Ferramentas do sistema (ou Administração) > Senha."),
+    (("intelbras", "twibi", "action"), "Intelbras: procure em Rede > Wi-Fi para a senha do Wi-Fi e em Sistema ou Administração para a senha do painel. Alguns modelos também trocam pelo aplicativo Intelbras."),
+    (("d-link", "dlink"), "D-Link: Wi-Fi em Configurações > Sem fio; senha do painel em Manutenção (ou Ferramentas) > Administrador."),
+    (("huawei", "zte", "fiberhome", "sagemcom", "askey", "technicolor", "arcadyan"), "Este parece ser um roteador de operadora. A senha do Wi-Fi costuma ficar em Wi-Fi ou WLAN, e muitas operadoras permitem trocar pelo aplicativo delas."),
+    (("tenda",), "Tenda: Wi-Fi em Configurações de Wi-Fi; a senha do painel em Administração (ou Sistema)."),
+    (("netgear",), "Netgear: Wi-Fi em Básico > Sem fio; senha do painel em Avançado > Administração."),
+    (("asus",), "Asus: Wi-Fi em Rede sem fio > Geral; senha do painel em Administração > Sistema."),
+    (("mikrotik",), "MikroTik: Wi-Fi em Wireless > Security Profiles; senha do painel em System > Users."),
+    (("ubiquiti", "unifi"), "Ubiquiti: troque pelo controlador UniFi (Settings > WiFi e Admins)."),
+    (("linksys",), "Linksys: Wi-Fi em Wi-Fi Settings; senha do painel em Connectivity > Router password."),
+]
+
+
+def dica_marca(texto):
+    t = (texto or "").lower()
+    return next((d for chaves, d in DICAS_MARCA if any(c in t for c in chaves)), "")
+
+
+def dias_desde(data):
+    try:
+        return (datetime.now() - datetime.strptime(data, "%Y-%m-%d")).days
+    except (TypeError, ValueError):
+        return None
+
+
+def resumo_roteador():
+    """Dados da aba Roteador. Chamado com o lock já preso."""
+    r = redes_conh.get(perfil["id"], {})
+    gw = next((d for d in disp.values() if d.get("ip") == info["gateway"] and not d.get("meu")), {})
+    fab = gw.get("fab") or gw.get("upnp_fab") or ""
+    return {"ip": info["gateway"], "fab": fab, "modelo": gw.get("modelo", ""), "web": gw.get("web", ""),
+            "dica": dica_marca(" ".join([fab, gw.get("modelo", ""), gw.get("web", "")])), "itens": ROT_ITENS,
+            "marcados": list(r.get("lista", [])), "senha_trocada": r.get("senha_trocada"), "wifi": dict(otim["wifi_det"])}
+
+
+def resumo_redes():
+    return [{"id": i, "nome": r["nome"], "ssid": r.get("ssid", ""), "ultima": r.get("ultima", ""), "varrer": bool(r.get("varrer")),
+             "atual": i == perfil["id"], "aparelhos": (len(disp) if i == perfil["id"] else None)}
+            for i, r in sorted(redes_conh.items(), key=lambda kv: kv[1].get("ultima", ""), reverse=True)]
+
+
+def resumo_otim():
+    """Tudo da aba Otimização que depende de várias fontes. Chamado com o lock já preso."""
+    alv = {n: list(h) for n, h in hist.items()}
+    ref = alv.get("Roteador") or next(iter(alv.values()), [])
+    ext = next((h for n, h in alv.items() if n.startswith("Google DNS")), [])
+    v = [x for x in ref if x is not None]
+    perda = round(100 * (len(ref) - len(v)) / len(ref)) if ref else None
+    media = round(sum(v) / len(v)) if v else None
+    ve = [x for x in ext if x is not None]
+    j_ext, j_rot = jitter(ext), jitter(ref)
+    q = qualidade_chamadas(round(sum(ve) / len(ve)) if ve else None, j_ext, round(100 * (len(ext) - len(ve)) / len(ext)) if ext else None)
+    lim = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 7 * 86400))
+    melhor = round(max([r["down"] for r in list(vel)[-5:] if r.get("down") is not None] or [0]), 1) or None
+    ctx = {"sinal": info["pc"].get("sinal"), "canais": otim["canais"], "dns": otim["dns"], "carga": otim["carga"],
+           "vel": melhor, "plano": conf("plano"), "jit": j_ext, "perda": perda,
+           "quedas7": sum(1 for x in quedas if x["inicio"] >= lim), "online": sum(1 for d in disp.values() if d.get("online"))}
+    return {"canais": otim["canais"], "dns": otim["dns"], "carga": otim["carga"], "rodando": list(otim["rodando"]),
+            "dns_ctl": {"auto": bool(conf("dns_auto")), "msg": dns_est["msg"], "pendente": dns_est["pendente"], "dominio": dns_est["dominio"],
+                        "admin": dns_est["admin"], "trocado": os.path.exists(ARQ_DNS), "ocupado": "dnsmudar" in otim["rodando"]},
+            "trafego": otim["trafego"], "wifi": otim["wifi_det"], "jitter": j_ext, "jitter_rot": j_rot,
+            "qualidade": {"pontos": q[0], "texto": q[1]} if q else None, "plano": conf("plano"), "melhor_down": melhor,
+            "recomendacoes": recomendacoes(ctx)}
+
+
+def estado():
+    with lock:
+        alv = []
+        for n, h in hist.items():
+            v = [x for x in h if x is not None]
+            alv.append({"nome": n, "extra": n not in BASE_ALVOS, "atual": h[-1] if h else None, "pontos": list(h),
+                        "media": round(sum(v) / len(v)) if v else None,
+                        "max": max(v) if v else None,
+                        "perda": round(100 * (len(h) - len(v)) / len(h)) if h else 0})
+        return {"info": dict(info), "alvos": alv, "disp": {m: dict(d) for m, d in disp.items()},
+                "quedas": [dict(q) for q in quedas[-50:]][::-1],
+                "vel": {"lista": list(vel)[::-1], "rodando": vel_estado["rodando"], "erro": vel_estado["erro"]},
+                "tg": bool(cfg.get("tg_token") and cfg.get("tg_chat")),
+                "eventos": eventos[-200:][::-1], "ajustes": {k: conf(k) for k in PADRAO},
+                "versao": VERSAO, "atualizacao": dict(atualiz), "seguranca": dict(seg), "otim": resumo_otim(),
+                "tipos": TIPOS_PT, "portas": PORTAS, "rede": {"id": perfil["id"], "nome": redes_conh.get(perfil["id"], {}).get("nome", ""), "varrer": varrer_liberado(), "privada": bool(info["rede"])},
+                "redes": resumo_redes(), "roteador": resumo_roteador(), "limpeza": {"itens": list(limp["itens"]), "descricoes": {k: [v[0], v[2]] for k, v in LIMPEZAS.items()}, "rodando": "limpeza" in otim["rodando"]}}
+
+
+bloq = {"total": 0, "log_t": 0, "pend": 0}
+
+
+def registrar_bloqueio(motivo):
+    """Conta tentativas suspeitas de acessar o painel e avisa no registro (no máximo 1 vez por minuto)."""
+    with lock:
+        bloq["total"] += 1
+        bloq["pend"] += 1
+        agora_t = time.time()
+        if agora_t - bloq["log_t"] < 60:
+            return
+        n, bloq["log_t"], bloq["pend"] = bloq["pend"], agora_t, 0
+    log("seguranca", f"Acesso ao painel bloqueado ({motivo}). {n} tentativa(s) no último minuto.")
+
+
+class H(BaseHTTPRequestHandler):
+    timeout = 10  # derruba conexões lentas ou paradas
+
+    def log_message(self, *a):
+        pass
+
+    def host_ok(self):  # bloqueia ataques de outros sites (DNS rebinding)
+        return self.headers.get("Host", "") in (f"127.0.0.1:{PORTA[0]}", f"localhost:{PORTA[0]}")
+
+    def cookie_ok(self):
+        for parte in self.headers.get("Cookie", "").split(";"):
+            k, _, v = parte.strip().partition("=")
+            if k == "sid" and secrets.compare_digest(v.encode(), SID.encode()):
+                return True
+        return False
+
+    def enviar(self, corpo, tipo, codigo=200, extra=()):
+        self.send_response(codigo)
+        self.send_header("Content-Type", tipo + "; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+        self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; "
+                         "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'")
+        for k, v in extra:
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(corpo)
+
+    def do_GET(self):
+        if not self.host_ok():
+            registrar_bloqueio("endereço de acesso inválido")
+            return self.enviar(b"negado", "text/plain", 403)
+        u = urlsplit(self.path)
+        if u.path == "/api/id":
+            self.enviar(b"painel-rede", "text/plain")
+        elif u.path == "/api/estado":
+            if not self.cookie_ok():
+                return self.enviar(b"negado", "text/plain", 403)
+            ultimo[0], ultimo[1] = time.time(), True
+            self.enviar(json.dumps(estado()).encode(), "application/json")
+        elif u.path in ("/", "/index.html"):
+            k = parse_qs(u.query).get("k", [""])[0]
+            pagina = PAGINA.replace("__TOKEN__", TOKEN).encode()
+            if k and not secrets.compare_digest(k.encode(), KEY.encode()):
+                registrar_bloqueio("chave de abertura errada")
+            if secrets.compare_digest(k.encode(), KEY.encode()):
+                self.enviar(pagina, "text/html", 200,
+                            [("Set-Cookie", f"sid={SID}; Path=/; HttpOnly; SameSite=Strict")])
+            elif self.cookie_ok():
+                self.enviar(pagina, "text/html")
+            else:
+                self.enviar("Acesso negado. Abra a Sentinela pelo atalho.".encode(), "text/plain", 403)
+        else:
+            self.enviar(b"nao encontrado", "text/plain", 404)
+
+    def do_POST(self):
+        origem = self.headers.get("Origin")
+        try:
+            tam = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            tam = 99999
+        ok = (self.host_ok() and self.cookie_ok()
+              and self.headers.get("Content-Type", "").startswith("application/json")
+              and self.headers.get("Sec-Fetch-Site", "same-origin") in ("same-origin", "none")
+              and secrets.compare_digest(self.headers.get("X-Token", "").encode(), TOKEN.encode())
+              and origem in (None, f"http://127.0.0.1:{PORTA[0]}", f"http://localhost:{PORTA[0]}"))
+        if not ok or tam > 4096:
+            if self.cookie_ok() or not self.host_ok():  # janela antiga sem cookie válido não conta como ataque
+                registrar_bloqueio("pedido de alteração recusado")
+            return self.enviar(b'{"erro":"negado"}', "application/json", 403)
+        try:
+            r = acao(urlsplit(self.path).path, json.loads(self.rfile.read(tam) or b"{}")) or {}
+        except (ValueError, KeyError, TypeError, AttributeError):
+            r = {"erro": "dados inválidos"}
+        except OSError:
+            r = {"erro": "Não consegui gravar no disco."}
+        self.enviar(json.dumps(r).encode(), "application/json")
+
+
+PAGINA = r"""<!doctype html><html lang="pt-BR" data-t="light"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>Sentinela</title>
+<style>
+:root{color-scheme:light;--bg:#edf3f1;--panel:#fff;--soft:#f3f7f6;--ink:#0f2a2e;--mut:#5b7176;--line:#d6e2df;--side:#0d3740;--sideink:#b7d1cd;--ac:#10a07c;--acs:rgba(16,160,124,.18);--warn:#d99a00;--bad:#d64545;--info:#2b6fd9;--btn:#0d3740;--btnink:#fff;--sec:#e2ecea}
+html[data-t=dark]{color-scheme:dark;--bg:#0a181b;--panel:#10252a;--soft:#0d1f23;--ink:#e3efed;--mut:#8ca9a9;--line:#1e3a3f;--side:#06141a;--sideink:#8fb3b0;--ac:#2fd3a7;--acs:rgba(47,211,167,.2);--warn:#f0b72f;--bad:#ff6b6b;--info:#6ea8ff;--btn:#2fd3a7;--btnink:#06221d;--sec:#193338}
+*{box-sizing:border-box;margin:0}
+body{background:var(--bg);color:var(--ink);font:15px/1.5 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;display:grid;grid-template-columns:240px 1fr;min-height:100vh;font-variant-numeric:tabular-nums}
+aside{background:var(--side);color:var(--sideink);padding:22px 14px 16px;display:flex;flex-direction:column;gap:4px;position:sticky;top:0;height:100vh}
+.logo{display:flex;align-items:center;gap:10px;color:#fff;font:650 18px "Segoe UI Variable Display","Segoe UI",sans-serif;margin:0 8px 24px}
+nav{display:flex;flex-direction:column;gap:2px}
+nav button{all:unset;box-sizing:border-box;cursor:pointer;display:flex;align-items:center;gap:11px;padding:10px 12px;border-radius:10px}
+nav button svg{flex:none;width:19px;height:19px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+nav button span:first-of-type{flex:1}
+nav button:hover{background:rgba(255,255,255,.07)}
+nav button[aria-current=true]{background:rgba(255,255,255,.14);color:#fff}
+nav button:focus-visible,.seg button:focus-visible{outline:2px solid #fff;outline-offset:1px}
+.badge{background:var(--bad);color:#fff;border-radius:99px;font-size:12px;padding:0 8px;line-height:20px}
+.foot{margin-top:auto;display:grid;gap:12px;padding:0 4px}
+.pill{display:flex;align-items:center;gap:9px;font-size:13px;color:#d6e8e5}
+.pill i{width:10px;height:10px;border-radius:50%;background:#7d9996}
+.seg{display:grid;grid-template-columns:repeat(3,1fr);background:rgba(255,255,255,.08);border-radius:9px;padding:3px}
+.seg button{all:unset;cursor:pointer;text-align:center;font-size:12.5px;padding:5px 0;border-radius:7px}
+.seg button[aria-pressed=true]{background:rgba(255,255,255,.2);color:#fff}
+main{padding:30px 34px 60px;max-width:1140px;width:100%}
+.hero{background:var(--panel);border:1px solid var(--line);border-radius:18px;padding:26px 28px 22px}
+h1{font:650 38px/1.12 "Segoe UI Variable Display","Segoe UI",sans-serif;letter-spacing:-.02em}
+.lvl{display:inline-block;width:14px;height:14px;border-radius:50%;margin-right:12px;vertical-align:middle;background:var(--mut)}
+.sub{color:var(--mut);margin:8px 0 16px;max-width:64ch;min-height:1.5em}
+canvas{display:block;width:100%}
+.trace{height:210px}
+.axis{display:flex;justify-content:space-between;color:var(--mut);font-size:12.5px;margin-top:2px}
+.stats{display:flex;gap:38px;margin-top:14px;flex-wrap:wrap}
+.stats b{display:block;font-size:25px;font-weight:650;line-height:1.2}.stats span{color:var(--mut);font-size:13px}
+h2{font:650 17px "Segoe UI Variable Display","Segoe UI",sans-serif;margin:30px 0 12px}
+h3{font-size:15px;margin:20px 0 4px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:14px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.spread{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
+.n{font-weight:600}.v{font-size:29px;font-weight:650;line-height:1.2;margin:2px 0 8px}
+.mut{color:var(--mut);font-size:13px}
+.strip{height:22px;margin:2px 0 8px}
+.pc{display:flex;align-items:center;gap:14px;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 18px}
+.pc .info{flex:1;min-width:0}
+.bars{display:flex;align-items:flex-end;gap:3px;height:22px}.bars i{width:5px;border-radius:2px;background:var(--line)}.bars i.on{background:var(--ac)}
+.av{flex:none;width:40px;height:40px;border-radius:50%;display:grid;place-items:center;color:#fff}
+.pc .av{background:var(--btn);color:var(--btnink)}
+.av svg{width:21px;height:21px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.dev{display:flex;flex-direction:column;gap:8px}.dev.novo{border-color:var(--bad);box-shadow:0 0 0 1px var(--bad)}
+.top{display:flex;gap:10px;align-items:center}
+input,select{font:inherit;color:var(--ink);padding:6px 9px;border:1px solid var(--line);border-radius:8px;background:var(--soft);min-width:0}
+input[type=text],input[type=password],input:not([type]){width:100%}
+input:focus-visible,select:focus-visible,.btn:focus-visible{outline:2px solid var(--ac);outline-offset:1px}
+input[type=checkbox]{width:auto;margin-right:8px;accent-color:var(--ac)}
+.chip{display:inline-flex;align-items:center;gap:6px;font-size:13px}.chip i{width:9px;height:9px;border-radius:50%;background:var(--mut)}
+.tags{display:flex;gap:6px;flex-wrap:wrap}.tag{background:var(--sec);border-radius:6px;padding:1px 8px;font-size:12px}.tag.me{background:var(--btn);color:var(--btnink)}
+.btn{all:unset;cursor:pointer;background:var(--btn);color:var(--btnink);border-radius:8px;padding:7px 14px;font-size:13.5px;align-self:flex-start}
+.btn.sec{background:var(--sec);color:var(--ink)}.btn.bad{background:var(--bad);color:#fff}.btn[disabled]{opacity:.5;cursor:default}
+.aviso{background:color-mix(in srgb,var(--bad) 12%,var(--panel));border:1px solid color-mix(in srgb,var(--bad) 45%,var(--line));border-radius:12px;padding:12px 16px;margin-bottom:16px}
+.tw{background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow-x:auto;margin-top:14px}
+table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:9px 14px;border-bottom:1px solid var(--line);font-size:14px}
+th{color:var(--mut);font-weight:500}tr:last-child td{border:0}
+.dot2{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:8px}
+.vazio{color:var(--mut)}[hidden]{display:none!important}
+.f{display:grid;gap:10px;max-width:480px;margin-top:10px}label.chk{display:flex;align-items:center}
+.row input.g{flex:1;min-width:130px}.num{width:92px}
+ol{padding-left:20px;margin:12px 0;max-width:64ch;color:var(--mut)}
+.leg{display:flex;gap:18px;font-size:13px;color:var(--mut);margin-bottom:6px}.leg i{display:inline-block;width:18px;height:3px;border-radius:2px;margin-right:6px;vertical-align:middle}
+.vel{height:190px}
+#toast{position:fixed;right:22px;bottom:22px;background:var(--btn);color:var(--btnink);padding:10px 16px;border-radius:10px;font-size:14px;opacity:0;transform:translateY(8px);transition:opacity .2s,transform .2s;pointer-events:none}
+#toast.on{opacity:1;transform:none}
+.tag.risco{background:color-mix(in srgb,var(--bad) 18%,var(--panel));color:var(--bad)}
+.prog{height:10px;border-radius:99px;background:var(--sec);overflow:hidden}.prog i{display:block;height:100%;width:0;border-radius:99px;background:var(--ac);transition:width .4s}
+.dica{font-size:13px;margin-top:2px}.sg{display:flex;flex-direction:column;gap:3px}
+.hb{display:grid;grid-template-columns:78px 1fr 46px;gap:10px;align-items:center;font-size:13px;margin:7px 0}.hb div{height:10px;border-radius:99px;background:var(--sec);overflow:hidden}.hb div i{display:block;height:100%;background:var(--ac)}
+.row input[type=search]{flex:1;min-width:200px}input[type=search]{width:100%}
+.dev select{align-self:flex-start;max-width:100%}
+.acts{display:flex;gap:8px;flex-wrap:wrap}
+.senha{font:600 22px/1.3 Consolas,"Cascadia Mono",monospace;letter-spacing:.04em;background:var(--soft);border:1px dashed var(--line);border-radius:10px;padding:12px 14px;word-break:break-all;min-height:52px}
+.ck{display:flex;gap:10px;align-items:flex-start;padding:8px 0;border-bottom:1px solid var(--line)}.ck:last-child{border:0}.ck input{margin:4px 0 0}
+.rede{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:10px 0;border-bottom:1px solid var(--line)}.rede:last-child{border:0}.rede input[type=text]{flex:1;min-width:160px}
+@media(prefers-reduced-motion:reduce){#toast{transition:none}.prog i{transition:none}}
+@media(max-width:780px){body{grid-template-columns:1fr}aside{position:static;height:auto;flex-direction:row;flex-wrap:wrap;align-items:center}nav{flex-direction:row;flex-wrap:wrap}.logo{margin:0 12px 0 0}.foot{display:none}main{padding:18px 14px}h1{font-size:28px}}
+</style></head><body>
+<aside><div class="logo"><svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true"><rect width="30" height="30" rx="8" fill="#10a07c"/><rect x="6" y="17" width="4" height="7" rx="1.5" fill="#fff"/><rect x="13" y="12" width="4" height="12" rx="1.5" fill="#fff"/><rect x="20" y="6" width="4" height="18" rx="1.5" fill="#fff"/></svg>Sentinela</div>
+<nav id="nav">
+<button data-a="geral" aria-current="true"><svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="3 12 7 12 10 4 14 20 17 12 21 12"/></svg><span>Visão geral</span></button>
+<button data-a="aparelhos"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg><span>Aparelhos</span><span class="badge" id="nNovo" hidden></span></button>
+<button data-a="seguranca"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/><path d="M9 12l2 2 4-4"/></svg><span>Segurança</span><span class="badge" id="nSeg" hidden></span></button>
+<button data-a="otimizacao"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2L4 14h7l-1 8 9-12h-7z"/></svg><span>Otimização</span></button>
+<button data-a="limpeza"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/></svg><span>Limpeza</span></button>
+<button data-a="roteador"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="14" width="18" height="6" rx="2"/><path d="M7 17h.01M12 14V9M8.5 6.5a5 5 0 0 1 7 0"/></svg><span>Roteador</span></button>
+<button data-a="historico"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 17a8 8 0 1 1 16 0"/><path d="M12 17l4-6"/></svg><span>Histórico</span></button>
+<button data-a="registro"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg><span>Registro</span></button>
+<button data-a="alertas"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 16v-5a6 6 0 0 1 12 0v5l2 2H4z"/><path d="M10 21h4"/></svg><span>Alertas</span></button>
+<button data-a="config"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg><span>Configurações</span></button>
+</nav>
+<div class="foot"><div class="mut" id="redeNome" style="color:#d6e8e5;font-size:12.5px"></div><div class="pill"><i id="pillDot"></i><span id="pillT">Medindo…</span></div>
+<div class="seg" role="group" aria-label="Aparência"><button data-t="auto" aria-pressed="true">Auto</button><button data-t="claro" aria-pressed="false">Claro</button><button data-t="escuro" aria-pressed="false">Escuro</button></div></div></aside>
+<main>
+<div class="aviso" id="redeAv" hidden><span id="redeAvT"></span> <button class="btn" id="redeAutBtn" style="margin-left:10px">Esta rede é minha: procurar aparelhos</button></div>
+<section id="geral"><div class="aviso" id="upd" hidden><span id="updT"></span> <button class="btn" id="updBtn" style="margin-left:10px">Atualizar agora</button></div><div class="hero"><h1><span class="lvl" id="lvl"></span><span id="ver">Medindo a conexão…</span></h1><p class="sub" id="sub"></p>
+<canvas class="trace" id="trace" role="img" aria-label="Gráfico da latência até o roteador"></canvas>
+<div class="axis"><span id="axL"></span><span>agora</span></div>
+<div class="stats"><div><b id="sA">-</b><span>agora</span></div><div><b id="sM">-</b><span>média</span></div><div><b id="sP">-</b><span>pico</span></div><div><b id="sL">-</b><span>perda de pacotes</span></div><div><b id="sT">-</b><span>uso agora (Mbps)</span></div></div></div>
+<h2>Este computador</h2><div class="pc" id="pcInfo"></div>
+<h2>Saída para a internet</h2><div class="grid" id="outros"></div></section>
+<section id="aparelhos" hidden><div class="aviso" id="aviso" hidden></div><h2 style="margin-top:0">Aparelhos conectados</h2><div class="mut" id="dinfo" style="margin-bottom:12px"></div>
+<div class="row" style="margin-bottom:14px"><input id="dBusca" type="search" autocomplete="off" placeholder="Buscar por nome, IP, fabricante ou tipo" aria-label="Buscar aparelho"><select id="dFiltro" aria-label="Filtrar aparelhos"><option value="">Todos</option><option value="online">Só online</option><option value="novo">Só novos</option></select><button class="btn sec" id="btnReid">Identificar de novo</button><button class="btn sec" id="btnRot">Abrir painel do roteador</button></div><div class="grid" id="lista"></div></section>
+<section id="seguranca" hidden><h2 style="margin-top:0">Segurança da rede</h2>
+<div class="card" style="display:flex;gap:24px;align-items:center;flex-wrap:wrap"><div><div class="v" id="sgNota" style="font-size:48px;margin:0">-</div><div class="mut" id="sgTxt"></div></div>
+<div style="flex:1;min-width:220px"><div class="prog"><i id="sgBar"></i></div><div class="mut" id="sgQuando" style="margin-top:8px"></div></div>
+<div class="acts"><button class="btn" id="sgBtn">Verificar agora</button><button class="btn sec" id="sgRel">Criar relatório</button></div></div>
+<div class="mut" style="margin:12px 0 0;max-width:72ch">As verificações leem as configurações deste computador e o que a rede mostra. Nenhuma senha é testada e nada é alterado. A nota vai de 0 a 100.</div>
+<div id="sgLista" style="margin-top:14px;display:grid;gap:10px"></div>
+<h2>Como a Sentinela se protege</h2><div class="card"><ul class="mut" style="padding-left:20px;max-width:75ch;display:grid;gap:4px">
+<li>Só aceita conexões deste computador, nunca da rede nem da internet.</li>
+<li>Exige uma chave de abertura e um cookie de sessão que o navegador não consegue ler.</li>
+<li>Recusa pedidos de outros sites, de endereços estranhos ou sem o formato esperado.</li>
+<li>Roda isolada: não carrega código de pastas ao redor, usa só o que vem com o Python.</li>
+<li>Guarda o token do Telegram criptografado com a sua conta do Windows.</li>
+<li>Só varre redes privadas e nunca testa senhas.</li>
+<li>Confere ao abrir se os próprios arquivos continuam os do instalador.</li>
+<li>Conta e registra as tentativas suspeitas de acesso.</li></ul></div></section>
+<section id="otimizacao" hidden><h2 style="margin-top:0">Otimização da rede</h2>
+<div id="otRec" style="display:grid;gap:10px"></div>
+<div class="grid" style="margin-top:16px"><div class="card"><div class="n">Chamadas de vídeo e jogos</div><div class="v" id="otQ">-</div><div class="mut" id="otQt"></div></div>
+<div class="card"><div class="n">Uso agora neste computador</div><div class="v" id="otT">-</div><div class="mut">Mbps baixando e enviando</div></div>
+<div class="card"><div class="n">Plano contratado</div><div class="v" id="otPlano">-</div><div class="mut" id="otPlanoT"></div></div></div>
+<h2>Canal do Wi-Fi</h2><div class="card"><div id="otCanal"></div><div class="acts" style="margin-top:12px"><button class="btn sec" id="btnCanal">Analisar agora</button></div></div>
+<h2>Velocidade do DNS</h2><div class="card"><div class="mut" style="max-width:70ch">O DNS traduz nomes de sites em endereços. Um DNS lento atrasa o início de cada página.</div><div class="tw" id="otDnsT" hidden><table><thead><tr><th>Servidor</th><th>Endereço</th><th>Tempo</th><th>Falhas</th></tr></thead><tbody id="otDns"></tbody></table></div><div id="otDnsRec" style="margin-top:10px;font-weight:600"></div><div class="acts" style="margin-top:12px"><button class="btn sec" id="btnDns">Testar DNS</button><button class="btn" id="btnDnsUsar" hidden>Trocar agora</button><button class="btn sec" id="btnDnsVoltar" hidden>Voltar ao DNS anterior</button></div>
+<label class="ck" style="margin-top:14px"><input type="checkbox" id="dnsAuto"><span>Trocar sozinha quando achar um DNS bem mais rápido (testa a cada 6 horas)</span></label>
+<div class="mut" id="dnsCtl" style="margin-top:8px;max-width:72ch"></div>
+<div class="mut" style="margin-top:8px;max-width:72ch">Só são usados Cloudflare, Google, Quad9, OpenDNS e AdGuard. Para trocar, o Windows pede a confirmação de administrador, e a Sentinela confere se o novo DNS responde: se não responder, ela desfaz sozinha. Em computador de empresa (com domínio) a troca automática fica desligada.</div></div>
+<h2>Estabilidade com a internet ocupada</h2><div class="card"><div class="mut" style="max-width:70ch">Mede quanto a latência sobe quando alguém está baixando algo pesado (o chamado bufferbloat). Usa até 80 MB e leva uns 10 segundos.</div><div id="otCarga" style="margin-top:10px"></div><div class="acts" style="margin-top:12px"><button class="btn sec" id="btnCarga">Testar agora</button></div></div></section>
+<section id="limpeza" hidden><h2 style="margin-top:0">Limpeza de cache</h2>
+<p class="mut" style="max-width:72ch">Caches antigos são uma causa comum de sites que não abrem, aparelhos que somem da lista ou conexão lenta depois de trocar de DNS. Aqui você limpa os do computador e vê como limpar o do roteador.</p>
+<div class="card" style="display:flex;gap:16px;align-items:center;flex-wrap:wrap;margin:14px 0"><div style="flex:1;min-width:240px"><div class="n">Limpar tudo de uma vez</div><div class="mut">DNS, nomes do Windows e aparelhos da rede. Não derruba a conexão.</div></div><button class="btn" id="lpTudo">Limpar tudo</button></div>
+<div class="grid" id="lpLista"></div>
+<h2>Cache do roteador</h2><div class="card"><div class="mut" style="max-width:72ch">O roteador também guarda um cache (DNS e tabela de conexões) e, depois de semanas ligado, pode ficar lento ou travar. Por segurança a Sentinela não guarda a senha dele, então não consegue limpá-lo sozinha. O jeito mais seguro:</div>
+<ol><li>Desligue o roteador da tomada.</li><li>Espere 30 segundos (isso esvazia a memória dele).</li><li>Ligue de novo e espere uns 2 minutos até o Wi-Fi voltar.</li><li>Volte aqui e rode Otimização &gt; Testar DNS para comparar.</li></ol>
+<div class="mut" style="max-width:72ch">Dica: muitos roteadores têm "Reinício automático" ou "Agendamento" no painel. Programe para a madrugada, uma vez por semana.</div>
+<div class="acts" style="margin-top:12px"><button class="btn sec" id="lpRot">Abrir painel do roteador</button></div></div></section>
+<section id="roteador" hidden><h2 style="margin-top:0">Roteador e senhas</h2>
+<div class="card"><div class="n" id="rtTitulo">Seu roteador</div><div class="mut" id="rtInfo"></div><div class="acts" style="margin-top:12px"><button class="btn sec" id="rtAbrir">Abrir painel do roteador</button></div></div>
+<h2>Senha do Wi-Fi atual</h2><div class="card"><div class="mut" style="max-width:72ch">Mostra a senha do Wi-Fi em que este computador está conectado, lida do próprio Windows. Ela só aparece aqui, por 30 segundos: não é salva, não vai para o histórico nem para o Telegram. Atenção: é a senha do Wi-Fi, não a de entrada no painel do roteador (essa costuma estar na etiqueta embaixo dele).</div>
+<div class="senha" id="wfSenha" aria-live="polite">Oculta</div><div class="mut" id="wfInfo" style="margin-top:6px"></div>
+<div class="acts" style="margin-top:12px"><button class="btn" id="wfMostrar">Mostrar senha do Wi-Fi</button><button class="btn sec" id="wfCopiar">Copiar</button><button class="btn sec" id="wfOcultar">Ocultar</button></div></div>
+<h2>Gerar uma senha forte</h2><div class="card"><div class="mut" style="max-width:72ch">A Sentinela não consegue entrar no seu roteador para trocar a senha por você: cada marca é diferente e isso exigiria guardar a senha do painel dele, o que seria um risco. Em vez disso, ela cria uma senha forte aqui e te guia na troca. A senha só aparece nesta tela: não é salva nem enviada.</div>
+<div class="row" style="margin:14px 0"><label>Tipo <select id="pwTipo" aria-label="Tipo de senha"><option value="facil">Fácil de digitar (letras e números, em grupos)</option><option value="max">Máxima (com símbolos)</option></select></label><label>Tamanho <input class="num" type="number" id="pwTam" min="12" max="63" value="16"></label></div>
+<div class="senha" id="pwSenha" aria-live="polite">Clique em Gerar senha</div><div class="mut" id="pwForca" style="margin-top:6px"></div>
+<div class="acts" style="margin-top:12px"><button class="btn" id="pwGerar">Gerar senha</button><button class="btn sec" id="pwCopiar">Copiar</button></div></div>
+<h2>Como trocar</h2><div class="card"><ol style="margin:0 0 8px"><li>Clique em Abrir painel do roteador e entre com o usuário e a senha atuais (costumam estar na etiqueta embaixo do aparelho).</li><li>Procure a senha do Wi-Fi (em Wi-Fi, Sem fio ou WLAN) e cole a senha nova. Confirme que a segurança é WPA2-AES ou WPA3.</li><li>Troque também a senha do painel do roteador (em Administração, Sistema ou Senha). Ela é diferente da do Wi-Fi.</li><li>Salve. O Wi-Fi vai reiniciar e todos os seus aparelhos vão precisar da senha nova.</li><li>Volte aqui e clique em Já troquei.</li></ol><div class="mut" id="rtMarca"></div>
+<div class="acts" style="margin-top:12px"><button class="btn" id="rtTrocou">Já troquei</button></div><div class="mut" id="rtQuando" style="margin-top:8px"></div></div>
+<h2>Lista de cuidados com o roteador</h2><div class="card"><div class="mut" id="rtProg"></div><div id="rtLista"></div></div></section>
+<section id="historico" hidden><h2 style="margin-top:0">Velocidade da internet</h2>
+<div class="grid"><div class="card"><div class="n">Download</div><div class="v" id="vD">-</div><div class="mut" id="vData"></div></div>
+<div class="card"><div class="n">Upload</div><div class="v" id="vU">-</div></div>
+<div class="card"><button class="btn" id="vBtn">Testar agora</button><div class="mut" style="margin-top:8px" id="vNota"></div><div id="vErro" style="color:var(--bad);font-size:13px;margin-top:6px"></div></div></div>
+<div class="card" style="margin-top:14px"><div class="leg"><span><i style="background:var(--ac)"></i>Download (Mbps)</span><span><i style="background:var(--info)"></i>Upload (Mbps)</span></div><canvas class="vel" id="velGraf" role="img" aria-label="Histórico dos testes de velocidade"></canvas><div class="mut" id="velVazio"></div><div class="axis"><span id="vAxL"></span><span id="vAxR"></span></div></div>
+<div class="tw"><table><thead><tr><th>Quando</th><th>Download (Mbps)</th><th>Upload (Mbps)</th><th>Observação</th></tr></thead><tbody id="vLista"></tbody></table></div>
+<h2>Quedas de conexão</h2><div class="mut">Uma queda é registrada quando o roteador ou a internet ficam sem resposta por alguns segundos.</div>
+<div class="tw"><table><thead><tr><th>Início</th><th>Fim</th><th>Duração</th><th>Onde foi</th></tr></thead><tbody id="qLista"></tbody></table></div></section>
+<section id="registro" hidden><h2 style="margin-top:0">Registro do que aconteceu</h2>
+<div class="row" style="margin-bottom:4px"><label for="rFiltro" class="mut">Mostrar:</label><select id="rFiltro"><option value="">Tudo</option><option value="aparelho">Aparelhos</option><option value="queda">Quedas</option><option value="velocidade">Velocidade</option><option value="alerta">Alertas</option><option value="seguranca">Segurança</option><option value="otimizacao">Otimização</option><option value="sistema">Sistema</option></select><button class="btn sec" id="btnPasta">Abrir a pasta dos arquivos</button></div>
+<div class="mut">Os últimos 500 eventos ficam guardados só neste computador.</div>
+<div class="tw"><table><thead><tr><th>Quando</th><th>Tipo</th><th>O que aconteceu</th></tr></thead><tbody id="rLista"></tbody></table></div></section>
+<section id="alertas" hidden><h2 style="margin-top:0">Alertas no celular (Telegram)</h2>
+<p class="mut" style="max-width:64ch">Você recebe uma mensagem quando um aparelho novo entra na rede e quando a conexão volta depois de uma queda, com o horário e o tempo fora do ar.</p>
+<ol><li>No Telegram, abra o contato @BotFather, envie /newbot, siga as perguntas e copie o token que ele mostrar.</li><li>Procure o seu novo bot e mande qualquer mensagem para ele.</li><li>Abra o contato @userinfobot e copie o número do campo Id: é o seu chat id.</li></ol>
+<div class="f"><div class="chip"><i id="tgDot"></i><span id="tgOn"></span></div>
+<input id="tok" type="password" autocomplete="off" placeholder="Token do bot" aria-label="Token do bot"><input id="chat" autocomplete="off" placeholder="Seu chat id" aria-label="Chat id">
+<div class="row"><button class="btn" id="btnSalvar">Salvar</button><button class="btn sec" id="btnTeste">Enviar teste</button><button class="btn sec" id="btnRemover">Desligar alertas</button></div>
+<div class="mut">O token fica guardado só neste computador, criptografado com a sua conta do Windows, e nunca é mostrado de volta na tela.</div></div></section>
+<section id="config" hidden><h2 style="margin-top:0">Configurações</h2>
+<h3>Medição</h3><div class="f"><label>Medir a conexão a cada <input class="num" type="number" id="aPing" min="2" max="30"> segundos</label>
+<label>Procurar aparelhos a cada <input class="num" type="number" id="aScan" min="30" max="600"> segundos</label>
+<label>Considerar a latência alta acima de <input class="num" type="number" id="aLat" min="50" max="1000"> ms</label></div>
+<h3>Teste de velocidade</h3><div class="f"><label class="chk"><input type="checkbox" id="aVelOn">Fazer o teste automaticamente</label>
+<label>A cada <input class="num" type="number" id="aVelMin" min="15" max="1440"> minutos (cada teste usa até cerca de 90 MB)</label></div>
+<h3>Avisos</h3><div class="f"><label class="chk"><input type="checkbox" id="aNovo">Avisar no Telegram quando entrar um aparelho novo</label>
+<label class="chk"><input type="checkbox" id="aQueda">Avisar no Telegram quando a conexão cair e voltar</label>
+<label class="chk"><input type="checkbox" id="aBipe">Tocar um bipe quando entrar um aparelho novo</label>
+<label class="chk"><input type="checkbox" id="aNotif">Mostrar avisos no Windows (aparelho novo, queda e volta da conexão)</label></div>
+<h3>Computador</h3><div class="f"><label class="chk"><input type="checkbox" id="aInicio">Abrir o painel junto com o Windows</label>
+<label class="chk"><input type="checkbox" id="aSegundo">Continuar vigiando em segundo plano quando eu fechar a janela</label>
+<div class="mut">Com as duas opções ligadas, o painel liga sozinho com o Windows, sem abrir janela, e avisa por balão e Telegram. Para abrir a janela, use o atalho.</div></div>
+<h3>Velocidade contratada</h3><div class="f"><label>Meu plano é de <input class="num" type="number" id="aPlano" min="0" max="10000"> Mbps (0 = não informar)</label></div>
+<h3>Redes conhecidas</h3><div class="mut" style="max-width:72ch">A Sentinela guarda a lista de aparelhos separada para cada rede. Em uma rede nova ela só mede a conexão, até você autorizar a busca de aparelhos. Autorize apenas em redes suas ou com permissão de quem administra.</div><div id="redesLista" style="max-width:760px"></div>
+<h3>Atualizações</h3><div class="f"><label class="chk"><input type="checkbox" id="aAuto">Instalar as atualizações sozinha</label><div class="mut">Versão instalada: <b id="verTxt"></b>. As atualizações são baixadas e instaladas pela própria Sentinela, e só valem se tiverem a assinatura digital de quem lança a versão: uma atualização adulterada é recusada. Cole abaixo o endereço de atualizações que você recebeu.</div>
+<input id="aUrl" type="text" autocomplete="off" placeholder="https://.../versao.json" aria-label="Endereço de verificação de atualização"><div class="acts"><button class="btn sec" id="btnAtual">Procurar atualização agora</button></div><div class="mut" id="atuTxt"></div></div>
+<h3>Outros endereços para medir</h3><div class="mut">Até 5, como um servidor ou outro aparelho da sua rede. Eles aparecem na Visão geral, mas não entram no veredito.</div>
+<div class="f" id="extras" style="max-width:700px"></div><div class="row" style="margin-top:10px"><button class="btn sec" id="addEx">Adicionar endereço</button></div>
+<div class="row" style="margin-top:20px"><button class="btn" id="btnAjustes">Salvar configurações</button></div>
+<h3 style="margin-top:34px">Privacidade</h3><div class="mut" style="max-width:64ch">Tudo fica só neste computador. Nada é enviado para fora, exceto os avisos do Telegram (se você ligar) e o teste de velocidade. Os nomes dos aparelhos e as configurações não são apagados.</div>
+<div class="row" style="margin-top:10px"><button class="btn bad" id="btnLimpar">Apagar histórico e registro</button><button class="btn sec" id="btnSair">Fechar o programa por completo</button></div></section>
+</main><div id="toast" role="status" aria-live="polite"></div><script>
+const $=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)];
+const el=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x!==undefined)e.textContent=x;return e};
+const TK='__TOKEN__',post=(u,o)=>fetch(u,{method:'POST',headers:{'X-Token':TK,'Content-Type':'application/json'},body:JSON.stringify(o||{})}).then(r=>r.json());
+try{history.replaceState(null,'','/')}catch(e){}
+let D=null,aba='geral',editando=false,LAT=150,tema='auto',temaOk=false,favAtual='';
+const css=n=>getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const mq=matchMedia('(prefers-color-scheme: dark)');
+function aplicarTema(){document.documentElement.dataset.t=(tema==='escuro'||(tema==='auto'&&mq.matches))?'dark':'light';$$('.seg button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.t===tema));render()}
+mq.onchange=aplicarTema;
+$$('.seg button').forEach(b=>b.onclick=async()=>{tema=b.dataset.t;aplicarTema();await post('/api/tema',{tema})});
+document.documentElement.dataset.t=mq.matches?'dark':'light';
+function aviso(t){const e=$('#toast');e.textContent=t;e.classList.add('on');clearTimeout(aviso.h);aviso.h=setTimeout(()=>e.classList.remove('on'),2800)}
+$$('#nav button').forEach(b=>b.onclick=()=>{aba=b.dataset.a;mostrar()});
+function mostrar(){$$('#nav button').forEach(b=>b.setAttribute('aria-current',b.dataset.a===aba));['geral','aparelhos','seguranca','otimizacao','limpeza','roteador','historico','registro','alertas','config'].forEach(i=>$('#'+i).hidden=aba!==i);if(aba==='config'&&D){carregarAjustes();redesConfig()}render()}
+const corMs=m=>m===null?css('--bad'):m<LAT*.4?css('--ac'):m<LAT?css('--warn'):css('--bad');
+function tela(cv){const w=cv.width=cv.clientWidth*2,h=cv.height=cv.clientHeight*2;return w?[cv.getContext('2d'),w,h]:null}
+function trace(cv,p){const t=tela(cv);if(!t)return;const[c,w,h]=t,v=p.filter(x=>x!==null),mx=Math.max(20,...v)*1.25,n=Math.max(p.length-1,1),pad=26,X=i=>i/n*w,Y=m=>h-pad-(m/mx)*(h-pad-36);
+c.font='22px "Segoe UI Variable Text","Segoe UI",sans-serif';c.lineWidth=2;
+[0,.5,1].forEach(f=>{const y=h-pad-f*(h-pad-36);c.strokeStyle=css('--line');c.beginPath();c.moveTo(0,y);c.lineTo(w,y);c.stroke();c.fillStyle=css('--mut');c.fillText(Math.round(mx*f)+' ms',6,y-6)});
+p.forEach((x,i)=>{if(x===null){c.globalAlpha=.35;c.fillStyle=css('--bad');c.fillRect(X(i)-3,0,6,h);c.globalAlpha=1}});
+const segs=[];let s=[];p.forEach((x,i)=>{if(x===null){if(s.length)segs.push(s);s=[]}else s.push(i)});if(s.length)segs.push(s);
+const g=c.createLinearGradient(0,0,0,h);g.addColorStop(0,css('--acs'));g.addColorStop(1,'rgba(0,0,0,0)');
+segs.forEach(s=>{c.beginPath();s.forEach((i,k)=>k?c.lineTo(X(i),Y(p[i])):c.moveTo(X(i),Y(p[i])));c.strokeStyle=css('--ac');c.lineWidth=4;c.lineJoin='round';c.stroke();c.lineTo(X(s[s.length-1]),h);c.lineTo(X(s[0]),h);c.closePath();c.fillStyle=g;c.fill()})}
+function batidas(cv,p){const t=tela(cv);if(!t)return;const[c,w,h]=t,N=40,L=p.slice(-N),g=4,bw=(w-g*(N-1))/N;
+for(let s=0;s<N;s++){const i=s-(N-L.length);c.fillStyle=i<0?css('--line'):corMs(L[i]);c.beginPath();c.roundRect(s*(bw+g),0,bw,h,3);c.fill()}}
+function grafVel(cv,lista){const t=tela(cv);if(!t)return;const[c,w,h]=t,L=lista.slice(0,24).reverse(),v=L.flatMap(r=>[r.down,r.up]).filter(x=>x!=null),mx=Math.max(10,...v)*1.2,pad=26,n=Math.max(L.length-1,1);
+c.font='22px "Segoe UI Variable Text","Segoe UI",sans-serif';c.lineWidth=2;
+[0,.5,1].forEach(f=>{const y=h-pad-f*(h-pad-36);c.strokeStyle=css('--line');c.beginPath();c.moveTo(0,y);c.lineTo(w,y);c.stroke();c.fillStyle=css('--mut');c.fillText(Math.round(mx*f),6,y-6)});
+[['down',css('--ac')],['up',css('--info')]].forEach(([k,cor])=>{c.strokeStyle=cor;c.fillStyle=cor;c.lineWidth=4;c.lineJoin='round';c.beginPath();let on=false;const pts=[];
+L.forEach((r,i)=>{if(r[k]==null){on=false;return}const x=L.length===1?w/2:i/n*(w-24)+12,y=h-pad-(r[k]/mx)*(h-pad-36);on?c.lineTo(x,y):c.moveTo(x,y);on=true;pts.push([x,y])});c.stroke();pts.forEach(([x,y])=>{c.beginPath();c.arc(x,y,6,0,7);c.fill()})})}
+function favicon(cor){if(cor===favAtual)return;favAtual=cor;const cv=document.createElement('canvas');cv.width=cv.height=32;const x=cv.getContext('2d');x.fillStyle=cor;x.beginPath();x.arc(16,16,13,0,7);x.fill();let l=$('link[rel=icon]');if(!l){l=document.createElement('link');l.rel='icon';document.head.append(l)}l.href=cv.toDataURL()}
+function veredito(a){const r=a.find(x=>x.nome==='Roteador'),ext=a.filter(x=>x.nome!=='Roteador'&&!x.extra);
+if(!a.length||a.every(x=>!x.pontos.length))return[3,'Medindo a conexão…',''];
+if(r&&r.perda>=20)return[2,'O Wi-Fi ou o roteador está falhando','Perda de pacotes até o roteador: '+r.perda+'%. Chegue mais perto do roteador ou reinicie-o.'];
+if(ext.length&&ext.every(x=>x.perda>=50))return[2,'A internet está caindo','O roteador responde, mas a saída para a internet falha. O problema provavelmente é da operadora.'];
+if(ext.some(x=>x.media>LAT||x.perda>=10))return[1,'A conexão está instável','Há perda de pacotes ou latência alta nos testes de internet.'];
+return[0,'Sua conexão está estável','Sem perda relevante e com latência baixa nos últimos minutos.']}
+const ICONES={phone:'<rect x="7" y="2" width="10" height="20" rx="2.5"/><path d="M11 18h2"/>',tv:'<rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8M12 17v4"/>',pc:'<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M2 20h20"/>',router:'<rect x="3" y="14" width="18" height="6" rx="2"/><path d="M7 17h.01M12 14V9M8.5 6.5a5 5 0 0 1 7 0"/>',print:'<path d="M7 9V3h10v6M7 17H4v-7h16v7h-3"/><rect x="7" y="14" width="10" height="7"/>',outro:'<circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16.5h.01"/>'};
+Object.assign(ICONES,{camera:'<rect x="2" y="7" width="14" height="10" rx="2"/><path d="M16 11l6-3v8l-6-3"/>',console:'<rect x="2" y="8" width="20" height="9" rx="4"/><path d="M7 12.5h3M8.5 11v3M15 12h.01M17.5 13h.01"/>',speaker:'<rect x="6" y="2" width="12" height="20" rx="3"/><circle cx="12" cy="14" r="3"/><path d="M12 6h.01"/>',iot:'<path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-4 10.5c.8.8 1 1.5 1 2.5h6c0-1 .2-1.7 1-2.5A6 6 0 0 0 12 3z"/>',nas:'<rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="3" y="14" width="18" height="6" rx="1.5"/><path d="M7 7h.01M7 17h.01"/>',rede:'<rect x="2" y="9" width="20" height="7" rx="2"/><path d="M6 12.5h.01M10 12.5h.01M14 12.5h.01M18 12.5h.01"/>'});
+const TIPO_ICONE={celular:'phone',computador:'pc',tv:'tv',impressora:'print',roteador:'router',camera:'camera',console:'console',assistente:'speaker',iot:'iot',armazenamento:'nas',rede:'rede',outro:'outro'};
+function icone(k){const d=el('div','av');d.innerHTML='<svg viewBox="0 0 24 24" aria-hidden="true">'+(ICONES[k]||ICONES.outro)+'</svg>';return d}
+const tipoChave=(v,i)=>v.meu?'computador':v.ip===i.gateway?'roteador':(v.tipo||'outro');
+const tipo=(v,i)=>TIPO_ICONE[tipoChave(v,i)]||'outro';
+const nomeTipo=(v,i)=>(D.tipos||{})[tipoChave(v,i)]||''
+const privado=m=>/^[0-9a-f][26ae]-/.test(m);
+function matiz(s){let h=0;for(const ch of s)h=(h*47+ch.charCodeAt(0)*13)%360;return`hsl(${h} 40% 40%)`}
+function cabecalho(){const[nv,t,s]=veredito(D.alvos);$('#ver').textContent=t;$('#sub').textContent=s;
+const c=[css('--ac'),css('--warn'),css('--bad'),css('--mut')][nv];$('#lvl').style.background=c;$('#pillDot').style.background=c;document.title=t+' · Sentinela';favicon(c);
+const m=D.alvos.find(x=>x.nome==='Roteador')||D.alvos[0];$('#pillT').textContent=nv===3?'Medindo…':(nv===0?'Conectado':nv===1?'Instável':'Sem conexão')+(m&&m.atual!=null?' · '+m.atual+' ms':'');
+const nov=Object.values(D.disp).filter(v=>v.novo).length,nb=$('#nNovo');nb.hidden=!nov;nb.textContent=nov;
+$('#redeNome').textContent=D.rede.nome?'Rede: '+D.rede.nome:'Sem rede';
+const av=$('#redeAv');av.hidden=!(D.rede.id&&D.rede.privada&&!D.rede.varrer);if(!av.hidden)$('#redeAvT').textContent='Rede nova: '+D.rede.nome+'. Estou só medindo a conexão. Procurar aparelhos aqui só é correto se a rede é sua ou se quem a administra permitiu.';
+const ns=D.seguranca.itens.filter(x=>x.nivel==='ruim'||x.nivel==='aviso').length,sb=$('#nSeg');sb.hidden=!ns;sb.textContent=ns;
+const up=D.atualizacao;$('#upd').hidden=!up.nova;if(up.nova)$('#updT').textContent='Versão '+up.nova+' disponível (você tem a '+D.versao+'). '+(up.notas||'')+(up.erro?' Não instalada: '+up.erro+'.':'');$('#updBtn').hidden=!up.nova;
+$('#tgOn').textContent=D.tg?'Alertas ligados':'Alertas desligados';$('#tgDot').style.background=D.tg?css('--ac'):css('--mut')}
+function barras(p){const d=el('div','bars');d.setAttribute('role','img');const n=p>=75?4:p>=50?3:p>=25?2:1;d.setAttribute('aria-label','Sinal Wi-Fi '+p+'%');[8,12,17,22].forEach((h,i)=>{const b=el('i',i<n?'on':'');b.style.height=h+'px';d.append(b)});return d}
+function geral(){const a=D.alvos,m=a.find(x=>x.nome==='Roteador')||a[0];
+if(m){trace($('#trace'),m.pontos);$('#trace').setAttribute('aria-label','Latência até '+m.nome+': '+(m.atual===null?'sem resposta':m.atual+' ms agora'));
+const min=Math.round(m.pontos.length*D.ajustes.int_ping/60);$('#axL').textContent=min>=1?'há '+min+' min':'';
+$('#sA').textContent=m.atual===null?'Sem resposta':m.atual+' ms';$('#sM').textContent=(m.media??'-')+' ms';$('#sP').textContent=(m.max??'-')+' ms';$('#sL').textContent=m.perda+'%'}
+const tr=D.otim.trafego;$('#sT').textContent=tr?tr.baixa+' ↓ '+tr.envia+' ↑':'-';
+const pc=D.info.pc||{},pi=$('#pcInfo');pi.textContent='';pi.append(icone('pc'));const inf=el('div','info');inf.append(el('div','n',pc.nome||'Este computador'));
+const ln=[];if(pc.ip)ln.push('IP '+pc.ip);ln.push(pc.wifi?'Wi-Fi: '+pc.wifi:'Conexão por cabo ou sem Wi-Fi');inf.append(el('div','mut',ln.join(' · ')));pi.append(inf);
+if(pc.sinal!=null){const w=el('div');w.style.textAlign='right';w.append(barras(pc.sinal),el('div','mut','Sinal '+(pc.sinal>=70?'bom':pc.sinal>=40?'médio':'fraco')));w.firstChild.style.marginLeft='auto';pi.append(w)}
+const o=$('#outros');o.textContent='';a.filter(x=>x!==m).forEach(x=>{const c=el('div','card'),h=el('div','spread'),v=el('div','v',x.atual===null?'Sem resposta':x.atual+' ms'),cv=document.createElement('canvas');cv.className='strip';
+h.append(el('span','n',x.nome),el('span','mut',(100-x.perda)+'% ok'));v.style.color=corMs(x.atual);c.append(h,v,cv,el('div','mut','média '+(x.media??'-')+' ms · pico '+(x.max??'-')+' ms'));o.append(c);batidas(cv,x.pontos)})}
+function aparelhos(){const i=D.info,ds=Object.entries(D.disp),nov=ds.filter(([k,v])=>v.novo).length,av=$('#aviso');av.hidden=!nov;av.textContent=nov?(nov===1?'Um aparelho novo entrou na sua rede. Se não for seu, troque a senha do Wi-Fi.':nov+' aparelhos novos entraram na sua rede. Se algum não for seu, troque a senha do Wi-Fi.'):'';
+$('#dinfo').textContent=ds.filter(([k,v])=>v.online).length+' online agora'+(i.escaneando?' · procurando…':i.scan?' · última busca '+i.scan.slice(11,16):'')+(i.rede?'':' · busca desativada (rede não privada)');
+const busca=$('#dBusca').value.trim().toLowerCase(),fil=$('#dFiltro').value;
+const L=$('#lista');L.textContent='';if(!ds.length)L.append(el('div','vazio',D.rede.varrer?'Procurando aparelhos… leva cerca de 20 segundos.':'A busca de aparelhos está desligada nesta rede. Autorize pelo aviso no topo se a rede for sua.'));
+const vis=ds.filter(([m,v])=>{if(fil==='online'&&!v.online)return false;if(fil==='novo'&&!v.novo)return false;if(!busca)return true;
+return [v.nome,v.host,v.nb,v.mdns,v.upnp_nome,v.modelo,v.fab,v.upnp_fab,v.ip,m,nomeTipo(v,i)].join(' ').toLowerCase().includes(busca)});
+if(ds.length&&!vis.length)L.append(el('div','vazio','Nenhum aparelho encontrado com esse filtro.'));
+vis.sort((a,b)=>(b[1].novo-a[1].novo)||((b[1].meu?1:0)-(a[1].meu?1:0))||((b[1].online?1:0)-(a[1].online?1:0))||a[1].ip.localeCompare(b[1].ip,undefined,{numeric:true})).forEach(([mac,v])=>{
+const c=el('div','card dev'+(v.novo?' novo':'')),top=el('div','top'),a=icone(tipo(v,i)),inp=el('input');a.style.background=matiz(mac);
+inp.value=v.nome;inp.placeholder=v.nb||v.mdns||v.upnp_nome||v.host||'Dar um nome';inp.setAttribute('aria-label','Nome do aparelho '+v.ip);inp.onfocus=()=>editando=true;
+inp.onblur=async()=>{editando=false;await post('/api/nome',{mac,nome:inp.value});aviso('Nome salvo.')};inp.onkeydown=e=>{if(e.key==='Enter')inp.blur()};top.append(a,inp);c.append(top);
+const tg=el('div','tags'),tt=el('span','tag'+(v.meu?' me':''),v.meu?'Este computador':nomeTipo(v,i));if(v.tipo_motivo)tt.title='Como descobri: '+v.tipo_motivo;tg.append(tt);
+const fab=v.fab||v.upnp_fab;if(fab)tg.append(el('span','tag',fab));if(v.modelo)tg.append(el('span','tag',v.modelo));
+if(privado(mac)){const p=el('span','tag','Endereço privado');p.title='Este aparelho usa um endereço Wi-Fi privado, que pode mudar. Por isso ele pode aparecer como novo mais de uma vez, e o fabricante não dá para saber.';tg.append(p)}
+c.append(tg);
+const ch=el('div','chip'),dt=el('i');dt.style.background=v.online?css('--ac'):css('--mut');ch.append(dt,el('span','',v.online?'Online':'Offline'));
+c.append(el('div','mut',v.ip+(mac==='este-pc'?'':' · '+mac)),ch);
+const nomes=[...new Set([v.host,v.nb,v.mdns,v.upnp_nome].filter(Boolean))];if(nomes.length)c.append(el('div','mut','Nome na rede: '+nomes.join(' · ')));
+if(v.web)c.append(el('div','mut','Página web do aparelho: '+v.web));
+if(v.portas&&v.portas.length){const pt=el('div','tags');v.portas.forEach(p=>pt.append(el('span','tag'+([23,21,5900,5555].includes(p)?' risco':''),((D.portas||{})[p]||'Porta')+' '+p)));c.append(pt)}
+c.append(el('div','mut','Primeira vez: '+v.primeira.slice(5,16)));
+const ac=el('div','acts');
+if(!v.meu&&mac!=='este-pc'){const sel=el('select');sel.setAttribute('aria-label','Tipo do aparelho');sel.append(new Option('Tipo: automático',''));Object.entries(D.tipos).forEach(([k,n])=>sel.append(new Option(n,k)));sel.value=v.tipo_manual||'';
+sel.onfocus=()=>editando=true;sel.onblur=()=>editando=false;sel.onchange=async()=>{await post('/api/tipo',{mac,tipo:sel.value});editando=false;aviso('Tipo salvo.');ciclo()};c.append(sel);
+const cp=el('button','btn sec','Copiar endereço');cp.onclick=()=>navigator.clipboard.writeText(mac).then(()=>aviso('Endereço copiado.'),()=>aviso('Não consegui copiar.'));ac.append(cp)}
+if(v.novo){const b=el('button','btn','É meu aparelho');b.onclick=async()=>{await post('/api/nome',{mac,nome:v.nome});aviso('Aparelho confirmado.');ciclo()};ac.append(b)}
+if(ac.children.length)c.append(ac);L.append(c)})}
+$('#dBusca').oninput=$('#dFiltro').onchange=()=>D&&aparelhos();
+$('#btnReid').onclick=()=>post('/api/reidentificar').then(()=>aviso('Identificando de novo… leva alguns segundos.'));
+$('#btnRot').onclick=()=>post('/api/abrir-roteador').then(r=>aviso(r.ok?'Abrindo o painel do roteador no navegador.':(r.erro||'Não consegui abrir.')));
+const ONDE={roteador:'Wi-Fi ou roteador',internet:'Internet (operadora)'};
+function dur(a,b){const t=Math.max(0,Math.round(((b?new Date(b.replace(' ','T')):new Date())-new Date(a.replace(' ','T')))/1000));return t<60?t+' s':t<3600?Math.round(t/60)+' min':Math.floor(t/3600)+' h '+Math.round(t%3600/60)+' min'}
+function linha(tb,cols){const tr=el('tr');cols.forEach(x=>tr.append(el('td','',String(x))));tb.append(tr)}
+function historico(){const v=D.vel,u=v.lista[0],A=D.ajustes;$('#vD').textContent=u&&u.down!=null?u.down+' Mbps':'-';$('#vU').textContent=u&&u.up!=null?u.up+' Mbps':'-';$('#vData').textContent=u?u.data.slice(5,16):'Nenhum teste ainda';
+const bt=$('#vBtn');bt.disabled=v.rodando;bt.textContent=v.rodando?'Testando… (leva uns 20 s)':'Testar agora';
+$('#vNota').textContent=(A.vel_on?'Teste automático a cada '+A.vel_min+' min (mude em Configurações).':'Teste automático desligado (ligue em Configurações).')+' Cada teste usa até cerca de 90 MB. É uma estimativa.';$('#vErro').textContent=v.erro?'Último teste: '+v.erro:'';
+$('#velVazio').textContent=v.lista.length?'':'Quando houver testes, o gráfico aparece aqui.';grafVel($('#velGraf'),v.lista);const L2=v.lista.slice(0,24);$('#vAxL').textContent=L2.length>1?L2[L2.length-1].data.slice(5,16):'';$('#vAxR').textContent=L2.length?L2[0].data.slice(5,16):'';
+const L=$('#vLista');L.textContent='';v.lista.slice(0,12).forEach(r=>linha(L,[r.data.slice(5,16),r.down??'-',r.up??'-',r.erro||'']));
+const Q=$('#qLista');Q.textContent='';if(!D.quedas.length){const tr=el('tr'),td=el('td','vazio','Nenhuma queda registrada.');td.colSpan=4;tr.append(td);Q.append(tr)}
+D.quedas.forEach(q=>linha(Q,[q.inicio.slice(5,16),q.fim?q.fim.slice(5,16):'em andamento',dur(q.inicio,q.fim),ONDE[q.tipo]||q.tipo]))}
+const NIV={ruim:'--bad',aviso:'--warn',info:'--info',ok:'--ac'},ORD={ruim:0,aviso:1,info:2,ok:3};
+const rodando=k=>D.otim.rodando.includes(k);
+function botao(b,k,txt,run){const r=rodando(k);b.disabled=r;b.textContent=r?run:txt}
+function cartao(it){const c=el('div','card sg'),t=el('div','top'),d=el('span','dot2');d.style.background=css(NIV[it.nivel]||'--mut');t.append(d,el('b','',it.titulo||''));c.append(t);
+const tx=it.detalhe!==undefined?it.detalhe:it.texto;if(tx)c.append(el('div','mut',tx));if(it.dica)c.append(el('div','dica','O que fazer: '+it.dica));return c}
+function seguranca(){const s=D.seguranca,n=s.nota,run=rodando('seguranca');botao($('#sgBtn'),'seguranca','Verificar agora','Verificando…');
+const cor=n==null?css('--mut'):n>=85?css('--ac'):n>=60?css('--warn'):css('--bad');$('#sgNota').textContent=n==null?'-':n;$('#sgNota').style.color=cor;
+$('#sgTxt').textContent=n==null?(run?'Verificando…':'Ainda não verificado'):n>=85?'Rede bem protegida':n>=60?'Há pontos de atenção':'Precisa de atenção';
+$('#sgBar').style.width=(n||0)+'%';$('#sgBar').style.background=cor;$('#sgQuando').textContent=s.quando?'Última verificação: '+s.quando.slice(5,16):'';
+const L=$('#sgLista');L.textContent='';[...s.itens].sort((a,b)=>ORD[a.nivel]-ORD[b.nivel]).forEach(it=>L.append(cartao(it)))}
+function otCanal(o){const b=$('#otCanal');b.textContent='';const c=o.canais;
+if(!c){b.append(el('div','mut',rodando('canais')?'Analisando as redes vizinhas…':'Ainda não analisado (só funciona com Wi-Fi no Windows).'));return}
+if(c.erro){b.append(el('div','mut',c.erro));return}
+b.append(el('div','n','Você está no canal '+c.meu_canal+' ('+c.banda+')'),el('div','mut',c.vizinhas+' redes vizinhas visíveis'+(c.mesmo!=null?', '+c.mesmo+' no mesmo canal.':'.')));
+if(c.pontos){const mx=Math.max(1,...Object.values(c.pontos));Object.entries(c.pontos).sort((a,b)=>a[0]-b[0]).forEach(([k,v])=>{const l=el('div','hb'),bar=el('div'),i=el('i');i.style.width=Math.max(3,100*v/mx)+'%';i.style.background=+k===c.melhor?css('--ac'):(+k===c.meu_canal?css('--warn'):css('--mut'));bar.append(i);
+l.append(el('span','','Canal '+k+(+k===c.meu_canal?' (seu)':'')),bar,el('span','mut',String(v)));b.append(l)});b.append(el('div','mut','Quanto menor a barra, mais livre o canal.'))}
+const d=el('div','dica',c.dica||'');d.style.marginTop='8px';b.append(d)}
+function otDns(o){const d=o.dns,t=$('#otDnsT'),B=$('#otDns');B.textContent='';t.hidden=!d;$('#otDnsRec').textContent=d?d.rec:(rodando('dns')?'Testando…':'');
+if(d)d.linhas.forEach(x=>linha(B,[x.nome+(x.atual?' (em uso)':''),x.servidor,x.ms==null?'sem resposta':x.ms+' ms',x.falhas||'-']))}
+function dnsCtl(o){const c=o.dns_ctl||{},m=o.dns&&o.dns.melhor,u=$('#btnDnsUsar'),v=$('#btnDnsVoltar'),alvo=c.pendente||m;
+u.hidden=!(alvo&&o.dns&&/Vale trocar/.test(o.dns.rec));if(!u.hidden){u.textContent='Trocar para '+alvo.nome+' ('+alvo.ms+' ms)';u.dataset.s=alvo.servidor}u.disabled=v.disabled=!!c.ocupado;v.hidden=!c.trocado;$('#dnsAuto').checked=!!c.auto;
+$('#dnsCtl').textContent=(c.ocupado?'Trocando… confirme a janela do Windows, se aparecer. ':'')+(c.msg||'')+(c.dominio?' Este computador está em um domínio de empresa: troque o DNS só se souber o que faz.':'')+(c.auto&&c.admin===false?' Para trocar sem perguntar, abra a Sentinela como administrador; senão ela só avisa.':'')}
+function otCarga(o){const b=$('#otCarga');b.textContent='';const c=o.carga;if(!c){b.append(el('div','mut',rodando('carga')?'Testando… (uns 10 segundos)':'Ainda não testado.'));return}
+if(c.erro){b.append(el('div','mut',c.erro));return}
+const cor=css({A:'--ac',B:'--ac',C:'--warn',D:'--bad'}[c.nota]);const v=el('div','v','Nota '+c.nota+' · '+c.texto);v.style.color=cor;b.append(v,
+el('div','mut','Latência parada: '+c.parado+' ms · com a internet ocupada: '+c.carregado+' ms (+'+c.aumento+' ms). Testado em '+c.quando.slice(5,16)+'.'))}
+function otimizacao(){const o=D.otim,R=$('#otRec');R.textContent='';
+if(!o.recomendacoes.length)R.append(cartao({nivel:'ok',titulo:'Nenhum ajuste necessário agora',texto:'Rode os testes abaixo para uma análise mais completa.'}));
+o.recomendacoes.forEach(r=>R.append(cartao(r)));
+$('#otQ').textContent=o.qualidade?o.qualidade.texto:'-';$('#otQt').textContent=o.qualidade?'Nota '+o.qualidade.pontos+'/100 · oscilação '+(o.jitter??'-')+' ms':'Medindo…';
+$('#otT').textContent=o.trafego?o.trafego.baixa+' / '+o.trafego.envia:'-';
+$('#otPlano').textContent=o.plano?o.plano+' Mbps':'-';$('#otPlanoT').textContent=o.plano?(o.melhor_down?'Melhor teste recente: '+o.melhor_down+' Mbps ('+Math.round(100*o.melhor_down/o.plano)+'%)':'Faça um teste de velocidade em Histórico.'):'Informe o seu plano em Configurações para comparar.';
+otCanal(o);otDns(o);dnsCtl(o);otCarga(o);botao($('#btnCanal'),'canais','Analisar agora','Analisando…');botao($('#btnDns'),'dns','Testar DNS','Testando…');botao($('#btnCarga'),'carga','Testar agora','Testando…')}
+function limpeza(){const L=D.limpeza,G=$('#lpLista');G.textContent='';botao($('#lpTudo'),'limpeza','Limpar tudo','Limpando…');
+Object.entries(L.descricoes).forEach(([k,[nome,desc]])=>{const c=el('div','card sg'),r=L.itens.find(x=>x.acao===k);c.append(el('div','n',nome),el('div','mut',desc));
+if(r){const t=el('div','dica',(r.ok?'✓ ':'✗ ')+r.texto+' ('+r.quando.slice(11,16)+')');t.style.color=r.ok?css('--ac'):css('--bad');c.append(t)}
+const ac=el('div','acts');ac.style.marginTop='8px';const b=el('button','btn sec',k==='ip'?'Renovar IP':'Limpar');b.disabled=L.rodando;
+let conf_=0;b.onclick=()=>{if(k==='ip'&&!conf_){conf_=setTimeout(()=>{conf_=0;b.textContent='Renovar IP'},4000);b.textContent='Clique de novo: a conexão pode cair';return}clearTimeout(conf_);conf_=0;rodar_post('/api/limpeza',{acao:k},'Limpando…')};ac.append(b);
+if(r&&r.admin){const a=el('button','btn','Tentar como administrador');a.onclick=()=>rodar_post('/api/limpeza',{acao:k,admin:true},'O Windows vai pedir sua confirmação.');ac.append(a)}c.append(ac);G.append(c)})}
+const rodar_post=(rota,o,msg)=>post(rota,o).then(r=>{aviso(r.erro||(r.ok===false?'Já está em andamento.':msg));setTimeout(ciclo,400);setTimeout(ciclo,2500)});
+$('#lpTudo').onclick=()=>rodar_post('/api/limpeza',{acao:'tudo'},'Limpando…');
+$('#lpRot').onclick=()=>post('/api/abrir-roteador').then(r=>aviso(r.ok?'Abrindo o painel do roteador no navegador.':(r.erro||'Não consegui abrir.')));
+function roteador(){const R=D.roteador,w=R.wifi||{};$('#rtTitulo').textContent='Seu roteador'+(R.fab?' ('+R.fab+')':'');
+const ln=[];if(R.ip)ln.push('Endereço '+R.ip);if(R.modelo)ln.push('Modelo '+R.modelo);if(R.web)ln.push('Página: '+R.web);if(w.auth)ln.push('Segurança do Wi-Fi: '+w.auth);if(w.canal)ln.push('Canal '+w.canal);
+$('#rtInfo').textContent=ln.join(' · ')||'Roteador ainda não identificado.';$('#rtMarca').textContent=R.dica||'O nome dos menus muda de marca para marca; procure por Wi-Fi ou Sem fio e por Administração ou Sistema.';
+const m=R.marcados||[],L=$('#rtLista');L.textContent='';Object.entries(R.itens).forEach(([k,txt])=>{const d=el('label','ck'),c=document.createElement('input');c.type='checkbox';c.checked=m.includes(k);c.onchange=async()=>{await post('/api/rot-check',{item:k,marcado:c.checked});ciclo()};d.append(c,el('span','',txt));L.append(d)});
+$('#rtProg').textContent=m.length+' de '+Object.keys(R.itens).length+' cuidados feitos';
+$('#rtQuando').textContent=R.senha_trocada?'Última troca registrada em '+R.senha_trocada.split('-').reverse().join('/')+'.':'Nenhuma troca registrada ainda.'}
+let senhaAtual='';
+let wfSenha="",wfTempo=null;
+function wfOcultar(){wfSenha="";clearTimeout(wfTempo);$('#wfSenha').textContent='Oculta'}
+$('#wfMostrar').onclick=async()=>{const r=await post('/api/wifi-senha',{});if(r.senha){wfSenha=r.senha;$('#wfSenha').textContent=r.senha;$('#wfInfo').textContent='Rede: '+r.ssid+'. Some sozinha em 30 segundos.';clearTimeout(wfTempo);wfTempo=setTimeout(wfOcultar,30000)}else{wfOcultar();$('#wfInfo').textContent=r.ssid?'O Windows não liberou a senha de "'+r.ssid+'". Feche o Sentinela, clique com o botão direito no atalho e escolha Executar como administrador, ou veja em Configurações do Windows > Rede > Wi-Fi > Propriedades.':'Você não está conectado a uma rede Wi-Fi (cabo não tem senha de Wi-Fi).'}};
+$('#wfOcultar').onclick=()=>{wfOcultar();$('#wfInfo').textContent=''};
+$('#wfCopiar').onclick=()=>{if(wfSenha)navigator.clipboard.writeText(wfSenha).then(()=>{$('#wfInfo').textContent='Copiada.'},()=>{})};
+$('#pwGerar').onclick=async()=>{const r=await post('/api/senha-gerar',{tamanho:+$('#pwTam').value||16,tipo:$('#pwTipo').value});senhaAtual=r.senha;$('#pwSenha').textContent=r.senha;$('#pwForca').textContent='Força: '+r.forca+' (cerca de '+r.bits+' bits). Anote em lugar seguro antes de trocar no roteador.'};
+$('#pwCopiar').onclick=()=>{if(!senhaAtual)return aviso('Gere uma senha primeiro.');navigator.clipboard.writeText(senhaAtual).then(()=>aviso('Senha copiada.'),()=>aviso('Não consegui copiar. Selecione o texto e copie.'))};
+$('#pwTipo').onchange=()=>{$('#pwTam').max=$('#pwTipo').value==='max'?63:48};
+$('#rtAbrir').onclick=()=>post('/api/abrir-roteador').then(r=>aviso(r.ok?'Abrindo o painel do roteador no navegador.':(r.erro||'Não consegui abrir.')));
+$('#rtTrocou').onclick=()=>post('/api/senha-trocada').then(()=>{aviso('Troca registrada.');ciclo()});
+$('#redeAutBtn').onclick=()=>post('/api/rede-varrer',{id:D.rede.id,varrer:true}).then(()=>{aviso('Busca de aparelhos autorizada nesta rede.');ciclo()});
+let editRede=false;
+function redesConfig(){if(editRede)return;const B=$('#redesLista');B.textContent='';D.redes.forEach(r=>{const l=el('div','rede'),n=el('input'),ck=el('label','chk'),c=document.createElement('input');n.type='text';n.value=r.nome;n.setAttribute('aria-label','Nome da rede');n.onfocus=()=>editRede=true;
+n.onblur=async()=>{editRede=false;if(n.value.trim()&&n.value!==r.nome){await post('/api/rede-nome',{id:r.id,nome:n.value});aviso('Nome salvo.');ciclo()}};n.onkeydown=e=>{if(e.key==='Enter')n.blur()};
+c.type='checkbox';c.checked=r.varrer;c.onchange=async()=>{await post('/api/rede-varrer',{id:r.id,varrer:c.checked});ciclo()};ck.append(c,'Procurar aparelhos');l.append(n);
+if(r.atual)l.append(el('span','tag me','Rede atual'));l.append(ck);
+if(!r.atual){const x=el('button','btn sec','Esquecer');let cf=0;x.onclick=async()=>{if(!cf){cf=setTimeout(()=>{cf=0;x.textContent='Esquecer'},4000);x.textContent='Clique de novo';return}await post('/api/rede-esquecer',{id:r.id});aviso('Rede esquecida.');ciclo()};l.append(x)}
+l.append(el('span','mut',r.ultima?'visto '+r.ultima.slice(5,16):''));B.append(l)})}
+const rodar_=(rota,msg)=>post(rota).then(r=>{aviso(r.erro||(r.ok===false?'Já está em andamento.':msg));setTimeout(ciclo,300)});
+$('#sgBtn').onclick=()=>rodar_('/api/seguranca','Verificando a segurança…');
+$('#sgRel').onclick=()=>post('/api/relatorio').then(r=>aviso(r.ok?'Relatório aberto no navegador.':(r.erro||'Não consegui criar.')));
+$('#btnCanal').onclick=()=>rodar_('/api/canais','Analisando o Wi-Fi…');
+$('#btnDnsUsar').onclick=()=>{post('/api/dns-aplicar',{servidor:$('#btnDnsUsar').dataset.s}).then(r=>aviso(r.ok?'Trocando o DNS… confirme a janela do Windows.':(r.erro||'Já tem uma troca em andamento.')))};
+$('#btnDnsVoltar').onclick=()=>post('/api/dns-voltar').then(r=>aviso(r.ok?'Voltando o DNS… confirme a janela do Windows.':'Já tem uma troca em andamento.'));
+$('#dnsAuto').onchange=e=>post('/api/dns-auto',{ligado:e.target.checked}).then(()=>aviso(e.target.checked?'Troca automática ligada.':'Troca automática desligada.'));
+$('#btnDns').onclick=()=>rodar_('/api/dns-teste','Testando o DNS…');
+$('#btnCarga').onclick=()=>rodar_('/api/carga-teste','Teste iniciado.');
+$('#btnAtual').onclick=()=>rodar_('/api/atualizacao','Procurando…');
+$('#updBtn').onclick=()=>post('/api/atualizar-agora').then(r=>aviso(r.ok?'Instalando… a Sentinela vai reiniciar sozinha.':(r.erro||'Não consegui.')));
+let sair=0;$('#btnSair').onclick=async()=>{const b=$('#btnSair');if(!sair){sair=setTimeout(()=>{sair=0;b.textContent='Fechar o programa por completo'},4000);b.textContent='Clique de novo para confirmar';return}
+await post('/api/encerrar');document.title='Sentinela encerrada';document.body.textContent='Sentinela encerrada. Pode fechar esta janela.'};
+const TIPOS={sistema:'Sistema',aparelho:'Aparelhos',queda:'Quedas',velocidade:'Velocidade',alerta:'Alertas',seguranca:'Segurança',otimizacao:'Otimização'},COR={sistema:'--mut',aparelho:'--info',queda:'--bad',velocidade:'--ac',alerta:'--warn',seguranca:'--bad',otimizacao:'--info'};
+function registro(){const f=$('#rFiltro').value,L=$('#rLista');L.textContent='';const ev=D.eventos.filter(e=>!f||e.tipo===f);
+if(!ev.length){const tr=el('tr'),td=el('td','vazio','Nada registrado ainda.');td.colSpan=3;tr.append(td);L.append(tr)}
+ev.forEach(e=>{const tr=el('tr'),t=el('td'),d=el('span','dot2');d.style.background=css(COR[e.tipo]||'--mut');t.append(d,TIPOS[e.tipo]||e.tipo);tr.append(el('td','',e.quando.slice(5,19)),t,el('td','',e.texto));L.append(tr)})}
+$('#rFiltro').onchange=()=>D&&registro();
+$('#btnPasta').onclick=()=>post('/api/abrir-pasta').then(()=>aviso('Abrindo a pasta…'));
+let ex=[];
+function linhasEx(){const b=$('#extras');b.textContent='';ex.forEach((e,i)=>{const r=el('div','row'),n=el('input','g'),h=el('input','g'),x=el('button','btn sec','Remover');n.value=e.nome;h.value=e.host;n.placeholder='Nome (ex.: Servidor)';h.placeholder='Endereço (ex.: 192.168.0.10)';n.setAttribute('aria-label','Nome');h.setAttribute('aria-label','Endereço');n.oninput=()=>e.nome=n.value;h.oninput=()=>e.host=h.value;x.onclick=()=>{ex.splice(i,1);linhasEx()};r.append(n,h,x);b.append(r)})}
+function carregarAjustes(){const a=D.ajustes;$('#aPing').value=a.int_ping;$('#aScan').value=a.int_scan;$('#aLat').value=a.lat_alta;$('#aVelOn').checked=a.vel_on;$('#aVelMin').value=a.vel_min;$('#aNovo').checked=a.alerta_novo;$('#aQueda').checked=a.alerta_queda;$('#aBipe').checked=a.bipe;$('#aInicio').checked=a.inicio_win;$('#aNotif').checked=a.notif_win;$('#aSegundo').checked=a.segundo_plano;$('#aPlano').value=a.plano;$('#aUrl').value=a.url_versao;$('#aAuto').checked=a.atualizar_auto;$('#verTxt').textContent=D.versao;$('#atuTxt').textContent=D.atualizacao.checado?'Última verificação: '+D.atualizacao.checado.slice(5,16)+(D.atualizacao.nova?' · versão '+D.atualizacao.nova+' disponível.':' · você está com a versão mais nova.'):'Nenhuma verificação ainda.';ex=a.extras.map(e=>({...e}));linhasEx()}
+$('#addEx').onclick=()=>{if(ex.length<5){ex.push({nome:'',host:''});linhasEx()}};
+$('#btnAjustes').onclick=async()=>{const r=await post('/api/ajustes',{int_ping:+$('#aPing').value,int_scan:+$('#aScan').value,lat_alta:+$('#aLat').value,vel_on:$('#aVelOn').checked,vel_min:+$('#aVelMin').value,alerta_novo:$('#aNovo').checked,alerta_queda:$('#aQueda').checked,bipe:$('#aBipe').checked,inicio_win:$('#aInicio').checked,notif_win:$('#aNotif').checked,segundo_plano:$('#aSegundo').checked,plano:+$('#aPlano').value||0,url_versao:$('#aUrl').value.trim(),atualizar_auto:$('#aAuto').checked,extras:ex});
+aviso(r.ok?'Configurações salvas.':(r.erro||'Confira os valores e tente de novo.'));if(r.ok){await ciclo();carregarAjustes()}};
+$('#btnSalvar').onclick=async()=>{const r=await post('/api/config',{token:$('#tok').value,chat:$('#chat').value});aviso(r.ok?'Salvo. Clique em Enviar teste.':(r.erro||'Não foi possível salvar.'));if(r.ok){$('#tok').value='';ciclo()}};
+$('#btnTeste').onclick=async()=>{aviso('Enviando…');const r=await post('/api/telegram-teste');aviso(r.ok?'Mensagem enviada. Confira o Telegram.':'Não consegui enviar. Confira o token e o chat id, e se você mandou uma mensagem para o seu bot.')};
+$('#btnRemover').onclick=async()=>{await post('/api/telegram-remover');aviso('Alertas desligados.');ciclo()};
+let limpar=0;$('#btnLimpar').onclick=async()=>{const b=$('#btnLimpar');if(!limpar){limpar=setTimeout(()=>{limpar=0;b.textContent='Apagar histórico e registro'},4000);b.textContent='Clique de novo para confirmar';return}
+clearTimeout(limpar);limpar=0;b.textContent='Apagar histórico e registro';await post('/api/limpar');aviso('Histórico e registro apagados.');ciclo()};
+$('#vBtn').onclick=()=>post('/api/velocidade').then(()=>{aviso('Teste de velocidade iniciado.');setTimeout(ciclo,300)});
+function render(){if(!D)return;cabecalho();if(aba==='geral')geral();else if(aba==='aparelhos'){if(!editando)aparelhos()}else if(aba==='seguranca')seguranca();else if(aba==='otimizacao')otimizacao();else if(aba==='limpeza')limpeza();else if(aba==='roteador')roteador();else if(aba==='historico')historico();else if(aba==='registro')registro()}
+async function ciclo(){try{D=await (await fetch('/api/estado')).json();LAT=D.ajustes.lat_alta;if(!temaOk){temaOk=true;tema=D.ajustes.tema||'auto';aplicarTema()}else render()}catch(e){$('#ver').textContent='Painel parado';$('#sub').textContent='Abra a Sentinela de novo pelo atalho.'}}
+ciclo();setInterval(ciclo,2000);addEventListener('resize',render);
+</script></body></html>
+"""
+
+
+def ja_rodando():
+    """Se o painel já está aberto, devolve (porta, chave) para abrir só mais uma janela."""
+    sessao = ler_json(ARQ_S, {})
+    try:
+        porta, chave = int(sessao["porta"]), str(sessao["key"])
+        with urllib.request.urlopen(f"http://127.0.0.1:{porta}/api/id", timeout=1) as r:
+            if r.read() == b"painel-rede":
+                return porta, chave
+    except Exception:
+        pass
+    return None
+
+
+def abrir(url):
+    """Abre o painel numa janela própria (sem barra de endereço), com perfil isolado do navegador."""
+    if WIN:
+        for c in (r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe",
+                  r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe",
+                  r"%ProgramFiles%\Google\Chrome\Application\chrome.exe",
+                  r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"):
+            exe = os.path.expandvars(c)
+            if os.path.exists(exe):
+                subprocess.Popen([exe, f"--app={url}", "--window-size=1180,820",
+                                  f"--user-data-dir={os.path.join(BASE, 'perfil')}",
+                                  "--no-first-run", "--no-default-browser-check", "--disable-extensions"])
+                return
+    webbrowser.open(url)
+
+
+def vigia():
+    """Fecha o programa quando a janela do painel é fechada (sem acessos por 3 min)."""
+    while True:
+        time.sleep(10)
+        if conf("segundo_plano") or (OCULTO and not ultimo[1]):
+            continue  # modo segundo plano: continua vigiando mesmo sem a janela aberta
+        if time.time() - ultimo[0] > 180:
+            os._exit(0)
+
+
+def main():
+    if "--reiniciar" in sys.argv:  # depois de atualizar: espera a versão antiga fechar
+        for _ in range(40):
+            if not ja_rodando():
+                break
+            time.sleep(0.5)
+    ja = ja_rodando()
+    if ja and OCULTO:
+        return
+    if ja:  # já está aberto: só traz uma janela
+        abrir(f"http://127.0.0.1:{ja[0]}/?k={ja[1]}")
+        return
+    cfg.update(ler_json(ARQ_CFG, {}))
+    redes_conh.update(ler_json(ARQ_REDES, {}))
+    eventos.extend(ler_json(ARQ_E, []))
+    quedas.extend(ler_json(ARQ_Q, []))
+    vel.extend(ler_json(ARQ_V, []))
+    trocar_rede(descobrir_perfil())
+    log("sistema", f"Sentinela {VERSAO} iniciada.")
+    if not info["rede"]:
+        log("sistema", "A busca de aparelhos está desativada: a rede não foi identificada ou não é uma rede privada.")
+    threading.Thread(target=loop_ping, daemon=True).start()
+    threading.Thread(target=loop_vel, daemon=True).start()
+    threading.Thread(target=loop_pc, daemon=True).start()
+    _oui.update(carregar_oui())
+    info["integridade"] = checar_integridade()
+    if info["integridade"] == "alterado":
+        log("seguranca", "ATENÇÃO: os arquivos do programa não conferem com os do instalador.")
+    if conf("inicio_win"):
+        threading.Thread(target=aplicar_inicio, args=(True,), daemon=True).start()
+    for f in (loop_trafego, loop_seg, loop_canais, loop_atualizacao, loop_dns_auto):
+        threading.Thread(target=f, daemon=True).start()
+    for f in (loop_ident, loop_scan, loop_rede):
+        threading.Thread(target=f, daemon=True).start()
+    srv = None
+    for porta in range(8080, 8095):
+        try:
+            srv = ThreadingHTTPServer(("127.0.0.1", porta), H)
+            break
+        except OSError:
+            continue
+    if not srv:
+        print("Nenhuma porta livre entre 8080 e 8094. Feche outros programas e tente de novo.")
+        return
+    PORTA[0] = srv.server_port
+    salvar_json(ARQ_S, {"porta": PORTA[0], "key": KEY})
+    threading.Thread(target=vigia, daemon=True).start()
+    url = f"http://127.0.0.1:{PORTA[0]}/?k={KEY}"
+    print(f"Painel rodando em http://127.0.0.1:{PORTA[0]}\nDeixe esta janela aberta. Feche-a (ou Ctrl+C) para parar.")
+    if not os.environ.get("SEM_NAVEGADOR") and not OCULTO:
+        threading.Timer(1.0, lambda: abrir(url)).start()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\nEncerrado.")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,18 @@
+{
+  "versao": "6.3",
+  "notas": "Primeira versão publicada: troca de DNS, senha do Wi-Fi, redes e atualização automática.",
+  "arquivos": [
+    {
+      "nome": "painel_rede.py",
+      "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/painel_rede.py",
+      "sha256": "545672d02b9bf7e85fc73177283b2046894e5406ee0e00ec35fa5334696fea19",
+      "assinatura": "f6bec898d63eae5d35dfdcaace3865852d7fb7ad9dcf69f9a087d920a4b13d2966af5db78575eef976dd83d7571e592b5491f1fde8c09ee4136d005a393b9c04"
+    },
+    {
+      "nome": "fabricantes.bin",
+      "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/fabricantes.bin",
+      "sha256": "acc8b9048c7ed14e4b44dee5fe1a704598c6b55607eda7ea8fead4ba3d363b9d",
+      "assinatura": "87b9142ac32389807bbb5edb1ed57f501f5ceb3337171a44565086f8809730895129702db3c36454aad4bc85a4f502f6482377678f9e6bfad43cf8e3d68b9404"
+    }
+  ]
+}
