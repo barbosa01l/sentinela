@@ -1,18 +1,18 @@
 {
-  "versao": "7.5",
-  "notas": "Mais leve: o painel nao redesenha sem mudancas, atualiza devagar quando escondido e grava menos no disco.",
+  "versao": "7.6",
+  "notas": "Aparelhos com Ver mais/Ver menos e teste de quanto o roteador aguenta sob carga.",
   "arquivos": [
     {
       "nome": "painel_rede.py",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/painel_rede.py",
-      "sha256": "0b2694c1ed068254c2c971a18f49c5550fac6f9155c6968c7471a351fcc86cb1",
-      "assinatura": "c19db4b38ad80a0dec4adacededa913418169fa8f59079c8fcf4ecbc29bf5403ec8688a37cbdb1d6acf254669211ca7107ecd7867243ccb7125bf699d2416204"
+      "sha256": "6f0eb2337fda7e89840fc6b9e090628ccab590568a878468e7374437d96a6979",
+      "assinatura": "fd00135a098e6817183674ce145858ac70111476cd1c53645d97c3d6b225c03ef9d66c28d47ff589531240e5a79d9a8741acdbb55c464767200af88b34d95d0a"
     },
     {
       "nome": "fabricantes.bin",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/fabricantes.bin",
       "sha256": "acc8b9048c7ed14e4b44dee5fe1a704598c6b55607eda7ea8fead4ba3d363b9d",
-      "assinatura": "a7489e4c7b7ba147d95d35da0f0e5e7388797f03e93bfad8a0f7d523b1c73d4bc8441cad34f2b9ad9d022fb5b08adef10029da45297d64559e23e7cf0b752604"
+      "assinatura": "0badbd062c7158d5aafc2533f7efde20f238a51621f5be6c5957be395d6c18add390b8ec290bf25517bb47bd9ff5f22ab811647802a04b577d71da535bf7c909"
     }
   ]
 }

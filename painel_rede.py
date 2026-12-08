@@ -16,7 +16,7 @@ try:
 except ImportError:
     winsound = None
 
-VERSAO = "7.5"
+VERSAO = "7.6"
 NOME = "Sentinela"
 INTERVALO_PING = 3      # segundos entre medições
 INTERVALO_SCAN = 60     # segundos entre varreduras de aparelhos
@@ -734,6 +734,11 @@ def acao(caminho, d):
         if fora:
             return {"erro": "A conexão está fora do ar agora."}
         return {"ok": em_fundo("carga", testar_carga)}
+    if caminho == "/api/rot-carga-teste":
+        fora = bool(quedas) and quedas[-1].get("fim") is None
+        if fora:
+            return {"erro": "A conexão está fora do ar agora."}
+        return {"ok": em_fundo("rotcarga", testar_roteador_carga)}
     if caminho == "/api/atualizacao":
         return {"ok": em_fundo("atualizacao", checar_atualizacao)}
     if caminho == "/api/atualizar-agora":
@@ -1189,7 +1194,7 @@ ocupado_lock = threading.Lock()
 ARQ_REL = os.path.join(BASE, "Relatorio da rede.html")
 ARQ_REL_OP = os.path.join(BASE, "Relatorio para a operadora.html")
 seg = {"itens": [], "nota": None, "quando": None, "rodando": False}
-otim = {"canais": None, "dns": None, "carga": None, "rodando": [], "trafego": None, "wifi_det": {}}
+otim = {"canais": None, "dns": None, "carga": None, "rot_carga": None, "rodando": [], "trafego": None, "wifi_det": {}}
 atualiz = {"nova": None, "url": "", "notas": "", "checado": None, "erro": ""}
 ssdp_cache = {"t": 0, "dados": {}}
 net_ant = [None]
@@ -2149,6 +2154,61 @@ def testar_carga():
     log("otimizacao", f"Teste sob carga: latência {p} ms parada e {c} ms com a internet ocupada (nota {nota}).")
 
 
+def veredito_roteador(gw_p, gw_c, gw_perda, net_p, net_c):
+    """Interpreta as medidas: o roteador aguenta a carga ou está sofrendo? Função pura, sem rede."""
+    sobe_gw = None if gw_p is None or gw_c is None else gw_c - gw_p
+    sobe_net = None if net_p is None or net_c is None else net_c - net_p
+    if gw_c is None and gw_perda >= 50:
+        return "ruim", "Sofrendo muito", "Com a rede ocupada o roteador quase parou de responder. Reinicie-o e veja se há aparelhos baixando muito ao mesmo tempo."
+    if gw_perda >= 5 or (sobe_gw is not None and sobe_gw >= 80):
+        return "ruim", "Sofrendo", "Com a rede ocupada o roteador demora muito para responder ou perde pacotes. Ele está no limite: reinicie-o, deixe-o em local aberto e, se continuar, considere um modelo mais forte."
+    if gw_perda >= 2 or (sobe_gw is not None and sobe_gw >= 30):
+        return "aviso", "Sentindo o peso", "O roteador fica mais lento quando a rede está cheia, mas ainda responde. Se travar em horários de muito uso, vale trocar ou reposicionar."
+    if sobe_net is not None and sobe_net >= 60:
+        return "ok", "Aguenta bem", "O roteador não se abalou com a carga. A lentidão da internet com a rede cheia vem da fila da operadora (veja o teste 'Estabilidade com a internet ocupada' em Otimização)."
+    return "ok", "Aguenta bem", "O roteador respondeu normalmente mesmo com a rede ocupada."
+
+
+def testar_roteador_carga():
+    """Mede a resposta do roteador parado e durante um download pesado. Não dá para ver dentro do roteador: a prova é como ele responde sob carga."""
+    gw = info.get("gateway")
+    if not gw:
+        otim["rot_carga"] = {"erro": "Não achei o endereço do roteador nesta rede.", "quando": agora()}
+        return
+    alvo = "1.1.1.1"
+    gp = [ping(gw, 1000) for _ in range(10)]
+    gp_ok = [x for x in gp if x is not None]
+    if len(gp_ok) < 5:
+        otim["rot_carga"] = {"erro": "O roteador não respondeu direito nem parado. Veja a aba Diagnóstico.", "quando": agora()}
+        return
+    net_p = [x for x in (tcp(alvo) for _ in range(5)) if x]
+    cont, cl, fim = [0, ""], threading.Lock(), time.time() + 10
+    ths = [threading.Thread(target=_baixar, args=(FONTES_DOWN[0], fim, cont, cl)) for _ in range(6)]
+    for t in ths:
+        t.start()
+    time.sleep(1.5)
+    gc, nc = [], []
+    while time.time() < fim - 0.5:
+        gc.append(ping(gw, 1000))
+        x = tcp(alvo)
+        nc.append(x if x else 2000)
+    for t in ths:
+        t.join()
+    if cont[0] < 300_000 or len(gc) < 4:
+        otim["rot_carga"] = {"erro": "O download de teste falhou, então não deu para medir sob carga.", "quando": agora()}
+        return
+    gc_ok = [x for x in gc if x is not None]
+    perda = round(100 * (len(gc) - len(gc_ok)) / len(gc))
+    p, c = mediana(gp_ok), (mediana(gc_ok) if gc_ok else None)
+    pior = max(gc_ok) if gc_ok else None
+    npar, ncar = (mediana(net_p) if net_p else None), mediana(nc)
+    nivel, titulo, texto = veredito_roteador(p, c, perda, npar, ncar)
+    otim["rot_carga"] = {"quando": agora(), "gw": gw, "parado": p, "carregado": c, "pior": pior, "perda": perda, "net_parado": npar, "net_carregado": ncar,
+                         "nivel": nivel, "titulo": titulo, "texto": texto, "mbps": round(cont[0] * 8 / 8.5 / 1e6, 1),
+                         "wifi": bool(info["pc"].get("sinal"))}
+    log("otimizacao", f"Roteador sob carga: {titulo} (resposta {p} ms parado e {c if c is not None else 'sem resposta'} ms ocupado, perda {perda}%).")
+
+
 def ler_netstat_e(texto):
     m = re.search(r"^\s*Bytes\s+(\d+)\s+(\d+)", texto, re.M | re.I)
     return (int(m.group(1)), int(m.group(2))) if m else None
@@ -2766,7 +2826,7 @@ def resumo_otim():
     ctx = {"sinal": info["pc"].get("sinal"), "canais": otim["canais"], "dns": otim["dns"], "carga": otim["carga"],
            "vel": melhor, "plano": conf("plano"), "jit": j_ext, "perda": perda,
            "quedas7": sum(1 for x in quedas if x["inicio"] >= lim), "online": sum(1 for d in disp.values() if d.get("online"))}
-    return {"canais": otim["canais"], "dns": otim["dns"], "carga": otim["carga"], "rodando": list(otim["rodando"]),
+    return {"canais": otim["canais"], "dns": otim["dns"], "carga": otim["carga"], "rot_carga": otim["rot_carga"], "rodando": list(otim["rodando"]),
             "dns_ctl": {"auto": bool(conf("dns_auto")), "msg": dns_est["msg"], "pendente": dns_est["pendente"], "dominio": dns_est["dominio"],
                         "admin": dns_est["admin"], "trocado": os.path.exists(ARQ_DNS), "ocupado": "dnsmudar" in otim["rodando"]},
             "trafego": otim["trafego"], "wifi": otim["wifi_det"], "jitter": j_ext, "jitter_rot": j_rot,
@@ -4313,6 +4373,7 @@ h3{font-size:15px;margin:20px 0 4px}
 .pc .av{background:var(--btn);color:var(--btnink)}
 .av svg{width:21px;height:21px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 .dev{display:flex;flex-direction:column;gap:8px}.dev.novo{border-color:var(--bad);box-shadow:0 0 0 1px var(--bad)}
+.det:not([hidden]){display:flex;flex-direction:column;gap:8px}
 .top{display:flex;gap:10px;align-items:center}
 input,select{font:inherit;color:var(--ink);padding:6px 9px;border:1px solid var(--line);border-radius:8px;background:var(--soft);min-width:0}
 input[type=text],input[type=password],input:not([type]){width:100%}
@@ -4409,7 +4470,7 @@ ol{padding-left:20px;margin:12px 0;max-width:64ch;color:var(--mut)}
 <div id="auLista" style="margin-top:12px;display:grid;gap:6px"></div><div class="mut" id="auTxt" style="margin-top:8px;font-weight:600"></div>
 <div class="acts" style="margin-top:12px"><button class="btn" id="auBtn">Verificar tudo</button></div></div></section>
 <section id="aparelhos" hidden><div class="aviso" id="aviso" hidden></div><h2 style="margin-top:0">Aparelhos conectados</h2><div class="mut" id="dinfo" style="margin-bottom:12px"></div>
-<div class="row" style="margin-bottom:14px"><input id="dBusca" type="search" autocomplete="off" placeholder="Buscar por nome, IP, fabricante ou tipo" aria-label="Buscar aparelho"><select id="dFiltro" aria-label="Filtrar aparelhos"><option value="">Todos</option><option value="online">Só online</option><option value="novo">Só novos</option></select><button class="btn sec" id="btnReid">Identificar de novo</button><button class="btn sec" id="btnRot">Abrir painel do roteador</button></div><div class="grid" id="lista"></div></section>
+<div class="row" style="margin-bottom:14px"><input id="dBusca" type="search" autocomplete="off" placeholder="Buscar por nome, IP, fabricante ou tipo" aria-label="Buscar aparelho"><select id="dFiltro" aria-label="Filtrar aparelhos"><option value="">Todos</option><option value="online">Só online</option><option value="novo">Só novos</option></select><button class="btn sec" id="btnVerTudo" aria-expanded="false">Ver mais</button><button class="btn sec" id="btnReid">Identificar de novo</button><button class="btn sec" id="btnRot">Abrir painel do roteador</button></div><div class="grid" id="lista"></div></section>
 <section id="seguranca" hidden><h2 style="margin-top:0">Segurança da rede</h2>
 <div class="card" style="display:flex;gap:24px;align-items:center;flex-wrap:wrap"><div><div class="v" id="sgNota" style="font-size:48px;margin:0">-</div><div class="mut" id="sgTxt"></div></div>
 <div style="flex:1;min-width:220px"><div class="prog"><i id="sgBar"></i></div><div class="mut" id="sgQuando" style="margin-top:8px"></div></div>
@@ -4462,6 +4523,8 @@ ol{padding-left:20px;margin:12px 0;max-width:64ch;color:var(--mut)}
 <h3>Vigia do roteador</h3><div class="card"><div class="mut" style="max-width:72ch">A Sentinela grava como o seu roteador está hoje (endereço físico, DNS que ele entrega, portas abertas e identificação da página) e avisa se algo mudar. É assim que se descobre um roteador alterado por golpistas ou um recurso remoto ligado sem você saber.</div>
 <div id="rvTxt" style="margin-top:10px;font-weight:600"></div><div id="rvLista"></div>
 <div class="acts" style="margin-top:12px"><button class="btn" id="rvAgora" type="button">Verificar agora</button><button class="btn sec" id="rvAceitar" type="button" hidden>Aceitar como normal</button></div><div class="mut" id="rvQuando" style="margin-top:8px"></div></div>
+<h3>O roteador está aguentando?</h3><div class="card"><div class="mut" style="max-width:72ch">Não dá para olhar dentro do roteador, então a Sentinela faz a prova: mede quanto ele demora para responder parado e durante um download pesado (uns 12 segundos, usa de 30 a 120 MB). Se ele fica muito mais lento ou perde pacotes quando a rede enche, ele está sofrendo com o fluxo de dados.</div>
+<div id="rcBox" style="margin-top:10px"></div><div class="acts" style="margin-top:12px"><button class="btn" id="rcBtn" type="button">Testar o roteador agora</button></div></div>
 <div class="card"><div class="n" id="rtTitulo">Seu roteador</div><div class="mut" id="rtInfo"></div><div class="acts" style="margin-top:12px"><button class="btn sec" id="rtAbrir">Abrir painel do roteador</button></div></div>
 <h2>Senha do Wi-Fi atual</h2><div class="card"><div class="mut" style="max-width:72ch">Mostra a senha do Wi-Fi em que este computador está conectado, lida do próprio Windows. Ela só aparece aqui, por 30 segundos: não é salva, não vai para o histórico nem para o Telegram. Atenção: é a senha do Wi-Fi, não a de entrada no painel do roteador (essa costuma estar na etiqueta embaixo dele).</div>
 <div class="senha" id="wfSenha" aria-live="polite">Oculta</div><div class="mut" id="wfInfo" style="margin-top:6px"></div>
@@ -4651,6 +4714,7 @@ function dadosUso(){const d=D.manut.dados;$('#duH').textContent=fmtB(d.hoje[0])+
 const G=$('#duGraf');G.textContent='';const mx=Math.max(1,...d.dias.map(x=>x.baixou));const w=el('div');w.style.cssText='display:flex;align-items:flex-end;gap:5px;height:90px';
 d.dias.forEach(x=>{const b=el('div');b.style.cssText='flex:1;border-radius:3px 3px 0 0;background:'+css('--info')+';height:'+Math.max(3,Math.round(86*x.baixou/mx))+'px';b.title=x.dia.slice(5)+': '+fmtB(x.baixou)+' baixados, '+fmtB(x.enviou)+' enviados';w.append(b)});G.append(w);
 const e=el('div','axis');[d.dias[0],d.dias[6],d.dias[13]].forEach(x=>e.append(el('span','',x.dia.slice(8)+'/'+x.dia.slice(5,7))));G.append(e);$('#duTxt').textContent='Últimos 14 dias (barras = baixado por dia).'}
+let verMais=false;
 function aparelhos(){const i=D.info,ds=Object.entries(D.disp),nov=ds.filter(([k,v])=>v.novo).length,av=$('#aviso');av.hidden=!nov;av.textContent=nov?(nov===1?'Um aparelho novo entrou na sua rede. Se não for seu, troque a senha do Wi-Fi.':nov+' aparelhos novos entraram na sua rede. Se algum não for seu, troque a senha do Wi-Fi.'):'';
 $('#dinfo').textContent=ds.filter(([k,v])=>v.online).length+' online agora'+(i.escaneando?' · procurando…':i.scan?' · última busca '+i.scan.slice(11,16):'')+(i.rede?'':' · busca desativada (rede não privada)');
 const busca=$('#dBusca').value.trim().toLowerCase(),fil=$('#dFiltro').value;
@@ -4668,19 +4732,20 @@ if(privado(mac)){const p=el('span','tag','Endereço privado');p.title='Este apar
 c.append(tg);
 const ch=el('div','chip'),dt=el('i');dt.style.background=v.online?css('--ac'):css('--mut');ch.append(dt,el('span','',v.online?'Online':'Offline'));
 c.append(el('div','mut',v.ip+(mac==='este-pc'?'':' · '+mac)),ch);
-const nomes=[...new Set([v.host,v.nb,v.mdns,v.upnp_nome].filter(Boolean))];if(nomes.length)c.append(el('div','mut','Nome na rede: '+nomes.join(' · ')));
-if(v.web)c.append(el('div','mut','Página web do aparelho: '+v.web));
-if(v.portas&&v.portas.length){const pt=el('div','tags');v.portas.forEach(p=>pt.append(el('span','tag'+([23,21,5900,5555].includes(p)?' risco':''),((D.portas||{})[p]||'Porta')+' '+p)));c.append(pt)}
-c.append(el('div','mut','Primeira vez: '+v.primeira.slice(5,16)));
-const ac=el('div','acts');
+const det=el('div','det'),nomes=[...new Set([v.host,v.nb,v.mdns,v.upnp_nome].filter(Boolean))];if(nomes.length)det.append(el('div','mut','Nome na rede: '+nomes.join(' · ')));
+if(v.web)det.append(el('div','mut','Página web do aparelho: '+v.web));
+if(v.portas&&v.portas.length){const pt=el('div','tags');v.portas.forEach(p=>pt.append(el('span','tag'+([23,21,5900,5555].includes(p)?' risco':''),((D.portas||{})[p]||'Porta')+' '+p)));det.append(pt)}
+det.append(el('div','mut','Primeira vez: '+v.primeira.slice(5,16)));
+const ac=el('div','acts'),ac2=el('div','acts');
 if(!v.meu&&mac!=='este-pc'){const sel=el('select');sel.setAttribute('aria-label','Tipo do aparelho');sel.append(new Option('Tipo: automático',''));Object.entries(D.tipos).forEach(([k,n])=>sel.append(new Option(n,k)));sel.value=v.tipo_manual||'';
-sel.onfocus=()=>editando=true;sel.onblur=()=>editando=false;sel.onchange=async()=>{await post('/api/tipo',{mac,tipo:sel.value});editando=false;aviso('Tipo salvo.');ciclo()};c.append(sel);
-const cp=el('button','btn sec','Copiar endereço');cp.onclick=()=>navigator.clipboard.writeText(mac).then(()=>aviso('Endereço copiado.'),()=>aviso('Não consegui copiar.'));ac.append(cp)}
-if(!v.meu&&mac!=='este-pc'){const bl=el('button','btn sec',v.intruso?'Parar de vigiar':'Bloquear este aparelho');bl.onclick=async()=>{if(v.intruso){await post('/api/intruso',{mac,marcado:false});aviso('Deixei de vigiar.');ciclo()}else{guiaMac=mac;aparelhos()}};ac.append(bl)}
+sel.onfocus=()=>editando=true;sel.onblur=()=>editando=false;sel.onchange=async()=>{await post('/api/tipo',{mac,tipo:sel.value});editando=false;aviso('Tipo salvo.');ciclo()};det.append(sel);
+const cp=el('button','btn sec','Copiar endereço');cp.onclick=()=>navigator.clipboard.writeText(mac).then(()=>aviso('Endereço copiado.'),()=>aviso('Não consegui copiar.'));ac2.append(cp)}
+if(!v.meu&&mac!=='este-pc'){const bl=el('button','btn sec',v.intruso?'Parar de vigiar':'Bloquear este aparelho');bl.onclick=async()=>{if(v.intruso){await post('/api/intruso',{mac,marcado:false});aviso('Deixei de vigiar.');ciclo()}else{guiaMac=mac;aparelhos()}};ac2.append(bl)}
 if(v.intruso)tg.append(el('span','tag risco',v.online?'Intruso: ainda conectado!':'Intruso: bloqueado, vigiando'));
 if(v.novo){const b=el('button','btn','É meu aparelho');b.onclick=async()=>{await post('/api/nome',{mac,nome:v.nome});aviso('Aparelho confirmado.');ciclo()};ac.append(b)}
-if(ac.children.length)c.append(ac);if(guiaMac===mac){c.style.gridColumn='1/-1';c.append(guia(mac,v))}L.append(c)})}
+if(ac.children.length)c.append(ac);if(ac2.children.length)det.append(ac2);det.hidden=!(verMais||guiaMac===mac);c.append(det);if(guiaMac===mac){c.style.gridColumn='1/-1';c.append(guia(mac,v))}L.append(c)})}
 $('#dBusca').oninput=$('#dFiltro').onchange=()=>D&&aparelhos();
+$('#btnVerTudo').onclick=()=>{verMais=!verMais;if(!verMais)guiaMac=null;$('#btnVerTudo').textContent=verMais?'Ver menos':'Ver mais';$('#btnVerTudo').setAttribute('aria-expanded',String(verMais));D&&aparelhos()};
 $('#btnReid').onclick=()=>post('/api/reidentificar').then(()=>aviso('Identificando de novo… leva alguns segundos.'));
 $('#btnRot').onclick=()=>post('/api/abrir-roteador').then(r=>aviso(r.ok?'Abrindo o painel do roteador no navegador.':(r.erro||'Não consegui abrir.')));
 const ONDE={roteador:'Wi-Fi ou roteador',internet:'Internet (operadora)'};
@@ -4736,7 +4801,13 @@ if(r&&r.admin){const a=el('button','btn','Tentar como administrador');a.onclick=
 const rodar_post=(rota,o,msg)=>post(rota,o).then(r=>{aviso(r.erro||(r.ok===false?'Já está em andamento.':msg));setTimeout(ciclo,400);setTimeout(ciclo,2500)});
 $('#lpTudo').onclick=()=>rodar_post('/api/limpeza',{acao:'tudo'},'Limpando…');
 $('#lpRot').onclick=()=>post('/api/abrir-roteador').then(r=>aviso(r.ok?'Abrindo o painel do roteador no navegador.':(r.erro||'Não consegui abrir.')));
-function roteador(){const R=D.roteador,w=R.wifi||{};$('#rtTitulo').textContent='Seu roteador'+(R.fab?' ('+R.fab+')':'');
+function rotCarga(){const o=D.otim,b=$('#rcBox'),c=o.rot_carga,r=rodando('rotcarga');b.textContent='';botao($('#rcBtn'),'rotcarga','Testar o roteador agora','Testando… (uns 12 segundos)');
+if(!c){b.append(el('div','mut',r?'Testando… a internet vai ficar ocupada por alguns segundos.':'Ainda não testado.'));return}
+if(c.erro){b.append(el('div','mut',c.erro));return}
+const t=el('div','',c.titulo);t.style.cssText='font-weight:700;font-size:1.15em;color:'+css(NIV[c.nivel]||'--mut');b.append(t,el('div','mut',c.texto));
+const f=ms=>ms==null?'sem resposta':ms+' ms';b.append(el('div','mut','Roteador ('+c.gw+'): '+f(c.parado)+' parado, '+f(c.carregado)+' ocupado (pior resposta '+f(c.pior)+'), perda de pacotes '+c.perda+'%. Internet: '+f(c.net_parado)+' parada, '+f(c.net_carregado)+' ocupada. Carga do teste: '+c.mbps+' Mbps. Teste de '+c.quando.slice(5,16)+'.'));
+if(c.wifi)b.append(el('div','mut','Este computador está no Wi-Fi: parte da lentidão pode ser do sinal, e não do roteador. Para ter certeza, repita o teste com o computador ligado por cabo.'))}
+function roteador(){rotCarga();const R=D.roteador,w=R.wifi||{};$('#rtTitulo').textContent='Seu roteador'+(R.fab?' ('+R.fab+')':'');
 const ln=[];if(R.ip)ln.push('Endereço '+R.ip);if(R.modelo)ln.push('Modelo '+R.modelo);if(R.web)ln.push('Página: '+R.web);if(w.auth)ln.push('Segurança do Wi-Fi: '+w.auth);if(w.canal)ln.push('Canal '+w.canal);
 $('#rtInfo').textContent=ln.join(' · ')||'Roteador ainda não identificado.';$('#rtMarca').textContent=R.dica||'O nome dos menus muda de marca para marca; procure por Wi-Fi ou Sem fio e por Administração ou Sistema.';
 const m=R.marcados||[],L=$('#rtLista');L.textContent='';Object.entries(R.itens).forEach(([k,txt])=>{const d=el('label','ck'),c=document.createElement('input');c.type='checkbox';c.checked=m.includes(k);c.onchange=async()=>{await post('/api/rot-check',{item:k,marcado:c.checked});ciclo()};d.append(c,el('span','',txt));L.append(d)});
@@ -4784,6 +4855,7 @@ $('#btnDnsVoltar').onclick=()=>post('/api/dns-voltar').then(r=>aviso(r.ok?'Volta
 $('#dnsAuto').onchange=e=>post('/api/dns-auto',{ligado:e.target.checked}).then(()=>aviso(e.target.checked?'Troca automática ligada.':'Troca automática desligada.'));
 $('#btnDns').onclick=()=>rodar_('/api/dns-teste','Testando o DNS…');
 $('#btnCarga').onclick=()=>rodar_('/api/carga-teste','Teste iniciado.');
+$('#rcBtn').onclick=()=>rodar_('/api/rot-carga-teste','Teste iniciado: a internet vai ficar ocupada por alguns segundos.');
 $('#btnAtual').onclick=()=>rodar_('/api/atualizacao','Procurando…');
 $('#updBtn').onclick=()=>post('/api/atualizar-agora').then(r=>aviso(r.ok?'Instalando… a Sentinela vai reiniciar sozinha.':(r.erro||'Não consegui.')));
 let sair=0;$('#btnSair').onclick=async()=>{const b=$('#btnSair');if(!sair){sair=setTimeout(()=>{sair=0;b.textContent='Fechar o programa por completo'},4000);b.textContent='Clique de novo para confirmar';return}
