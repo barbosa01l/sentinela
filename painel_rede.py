@@ -16,7 +16,7 @@ try:
 except ImportError:
     winsound = None
 
-VERSAO = "6.5"
+VERSAO = "6.6"
 NOME = "Sentinela"
 INTERVALO_PING = 3      # segundos entre medições
 INTERVALO_SCAN = 60     # segundos entre varreduras de aparelhos
@@ -554,6 +554,19 @@ def acao(caminho, d):
         return {"ok": em_fundo("canais", escanear_canais)}
     if caminho == "/api/dns-teste":
         return {"ok": em_fundo("dns", testar_dns)}
+    if caminho == "/api/diag-rodar":
+        diag["res"] = diagnosticar(contexto_diag()[0])
+        log("otimizacao", "Diagnóstico: " + diag["res"]["causa"])
+        return {"ok": True}
+    if caminho == "/api/horas":
+        return {"ok": em_fundo("horas", calc_horarios)}
+    if caminho == "/api/apps":
+        return {"ok": em_fundo("apps", apps_internet)}
+    if caminho == "/api/rota":
+        host = str(d.get("host", "")).strip().lower()
+        if not HOST.match(host) or not re.search(r"[a-z]", host) and not IP_RE.match(host):
+            return {"erro": "endereço inválido"}
+        return {"ok": em_fundo("rota", fazer_rota, host)}
     if caminho == "/api/dns-aplicar":
         par = DNS_PARES.get(str(d.get("servidor", "")))
         if not par:
@@ -2446,7 +2459,242 @@ def resumo_otim():
             "recomendacoes": recomendacoes(ctx)}
 
 
+# ---- diagnóstico: nota da rede, disponibilidade, causa da lentidão, horários, apps, rota -------------
+diag = {"res": None, "horas": None, "apps": None, "rota": None}
+_cache_ini = {"t": 0, "v": None}
+
+
+def ts_de(txt):
+    try:
+        return time.mktime(time.strptime(txt[:19], "%Y-%m-%d %H:%M:%S"))
+    except (ValueError, TypeError):
+        return None
+
+
+def inicio_monitoramento():
+    """Quando começou o primeiro registro de ping (para não contar como 'fora do ar' o tempo em que nada era medido)."""
+    if time.time() - _cache_ini["t"] < 300 and _cache_ini["v"]:
+        return _cache_ini["v"]
+    v = None
+    for arq in (ARQ_PING + ".antigo", ARQ_PING):
+        try:
+            with open(arq, encoding="utf-8") as f:
+                f.readline()
+                v = ts_de(f.readline())
+        except OSError:
+            continue
+        if v:
+            break
+    _cache_ini.update(t=time.time(), v=v or time.time())
+    return _cache_ini["v"]
+
+
+def disponibilidade(dias, qs, agora_ts=None, ini=None):
+    """{pct, minutos_fora, quedas, janela_h}: tempo com internet no período, a partir da lista de quedas. Função pura."""
+    fim = agora_ts or time.time()
+    ini_j = max(fim - dias * 86400, ini if ini else fim - dias * 86400)
+    janela = max(60.0, fim - ini_j)
+    fora, n = 0.0, 0
+    for q in qs:
+        a = ts_de(q.get("inicio"))
+        if a is None:
+            continue
+        b = ts_de(q.get("fim")) if q.get("fim") else fim
+        if b is None:
+            b = fim
+        a2, b2 = max(a, ini_j), min(b, fim)
+        if b2 > a2:
+            fora += b2 - a2
+            n += 1
+    return {"pct": round(max(0.0, 100 * (1 - fora / janela)), 2), "minutos_fora": round(fora / 60), "quedas": n, "janela_h": round(janela / 3600, 1)}
+
+
+def rotulo_nota(n):
+    return "Excelente" if n >= 85 else "Boa" if n >= 70 else "Regular" if n >= 50 else "Ruim"
+
+
+def nota_rede(c):
+    """Nota 0-100 da saúde da rede e o que puxou para baixo. c: ext, perda, jit, disp7, sinal, seg, novos. Função pura."""
+    partes = []
+    q = qualidade_chamadas(c.get("ext"), c.get("jit"), c.get("perda"))
+    if q:
+        partes.append(("Conexão", 30, q[0], f"{q[1]}: {c.get('ext')} ms de resposta, {c.get('perda')}% de perda."))
+    if c.get("disp7") is not None:
+        pts = max(0, round(100 - (100 - c["disp7"]) * 20))
+        partes.append(("Estabilidade", 20, pts, f"{c['disp7']}% do tempo online nos últimos 7 dias."))
+    if c.get("sinal") is not None:
+        partes.append(("Wi-Fi", 15, c["sinal"], f"Sinal de {c['sinal']}% neste computador."))
+    if c.get("seg") is not None:
+        partes.append(("Segurança", 25, c["seg"], f"Nota {c['seg']} na verificação de segurança."))
+    nv = c.get("novos") or 0
+    partes.append(("Aparelhos", 10, max(0, 100 - 20 * nv), "Todos os aparelhos conhecidos." if not nv else f"{nv} aparelho(s) novo(s) ainda sem identificar."))
+    tot = sum(p[1] for p in partes)
+    nota = round(sum(p[1] * p[2] for p in partes) / tot) if tot else None
+    return {"nota": nota, "texto": rotulo_nota(nota) if nota is not None else "", "partes": [{"nome": n, "pts": pt, "txt": t} for n, _, pt, t in partes]}
+
+
+def diagnosticar(c):
+    """Descobre em que trecho está a lentidão. c: rot, rot_perda, ext, ext_perda, jit, sinal, canais, dns_troca, carga. Função pura."""
+    rot, rp, ext, ep = c.get("rot"), c.get("rot_perda") or 0, c.get("ext"), c.get("ext_perda") or 0
+    det, acoes = [], []
+    if rot is None and rp >= 50:
+        causa, nivel = "O computador não está alcançando o roteador.", "ruim"
+        det.append("O roteador não responde. Pode ser Wi-Fi caído, cabo solto ou roteador travado.")
+        acoes += ["Confira se o Wi-Fi está conectado ou o cabo bem encaixado.", "Desligue o roteador da tomada por 30 segundos e ligue de novo."]
+    elif ext is None or ep >= 50:
+        causa, nivel = "A internet está fora ou muito instável: o roteador responde, mas a saída não.", "ruim"
+        det.append(f"Roteador ok ({rot} ms), mas {ep}% dos testes para a internet falharam.")
+        acoes += ["Reinicie o roteador e o modem (30 segundos desligados).", "Se continuar, ligue para a operadora: o problema está do lado de fora da sua casa."]
+    elif rp >= 5 or (rot is not None and rot > 30):
+        causa, nivel = "O problema está entre o computador e o roteador (Wi-Fi).", "aviso"
+        det.append(f"Resposta do roteador: {rot} ms com {rp}% de perda. O normal é abaixo de 10 ms.")
+        if c.get("sinal") is not None and c["sinal"] < 60:
+            det.append(f"O sinal do Wi-Fi está em {c['sinal']}%.")
+            acoes.append("Chegue mais perto do roteador ou deixe-o em local alto e sem obstáculos.")
+        if c.get("canais"):
+            det.append("Há muitas redes vizinhas no mesmo canal que a sua.")
+            acoes.append("Troque o canal do Wi-Fi no roteador (veja Otimização > Canais).")
+        acoes.append("Se der, use cabo de rede ou a faixa de 5 GHz.")
+    elif (ext is not None and rot is not None and ext - rot > 80) or ep >= 3 or (c.get("jit") or 0) > 30:
+        causa, nivel = "O Wi-Fi está bom; a lentidão vem da operadora (entre o roteador e a internet).", "aviso"
+        det.append(f"Roteador: {rot} ms. Internet: {ext} ms, {ep}% de perda, oscilação de {c.get('jit') or 0} ms.")
+        acoes += ["Teste de novo em outro horário (veja a aba Horários).", "Se for frequente, registre os horários e reclame com a operadora."]
+    elif c.get("carga") in ("C", "D"):
+        causa, nivel = "A conexão fica lenta quando alguém usa muita internet (fila no roteador).", "aviso"
+        det.append("Com downloads ou vídeos rodando, a resposta piora bastante.")
+        acoes += ["Ative a opção QoS ou SQM no roteador, se existir.", "Evite downloads grandes durante chamadas de vídeo."]
+    elif c.get("dns_troca"):
+        causa, nivel = "A conexão está boa, mas o DNS está lento.", "aviso"
+        det.append("Os sites demoram para começar a abrir mesmo com a rede boa.")
+        acoes.append("Vá em Otimização e troque para o DNS mais rápido.")
+    else:
+        causa, nivel = "Não achei problema agora: a rede está saudável.", "ok"
+        det.append(f"Roteador: {rot} ms · Internet: {ext} ms · Perda: {ep}%.")
+        acoes.append("Se a lentidão for só em um site ou aplicativo, o problema provavelmente está nele.")
+    return {"causa": causa, "nivel": nivel, "detalhes": det, "acoes": acoes, "quando": agora()}
+
+
+def medidas_alvo(nome):
+    with lock:
+        h = list(hist.get(nome, []))
+    v = [x for x in h if x is not None]
+    return (round(sum(v) / len(v)) if v else None), (round(100 * (len(h) - len(v)) / len(h)) if h else 0), jitter(h)
+
+
+def contexto_diag():
+    rot, rp, _ = medidas_alvo("Roteador")
+    ext, ep, jit = medidas_alvo("Google DNS (8.8.8.8)")
+    with lock:
+        novos = sum(1 for m, d in disp.items() if m != "este-pc" and d.get("novo"))
+        qs = [dict(q) for q in quedas]
+    ini = inicio_monitoramento()
+    d7 = disponibilidade(7, qs, ini=ini)
+    c = (otim.get("canais") or {})
+    return ({"rot": rot, "rot_perda": rp, "ext": ext, "ext_perda": ep, "jit": jit, "sinal": info["pc"].get("sinal"),
+             "canais": c.get("nivel") == "aviso", "dns_troca": "Vale trocar" in ((otim.get("dns") or {}).get("rec") or ""),
+             "carga": (otim.get("carga") or {}).get("nota"), "perda": ep, "disp7": d7["pct"] if d7["janela_h"] >= 1 else None, "seg": seg.get("nota"), "novos": novos},
+            {"h24": disponibilidade(1, qs, ini=ini), "d7": d7})
+
+
+def calc_horarios():
+    """Latência típica por hora do dia nos últimos 7 dias, lida do arquivo de pings."""
+    corte = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 7 * 86400))
+    porh = {h: [] for h in range(24)}
+    falhas = {h: 0 for h in range(24)}
+    for arq in (ARQ_PING + ".antigo", ARQ_PING):
+        try:
+            with open(arq, newline="", encoding="utf-8") as f:
+                for lin in csv.reader(f):
+                    if len(lin) < 3 or lin[1] != "Google DNS (8.8.8.8)" or lin[0] < corte:
+                        continue
+                    try:
+                        h = int(lin[0][11:13])
+                    except ValueError:
+                        continue
+                    if not 0 <= h <= 23:
+                        continue
+                    if lin[2] == "":
+                        falhas[h] += 1
+                    else:
+                        try:
+                            porh[h].append(float(lin[2]))
+                        except ValueError:
+                            pass
+        except OSError:
+            continue
+    horas = []
+    for h in range(24):
+        n = len(porh[h]) + falhas[h]
+        horas.append({"h": h, "n": n, "ms": round(mediana(porh[h])) if porh[h] else None, "perda": round(100 * falhas[h] / n, 1) if n else None})
+    ok = [x for x in horas if x["n"] >= 30 and x["ms"] is not None]
+    melhor = min(ok, key=lambda x: (x["ms"], x["perda"] or 0))["h"] if ok else None
+    pior = max(ok, key=lambda x: (x["ms"], x["perda"] or 0))["h"] if len(ok) >= 3 else None
+    diag["horas"] = {"quando": agora(), "horas": horas, "melhor": melhor, "pior": pior}
+
+
+NOMES_APPS = {"chrome": "Google Chrome", "msedge": "Microsoft Edge", "firefox": "Firefox", "brave": "Brave", "opera": "Opera", "teams": "Microsoft Teams",
+              "ms-teams": "Microsoft Teams", "discord": "Discord", "steam": "Steam", "steamwebhelper": "Steam", "spotify": "Spotify", "onedrive": "OneDrive",
+              "whatsapp": "WhatsApp", "telegram": "Telegram", "zoom": "Zoom", "svchost": "Serviços do Windows", "system": "Windows (sistema)",
+              "epicgameslauncher": "Epic Games", "dropbox": "Dropbox", "outlook": "Outlook", "python": "Python", "pythonw": "Sentinela", "searchhost": "Pesquisa do Windows"}
+
+
+def juntar_apps(lista):
+    """Soma conexões por programa e troca o nome técnico pelo nome conhecido. Função pura."""
+    tot = {}
+    for it in lista if isinstance(lista, list) else [lista]:
+        if not isinstance(it, dict):
+            continue
+        n = re.sub(r"[^\w .+-]", "", str(it.get("n", "")))[:40] or "?"
+        nome = NOMES_APPS.get(n.lower(), n)
+        try:
+            tot[nome] = tot.get(nome, 0) + max(0, int(it.get("c", 0)))
+        except (TypeError, ValueError):
+            pass
+    return [{"nome": k, "conexoes": v} for k, v in sorted(tot.items(), key=lambda x: -x[1])[:15]]
+
+
+def apps_internet():
+    out = ps("$ErrorActionPreference='SilentlyContinue';$pv='^(127\\.|10\\.|192\\.168\\.|172\\.(1[6-9]|2\\d|3[01])\\.|169\\.254\\.|::1|fe80|0\\.0\\.0\\.0)';"
+             "$c=Get-NetTCPConnection -State Established|?{$_.RemoteAddress -notmatch $pv};$m=@{};Get-Process|%{$m[[int]$_.Id]=$_.ProcessName};"
+             "@($c|group OwningProcess|%{[pscustomobject]@{n=$(if($m.ContainsKey([int]$_.Name)){$m[[int]$_.Name]}else{'?'});c=$_.Count}})|ConvertTo-Json -Compress", 25)
+    try:
+        ini = out.index("[") if "[" in out[:5] else out.index("{")
+        dados = json.loads(out[ini:])
+    except ValueError:
+        dados = []
+    diag["apps"] = {"quando": agora(), "lista": juntar_apps(dados)}
+
+
+def ler_tracert(texto):
+    """[{n, ip, ms}] a partir da saída do tracert (inglês ou português). Função pura."""
+    hops = []
+    for lin in texto.splitlines():
+        m = re.match(r"^\s*(\d{1,2})\s+(.*)$", lin)
+        if not m:
+            continue
+        resto = m.group(2)
+        ip = re.search(r"(\d{1,3}(?:\.\d{1,3}){3})\s*$", resto.strip())
+        tempos = [1 if t.startswith("<") else int(t) for t in re.findall(r"(<?\d+)\s*ms", resto)]
+        hops.append({"n": int(m.group(1)), "ip": ip.group(1) if ip else "", "ms": round(sum(tempos) / len(tempos)) if tempos else None})
+    return hops
+
+
+def fazer_rota(host):
+    if not WIN or not HOST.match(host):
+        diag["rota"] = {"host": host, "erro": "Disponível só no Windows.", "hops": [], "quando": agora()}
+        return
+    hops = ler_tracert(rodar(["tracert", "-d", "-h", "20", "-w", "800", host], 90))
+    diag["rota"] = {"host": host, "hops": hops, "quando": agora(), "erro": "" if hops else "Não consegui traçar a rota."}
+    log("otimizacao", f"Rota até {host}: {len(hops)} saltos.")
+
+
+def montar_diag():
+    c, disp_ = contexto_diag()
+    return {"nota": nota_rede(c), "disp": disp_, "res": diag["res"], "horas": diag["horas"], "apps": diag["apps"], "rota": diag["rota"]}
+
+
 def estado():
+    dg = montar_diag()  # fora do lock: usa o mesmo lock por dentro
     with lock:
         alv = []
         for n, h in hist.items():
@@ -2462,7 +2710,7 @@ def estado():
                 "eventos": eventos[-200:][::-1], "ajustes": {k: conf(k) for k in PADRAO},
                 "versao": VERSAO, "atualizacao": dict(atualiz), "seguranca": dict(seg), "otim": resumo_otim(),
                 "tipos": TIPOS_PT, "portas": PORTAS, "rede": {"id": perfil["id"], "nome": redes_conh.get(perfil["id"], {}).get("nome", ""), "varrer": varrer_liberado(), "privada": bool(info["rede"])},
-                "redes": resumo_redes(), "roteador": resumo_roteador(), "limpeza": {"itens": list(limp["itens"]), "descricoes": {k: [v[0], v[2]] for k, v in LIMPEZAS.items()}, "rodando": "limpeza" in otim["rodando"]}}
+                "diag": dg, "redes": resumo_redes(), "roteador": resumo_roteador(), "limpeza": {"itens": list(limp["itens"]), "descricoes": {k: [v[0], v[2]] for k, v in LIMPEZAS.items()}, "rodando": "limpeza" in otim["rodando"]}}
 
 
 bloq = {"total": 0, "log_t": 0, "pend": 0}
@@ -2652,6 +2900,7 @@ ol{padding-left:20px;margin:12px 0;max-width:64ch;color:var(--mut)}
 <aside><div class="logo"><svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true"><rect width="30" height="30" rx="8" fill="#10a07c"/><rect x="6" y="17" width="4" height="7" rx="1.5" fill="#fff"/><rect x="13" y="12" width="4" height="12" rx="1.5" fill="#fff"/><rect x="20" y="6" width="4" height="18" rx="1.5" fill="#fff"/></svg><span>Sentinela<small id="verMarca" style="display:block;font-size:11px;font-weight:400;opacity:.7"></small></span></div>
 <nav id="nav">
 <button data-a="geral" aria-current="true"><svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="3 12 7 12 10 4 14 20 17 12 21 12"/></svg><span>Visão geral</span></button>
+<button data-a="diag"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span>Diagnóstico</span></button>
 <button data-a="aparelhos"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg><span>Aparelhos</span><span class="badge" id="nNovo" hidden></span></button>
 <button data-a="seguranca"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/><path d="M9 12l2 2 4-4"/></svg><span>Segurança</span><span class="badge" id="nSeg" hidden></span></button>
 <button data-a="otimizacao"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2L4 14h7l-1 8 9-12h-7z"/></svg><span>Otimização</span></button>
@@ -2670,8 +2919,22 @@ ol{padding-left:20px;margin:12px 0;max-width:64ch;color:var(--mut)}
 <canvas class="trace" id="trace" role="img" aria-label="Gráfico da latência até o roteador"></canvas>
 <div class="axis"><span id="axL"></span><span>agora</span></div>
 <div class="stats"><div><b id="sA">-</b><span>agora</span></div><div><b id="sM">-</b><span>média</span></div><div><b id="sP">-</b><span>pico</span></div><div><b id="sL">-</b><span>perda de pacotes</span></div><div><b id="sT">-</b><span>uso agora (Mbps)</span></div></div></div>
-<h2>Este computador</h2><div class="pc" id="pcInfo"></div>
+<div class="grid" id="gResumo" style="margin-top:16px"></div><h2>Este computador</h2><div class="pc" id="pcInfo"></div>
 <h2>Saída para a internet</h2><div class="grid" id="outros"></div></section>
+<section id="diag" hidden><h2 style="margin-top:0">Diagnóstico da rede</h2>
+<div class="card" style="display:flex;gap:24px;align-items:center;flex-wrap:wrap"><div><div class="v" id="dgNota" style="font-size:48px;margin:0">-</div><div class="mut" id="dgTxt"></div></div>
+<div style="flex:1;min-width:240px"><div class="prog"><i id="dgBar"></i></div><div class="mut" id="dgDisp" style="margin-top:8px"></div></div></div>
+<div id="dgPartes" class="grid" style="margin-top:14px"></div>
+<h2>Minha internet está lenta: por quê?</h2><div class="card"><div class="mut" style="max-width:72ch">A Sentinela compara o que o roteador e a internet responderam nos últimos minutos e diz em qual trecho está o problema.</div>
+<div id="dgRes" style="margin-top:12px"></div><div class="acts" style="margin-top:12px"><button class="btn" id="dgRodar">Diagnosticar agora</button></div></div>
+<h2>Melhores e piores horários</h2><div class="card"><div class="mut" style="max-width:72ch">Tempo de resposta típico da internet em cada hora do dia, nos últimos 7 dias. Barras menores são melhores.</div>
+<div id="dgHoras" style="margin-top:12px"></div><div class="mut" id="dgHorasTxt" style="margin-top:8px;font-weight:600"></div><div class="acts" style="margin-top:12px"><button class="btn sec" id="dgHorasBtn">Atualizar</button></div></div>
+<h2>Quem está usando a internet agora</h2><div class="card"><div class="mut" style="max-width:72ch">Programas com conexões abertas para a internet neste computador. É a quantidade de conexões, não a velocidade: serve para achar quem está ativo.</div>
+<div class="tw" id="dgAppsT" hidden><table><thead><tr><th>Programa</th><th>Conexões</th></tr></thead><tbody id="dgApps"></tbody></table></div><div class="acts" style="margin-top:12px"><button class="btn sec" id="dgAppsBtn">Ver agora</button></div></div>
+<h2>Caminho até um site (rota)</h2><div class="card"><div class="mut" style="max-width:72ch">Mostra por quais pontos a conexão passa até chegar ao site e quanto cada um demora. O primeiro é o seu roteador; se o tempo salta logo depois, o atraso está na operadora.</div>
+<div class="row" style="margin:12px 0"><input id="dgHost" placeholder="ex.: google.com" value="google.com" aria-label="Site para testar" style="max-width:260px"></div>
+<div class="tw" id="dgRotaT" hidden><table><thead><tr><th>Salto</th><th>Endereço</th><th>Tempo</th></tr></thead><tbody id="dgRota"></tbody></table></div><div class="mut" id="dgRotaTxt" style="margin-top:8px"></div>
+<div class="acts" style="margin-top:12px"><button class="btn sec" id="dgRotaBtn">Traçar rota</button></div></div></section>
 <section id="aparelhos" hidden><div class="aviso" id="aviso" hidden></div><h2 style="margin-top:0">Aparelhos conectados</h2><div class="mut" id="dinfo" style="margin-bottom:12px"></div>
 <div class="row" style="margin-bottom:14px"><input id="dBusca" type="search" autocomplete="off" placeholder="Buscar por nome, IP, fabricante ou tipo" aria-label="Buscar aparelho"><select id="dFiltro" aria-label="Filtrar aparelhos"><option value="">Todos</option><option value="online">Só online</option><option value="novo">Só novos</option></select><button class="btn sec" id="btnReid">Identificar de novo</button><button class="btn sec" id="btnRot">Abrir painel do roteador</button></div><div class="grid" id="lista"></div></section>
 <section id="seguranca" hidden><h2 style="margin-top:0">Segurança da rede</h2>
@@ -2775,7 +3038,7 @@ $$('.seg button').forEach(b=>b.onclick=async()=>{tema=b.dataset.t;aplicarTema();
 document.documentElement.dataset.t=mq.matches?'dark':'light';
 function aviso(t){const e=$('#toast');e.textContent=t;e.classList.add('on');clearTimeout(aviso.h);aviso.h=setTimeout(()=>e.classList.remove('on'),2800)}
 $$('#nav button').forEach(b=>b.onclick=()=>{aba=b.dataset.a;mostrar()});
-function mostrar(){$$('#nav button').forEach(b=>b.setAttribute('aria-current',b.dataset.a===aba));['geral','aparelhos','seguranca','otimizacao','limpeza','roteador','historico','registro','alertas','config'].forEach(i=>$('#'+i).hidden=aba!==i);if(aba==='config'&&D){carregarAjustes();redesConfig()}render()}
+function mostrar(){$$('#nav button').forEach(b=>b.setAttribute('aria-current',b.dataset.a===aba));['geral','diag','aparelhos','seguranca','otimizacao','limpeza','roteador','historico','registro','alertas','config'].forEach(i=>$('#'+i).hidden=aba!==i);if(aba==='config'&&D){carregarAjustes();redesConfig()}if(aba==='diag'&&D)abrirDiag();render()}
 const corMs=m=>m===null?css('--bad'):m<LAT*.4?css('--ac'):m<LAT?css('--warn'):css('--bad');
 function tela(cv){const w=cv.width=cv.clientWidth*2,h=cv.height=cv.clientHeight*2;return w?[cv.getContext('2d'),w,h]:null}
 function trace(cv,p){const t=tela(cv);if(!t)return;const[c,w,h]=t,v=p.filter(x=>x!==null),mx=Math.max(20,...v)*1.25,n=Math.max(p.length-1,1),pad=26,X=i=>i/n*w,Y=m=>h-pad-(m/mx)*(h-pad-36);
@@ -2822,12 +3085,26 @@ function geral(){const a=D.alvos,m=a.find(x=>x.nome==='Roteador')||a[0];
 if(m){trace($('#trace'),m.pontos);$('#trace').setAttribute('aria-label','Latência até '+m.nome+': '+(m.atual===null?'sem resposta':m.atual+' ms agora'));
 const min=Math.round(m.pontos.length*D.ajustes.int_ping/60);$('#axL').textContent=min>=1?'há '+min+' min':'';
 $('#sA').textContent=m.atual===null?'Sem resposta':m.atual+' ms';$('#sM').textContent=(m.media??'-')+' ms';$('#sP').textContent=(m.max??'-')+' ms';$('#sL').textContent=m.perda+'%'}
+const gr=$('#gResumo');gr.textContent='';if(D.diag){const n=D.diag.nota,dp=D.diag.disp,c1=el('div','card'),c2=el('div','card'),v1=el('div','v',n.nota==null?'-':String(n.nota)),v2=el('div','v',dp.h24.pct+'%');v1.style.color=css(n.nota>=70?'--ac':n.nota>=50?'--warn':'--bad');v2.style.color=css(dp.h24.pct>=99?'--ac':dp.h24.pct>=95?'--warn':'--bad');
+c1.append(el('span','n','Saúde da rede'),v1,el('div','mut',n.texto||'Medindo…'));c2.append(el('span','n','Online nas últimas 24 h'),v2,el('div','mut',dp.h24.quedas+' queda(s) · '+dp.d7.pct+'% em 7 dias'));[c1,c2].forEach(c=>{c.style.cursor='pointer';c.onclick=()=>{aba='diag';mostrar()}});gr.append(c1,c2)}
 const tr=D.otim.trafego;$('#sT').textContent=tr?tr.baixa+' ↓ '+tr.envia+' ↑':'-';
 const pc=D.info.pc||{},pi=$('#pcInfo');pi.textContent='';pi.append(icone('pc'));const inf=el('div','info');inf.append(el('div','n',pc.nome||'Este computador'));
 const ln=[];if(pc.ip)ln.push('IP '+pc.ip);ln.push(pc.wifi?'Wi-Fi: '+pc.wifi:'Conexão por cabo ou sem Wi-Fi');inf.append(el('div','mut',ln.join(' · ')));pi.append(inf);
 if(pc.sinal!=null){const w=el('div');w.style.textAlign='right';w.append(barras(pc.sinal),el('div','mut','Sinal '+(pc.sinal>=70?'bom':pc.sinal>=40?'médio':'fraco')));w.firstChild.style.marginLeft='auto';pi.append(w)}
 const o=$('#outros');o.textContent='';a.filter(x=>x!==m).forEach(x=>{const c=el('div','card'),h=el('div','spread'),v=el('div','v',x.atual===null?'Sem resposta':x.atual+' ms'),cv=document.createElement('canvas');cv.className='strip';
 h.append(el('span','n',x.nome),el('span','mut',(100-x.perda)+'% ok'));v.style.color=corMs(x.atual);c.append(h,v,cv,el('div','mut','média '+(x.media??'-')+' ms · pico '+(x.max??'-')+' ms'));o.append(c);batidas(cv,x.pontos)})}
+function diagnostico(){const g=D.diag;if(!g)return;const n=g.nota;$('#dgNota').textContent=n.nota==null?'-':n.nota;$('#dgNota').style.color=css(n.nota>=70?'--ac':n.nota>=50?'--warn':'--bad');$('#dgTxt').textContent=n.nota==null?'Medindo…':'Saúde da rede: '+n.texto;$('#dgBar').style.width=(n.nota||0)+'%';
+$('#dgDisp').textContent='Online '+g.disp.h24.pct+'% nas últimas 24 h ('+g.disp.h24.quedas+' queda(s), '+g.disp.h24.minutos_fora+' min fora) · '+g.disp.d7.pct+'% em 7 dias.';
+const P=$('#dgPartes');P.textContent='';n.partes.forEach(p=>{const c=el('div','card'),h=el('div','spread'),v=el('div','v',String(p.pts));v.style.color=css(p.pts>=70?'--ac':p.pts>=50?'--warn':'--bad');h.append(el('span','n',p.nome));c.append(h,v,el('div','mut',p.txt));P.append(c)});
+const R=$('#dgRes');R.textContent='';if(g.res){const t=el('div','n',g.res.causa);t.style.color=css({ok:'--ac',aviso:'--warn',ruim:'--bad'}[g.res.nivel]);R.append(t);g.res.detalhes.forEach(x=>R.append(el('div','mut',x)));if(g.res.acoes.length){const u=el('ul','mut');u.style.cssText='padding-left:20px;margin-top:8px';g.res.acoes.forEach(x=>u.append(el('li','',x)));R.append(u)}R.append(el('div','mut','Diagnóstico das '+g.res.quando.slice(11,16)+'.'))}
+const H=$('#dgHoras');H.textContent='';if(g.horas){const mx=Math.max(1,...g.horas.horas.map(x=>x.ms||0));const w=el('div');w.style.cssText='display:flex;align-items:flex-end;gap:3px;height:90px';g.horas.horas.forEach(x=>{const b=el('div');const hh=x.ms==null?2:Math.max(4,Math.round(86*x.ms/mx));b.style.cssText='flex:1;border-radius:3px 3px 0 0;height:'+hh+'px;background:'+css(x.h===g.horas.pior?'--bad':x.h===g.horas.melhor?'--ac':'--info');b.title=x.h+'h: '+(x.ms==null?'sem dados':x.ms+' ms, '+(x.perda||0)+'% de perda');w.append(b)});H.append(w);const e=el('div','axis');[0,6,12,18,23].forEach(h=>e.append(el('span','',h+'h')));H.append(e);
+$('#dgHorasTxt').textContent=g.horas.melhor==null?'Ainda sem dados suficientes: deixe a Sentinela aberta por algumas horas.':'Melhor horário: '+g.horas.melhor+'h'+(g.horas.pior!=null?' · pior horário: '+g.horas.pior+'h':'')+'.'}else $('#dgHorasTxt').textContent=rodando('horas')?'Calculando…':'';
+const AT=$('#dgApps');AT.textContent='';$('#dgAppsT').hidden=!g.apps;if(g.apps)(g.apps.lista.length?g.apps.lista:[{nome:'Nenhum programa com conexão aberta agora.',conexoes:''}]).forEach(x=>linha(AT,[x.nome,x.conexoes]));
+const RT=$('#dgRota');RT.textContent='';const r=g.rota;$('#dgRotaT').hidden=!(r&&r.hops.length);$('#dgRotaTxt').textContent=r?(r.erro||('Rota até '+r.host+': '+r.hops.length+' saltos. '+rotaDica(r.hops))):(rodando('rota')?'Traçando… leva até um minuto.':'');
+if(r)r.hops.forEach(x=>linha(RT,[x.n+(x.n===1?' (roteador)':''),x.ip||'sem resposta',x.ms==null?'-':x.ms+' ms']));
+botao($('#dgHorasBtn'),'horas','Atualizar','Calculando…');botao($('#dgAppsBtn'),'apps','Ver agora','Lendo…');botao($('#dgRotaBtn'),'rota','Traçar rota','Traçando…')}
+function rotaDica(h){let m=0,i=-1;for(let k=1;k<h.length;k++){const a=h[k].ms,b=h[k-1].ms;if(a!=null&&b!=null&&a-b>m){m=a-b;i=k}}return m>=40?'Maior salto: +'+m+' ms no ponto '+h[i].n+'.':'Nenhum salto grande.'}
+function abrirDiag(){if(!D.diag.horas&&!rodando('horas'))post('/api/horas');if(!D.diag.res)post('/api/diag-rodar').then(ciclo)}
 function aparelhos(){const i=D.info,ds=Object.entries(D.disp),nov=ds.filter(([k,v])=>v.novo).length,av=$('#aviso');av.hidden=!nov;av.textContent=nov?(nov===1?'Um aparelho novo entrou na sua rede. Se não for seu, troque a senha do Wi-Fi.':nov+' aparelhos novos entraram na sua rede. Se algum não for seu, troque a senha do Wi-Fi.'):'';
 $('#dinfo').textContent=ds.filter(([k,v])=>v.online).length+' online agora'+(i.escaneando?' · procurando…':i.scan?' · última busca '+i.scan.slice(11,16):'')+(i.rede?'':' · busca desativada (rede não privada)');
 const busca=$('#dBusca').value.trim().toLowerCase(),fil=$('#dFiltro').value;
@@ -2939,6 +3216,10 @@ const rodar_=(rota,msg)=>post(rota).then(r=>{aviso(r.erro||(r.ok===false?'Já es
 $('#sgBtn').onclick=()=>rodar_('/api/seguranca','Verificando a segurança…');
 $('#sgRel').onclick=()=>post('/api/relatorio').then(r=>aviso(r.ok?'Relatório aberto no navegador.':(r.erro||'Não consegui criar.')));
 $('#btnCanal').onclick=()=>rodar_('/api/canais','Analisando o Wi-Fi…');
+$('#dgRodar').onclick=()=>post('/api/diag-rodar').then(()=>{ciclo();aviso('Diagnóstico feito.')});
+$('#dgHorasBtn').onclick=()=>post('/api/horas').then(ciclo);
+$('#dgAppsBtn').onclick=()=>post('/api/apps').then(ciclo);
+$('#dgRotaBtn').onclick=()=>post('/api/rota',{host:$('#dgHost').value.trim()}).then(r=>{if(r.erro)aviso('Digite um site válido, como google.com.');ciclo()});
 $('#btnDnsUsar').onclick=()=>{post('/api/dns-aplicar',{servidor:$('#btnDnsUsar').dataset.s}).then(r=>aviso(r.ok?'Trocando o DNS… confirme a janela do Windows.':(r.erro||'Já tem uma troca em andamento.')))};
 $('#btnDnsVoltar').onclick=()=>post('/api/dns-voltar').then(r=>aviso(r.ok?'Voltando o DNS… confirme a janela do Windows.':'Já tem uma troca em andamento.'));
 $('#dnsAuto').onchange=e=>post('/api/dns-auto',{ligado:e.target.checked}).then(()=>aviso(e.target.checked?'Troca automática ligada.':'Troca automática desligada.'));
@@ -2966,7 +3247,7 @@ $('#btnRemover').onclick=async()=>{await post('/api/telegram-remover');aviso('Al
 let limpar=0;$('#btnLimpar').onclick=async()=>{const b=$('#btnLimpar');if(!limpar){limpar=setTimeout(()=>{limpar=0;b.textContent='Apagar histórico e registro'},4000);b.textContent='Clique de novo para confirmar';return}
 clearTimeout(limpar);limpar=0;b.textContent='Apagar histórico e registro';await post('/api/limpar');aviso('Histórico e registro apagados.');ciclo()};
 $('#vBtn').onclick=()=>post('/api/velocidade').then(()=>{aviso('Teste de velocidade iniciado.');setTimeout(ciclo,300)});
-function render(){if(!D)return;cabecalho();if(aba==='geral')geral();else if(aba==='aparelhos'){if(!editando)aparelhos()}else if(aba==='seguranca')seguranca();else if(aba==='otimizacao')otimizacao();else if(aba==='limpeza')limpeza();else if(aba==='roteador')roteador();else if(aba==='historico')historico();else if(aba==='registro')registro()}
+function render(){if(!D)return;cabecalho();if(aba==='geral')geral();else if(aba==='diag')diagnostico();else if(aba==='aparelhos'){if(!editando)aparelhos()}else if(aba==='seguranca')seguranca();else if(aba==='otimizacao')otimizacao();else if(aba==='limpeza')limpeza();else if(aba==='roteador')roteador();else if(aba==='historico')historico();else if(aba==='registro')registro()}
 async function ciclo(){try{D=await (await fetch('/api/estado')).json();LAT=D.ajustes.lat_alta;if(!temaOk){temaOk=true;tema=D.ajustes.tema||'auto';aplicarTema()}else render()}catch(e){$('#ver').textContent='Painel parado';$('#sub').textContent='Abra a Sentinela de novo pelo atalho.'}}
 ciclo();setInterval(ciclo,2000);addEventListener('resize',render);
 </script></body></html>

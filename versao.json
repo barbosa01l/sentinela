@@ -1,18 +1,18 @@
 {
-  "versao": "6.5",
-  "notas": "Agora a versão em uso aparece no canto superior esquerdo, embaixo do nome Sentinela.",
+  "versao": "6.6",
+  "notas": "Nova aba Diagnóstico: nota da rede, disponibilidade, por que está lenta, melhores horários, quem usa a internet e rota até um site.",
   "arquivos": [
     {
       "nome": "painel_rede.py",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/painel_rede.py",
-      "sha256": "1eedc6e655399b34e3bf0e288ea883c06d6ca84ed6aa699048c8df446a7c6b79",
-      "assinatura": "8ffe7afc7aca6459dad013b7b88786e224e536297b103d075d18f4d8b5517f31174b06b6823396d59198932ad31162ee3306344852ea677461c131b0a7a0970f"
+      "sha256": "301fccb269c7b6824ce57dffc56d5268d1bc6ea790d2276036b291726c5b4caa",
+      "assinatura": "b62fa31317cc97be89f764baa41718a197844ef4224a3b52535b6af3384a4feb1d04a11c26650f0473ac6c0c7cb1d9f624efa647dd253a75640b8dc933c4af06"
     },
     {
       "nome": "fabricantes.bin",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/fabricantes.bin",
       "sha256": "acc8b9048c7ed14e4b44dee5fe1a704598c6b55607eda7ea8fead4ba3d363b9d",
-      "assinatura": "ef2233a4383e32da29906acf4efbf4a88654cb232109de4ce317956bd661ebbc5c5d54a47a6777635a89d8829a209a515081908d2c551eedccbe21a4bb7b7308"
+      "assinatura": "b9b8aa36e4f74b778f045be86c94642309c88d23dd630433dbf328b5e0083f3ee10ef9b173011b50fa6454c236b7722aedc1c463b08c6acf438a25914fd4500b"
     }
   ]
 }
