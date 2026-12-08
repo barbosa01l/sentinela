@@ -16,7 +16,7 @@ try:
 except ImportError:
     winsound = None
 
-VERSAO = "6.8"
+VERSAO = "6.9"
 NOME = "Sentinela"
 INTERVALO_PING = 3      # segundos entre medições
 INTERVALO_SCAN = 60     # segundos entre varreduras de aparelhos
@@ -40,7 +40,7 @@ OCULTO = "--oculto" in sys.argv
 TOKEN = secrets.token_urlsafe(16)  # senha de sessão: sem ela nenhuma alteração é aceita
 PORTA = [0]
 cfg, quedas, pendentes = {}, [], []
-vel = deque(maxlen=48)
+vel = deque(maxlen=600)
 vel_estado = {"rodando": False, "erro": ""}
 vel_evt = threading.Event()
 dren_lock = threading.Lock()
@@ -55,7 +55,7 @@ SID = secrets.token_urlsafe(24)   # cookie de sessão (HttpOnly, SameSite=Strict
 BASE_ALVOS = ["Roteador", "Google DNS (8.8.8.8)", "Cloudflare (1.1.1.1)", "Site (google.com)"]
 PADRAO = {"int_ping": 3, "int_scan": 60, "lat_alta": 150, "vel_on": True, "vel_min": 180,
           "alerta_novo": True, "alerta_queda": True, "bipe": True, "inicio_win": False, "extras": [], "tema": "auto",
-          "notif_win": True, "segundo_plano": False, "plano": 0, "url_versao": "", "atualizar_auto": True, "dns_auto": False}
+          "notif_win": True, "segundo_plano": False, "plano": 0, "url_versao": "", "atualizar_auto": True, "dns_auto": False, "operadora": ""}
 eventos, ev_lock = [], threading.Lock()
 hist, alvos, disp = {}, {}, {}
 info = {"pc": {}, "gateway": None, "ip": None, "rede": None, "scan": None, "escaneando": False}
@@ -487,7 +487,7 @@ def link_pc():
 
 def teste_velocidade():
     """Ping e oscilação, download e upload com várias conexões em paralelo, medidos neste computador até servidores na internet."""
-    r = {"data": agora(), "down": None, "up": None, "erro": "", "ping": None, "jitter": None, "ping_rot": None, "servidor": "",
+    r = {"data": agora(), "operadora": conf("operadora"), "down": None, "up": None, "erro": "", "ping": None, "jitter": None, "ping_rot": None, "servidor": "",
          "link_rx": None, "link_tx": None, "link_tipo": "", "link_nome": "", "conexoes": CONEXOES}
     r["ping"], r["jitter"] = medir_latencia("1.1.1.1")
     if info.get("gateway"):
@@ -587,6 +587,7 @@ def acao(caminho, d):
         for k in ("vel_on", "alerta_novo", "alerta_queda", "bipe", "inicio_win", "notif_win", "segundo_plano", "atualizar_auto"):
             novo[k] = bool(d.get(k, conf(k)))
         novo["plano"] = lim("plano", 0, 10000) if "plano" in d else conf("plano")
+        novo["operadora"] = re.sub(r"[\x00-\x1f<>&\"']", "", str(d.get("operadora", conf("operadora")))).strip()[:40]
         url = str(d.get("url_versao", conf("url_versao"))).strip()
         novo["url_versao"] = url if re.match(r"^https://[\w.-]+(:\d+)?/[\w./%~+-]{0,200}$", url) else ""
         ex, usados = [], set(BASE_ALVOS)
@@ -743,6 +744,19 @@ def acao(caminho, d):
         except OSError:
             return {"erro": "Não consegui criar o relatório."}
         log("sistema", "Relatório da rede criado.")
+        return {"ok": True}
+    if caminho == "/api/relatorio-operadora":
+        dias = 30 if int(d.get("dias", 30)) >= 30 else 7
+        with lock:
+            testes_, quedas__ = [dict(v) for v in vel], [dict(q) for q in quedas]
+        try:
+            with open(ARQ_REL_OP, "w", encoding="utf-8") as f:
+                f.write(gerar_relatorio_operadora(dias, testes_, conf("plano"), conf("operadora"), quedas__, dict(info["pc"])))
+            if WIN:
+                os.startfile(ARQ_REL_OP)
+        except OSError:
+            return {"erro": "Não consegui criar o relatório."}
+        log("sistema", f"Relatório para a operadora criado ({dias} dias).")
         return {"ok": True}
     if caminho == "/api/encerrar":
         log("sistema", "Sentinela encerrada pelo usuário.")
@@ -1116,6 +1130,7 @@ def loop_ping():
 ocupado = set()
 ocupado_lock = threading.Lock()
 ARQ_REL = os.path.join(BASE, "Relatorio da rede.html")
+ARQ_REL_OP = os.path.join(BASE, "Relatorio para a operadora.html")
 seg = {"itens": [], "nota": None, "quando": None, "rodando": False}
 otim = {"canais": None, "dns": None, "carga": None, "rodando": [], "trafego": None, "wifi_det": {}}
 atualiz = {"nova": None, "url": "", "notas": "", "checado": None, "erro": ""}
@@ -2428,6 +2443,93 @@ def gerar_relatorio(e):
     return "".join(p)
 
 
+# ---- relatório para a operadora e comparação entre operadoras --------------------------------
+FAIXAS = (("Madrugada (0h–6h)", 0, 6), ("Manhã (6h–12h)", 6, 12), ("Tarde (12h–18h)", 12, 18), ("Noite (18h–24h)", 18, 24))
+
+
+def resumo_operadora(testes, plano, quedas_, desde, ini=None, agora_ts=None):
+    """Agrupa os testes por operadora a partir da data 'desde' (texto). Função pura.
+    Devolve {operadora: {testes, down_med, down_min, down_max, up_med, pct_plano, abaixo70, abaixo50, faixas:[(nome, mediana, n)], ping_med}}."""
+    grupos = {}
+    for t in testes:
+        if t.get("down") is None or (t.get("data") or "") < desde:
+            continue
+        grupos.setdefault(t.get("operadora") or "(sem nome)", []).append(t)
+    out = {}
+    for nome, ts in grupos.items():
+        d = [t["down"] for t in ts]
+        u = [t["up"] for t in ts if t.get("up") is not None]
+        pg = [t["ping"] for t in ts if t.get("ping") is not None]
+        fx = []
+        for rot, a, b in FAIXAS:
+            v = [t["down"] for t in ts if a <= int((t.get("data") or "0000-00-00 00")[11:13] or 0) < b]
+            fx.append((rot, mediana(v) if v else None, len(v)))
+        out[nome] = {"testes": len(ts), "down_med": mediana(d), "down_min": min(d), "down_max": max(d), "up_med": mediana(u) if u else None,
+                     "ping_med": mediana(pg) if pg else None,
+                     "pct_plano": round(100 * mediana(d) / plano) if plano else None,
+                     "abaixo70": round(100 * sum(1 for x in d if x < plano * 0.7) / len(d)) if plano else None,
+                     "abaixo50": round(100 * sum(1 for x in d if x < plano * 0.5) / len(d)) if plano else None, "faixas": fx}
+    return out
+
+
+def quedas_internet(quedas_, desde):
+    """Quedas em que o roteador respondia mas a internet não (as que dizem respeito à operadora)."""
+    return [q for q in quedas_ if q.get("tipo") == "internet" and (q.get("inicio") or "") >= desde]
+
+
+def gerar_relatorio_operadora(dias, testes, plano, operadora, quedas_, pc_info, disp_=None):
+    import html as H_
+    x = lambda t: H_.escape(str(t if t is not None else ""))
+    desde = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - dias * 86400))
+    res = resumo_operadora(testes, plano, quedas_, desde)
+    qi = quedas_internet(quedas_, desde)
+    fora = 0
+    for q in qi:
+        a = ts_de(q["inicio"]); b = ts_de(q["fim"]) if q.get("fim") else time.time()
+        if a and b and b > a:
+            fora += b - a
+    atual = res.get(operadora or "(sem nome)")
+    p = [f"<!doctype html><meta charset=utf-8><title>Relatório para a operadora</title><style>body{{font:15px/1.55 Segoe UI,sans-serif;max-width:900px;margin:30px auto;padding:0 16px;color:#123}}"
+         "table{border-collapse:collapse;width:100%;margin:8px 0 22px}td,th{border-bottom:1px solid #ccd;padding:6px 10px;text-align:left}h1,h2{margin:22px 0 6px}"
+         ".ruim{color:#b22;font-weight:600}.ok{color:#176;font-weight:600}.mut{color:#567;font-size:13.5px}.caixa{background:#f2f7f6;border:1px solid #d3e2df;border-radius:8px;padding:12px 16px;margin:12px 0}"
+         "@media print{body{margin:10px}}</style>",
+         f"<h1>Relatório de qualidade da internet</h1><p>Operadora: <b>{x(operadora or 'não informada')}</b> · Plano contratado: <b>{x(plano) + ' Mbps' if plano else 'não informado'}</b><br>"
+         f"Período: últimos {dias} dias (até {x(agora())}) · Computador: {x(pc_info.get('nome'))} · Conexão: {x(pc_info.get('tipo'))} · Gerado pela Sentinela {x(VERSAO)}</p>",
+         "<p>Nome do titular: ________________________ &nbsp; Nº do protocolo: ________________</p>"]
+    if atual:
+        conc = []
+        if plano:
+            conc.append(f"A velocidade de download mediana foi <b>{x(atual['down_med'])} Mbps</b>, ou <b class={'ok' if atual['pct_plano'] >= 80 else 'ruim'}>{x(atual['pct_plano'])}%</b> do plano.")
+            conc.append(f"Em <b>{x(atual['abaixo70'])}%</b> dos {x(atual['testes'])} testes a velocidade ficou abaixo de 70% do plano, e em <b>{x(atual['abaixo50'])}%</b> abaixo de 50%.")
+        else:
+            conc.append(f"A velocidade de download mediana foi {x(atual['down_med'])} Mbps em {x(atual['testes'])} testes.")
+        conc.append(f"Quedas de internet (com o roteador funcionando): <b>{len(qi)}</b>, somando <b>{round(fora / 60)} minutos</b> fora do ar.")
+        p.append("<div class=caixa><b>Resumo</b><ul>" + "".join(f"<li>{c}</li>" for c in conc) + "</ul></div>")
+    else:
+        p.append("<div class=caixa>Ainda não há testes de velocidade neste período para esta operadora. Faça testes na aba Histórico e gere o relatório de novo.</div>")
+    if res:
+        p.append("<h2>Velocidade por operadora</h2><table><tr><th>Operadora</th><th>Testes</th><th>Download (mediana)</th><th>Mín. – Máx.</th><th>Upload (mediana)</th><th>Ping</th><th>% do plano</th></tr>")
+        for nome, r in sorted(res.items()):
+            p.append(f"<tr><td>{x(nome)}</td><td>{x(r['testes'])}</td><td>{x(r['down_med'])} Mbps</td><td>{x(r['down_min'])} – {x(r['down_max'])}</td><td>{x(r['up_med'])} Mbps</td><td>{x(r['ping_med'])} ms</td><td>{x(str(r['pct_plano']) + '%' if r['pct_plano'] is not None else '-')}</td></tr>")
+        p.append("</table>")
+    if atual:
+        p.append("<h2>Velocidade por horário do dia</h2><table><tr><th>Faixa</th><th>Testes</th><th>Download (mediana)</th></tr>")
+        for rot, med, n in atual["faixas"]:
+            p.append(f"<tr><td>{x(rot)}</td><td>{x(n)}</td><td>{x(str(med) + ' Mbps' if med is not None else 'sem testes')}</td></tr>")
+        p.append("</table>")
+    p.append(f"<h2>Quedas de internet ({len(qi)})</h2><table><tr><th>Início</th><th>Fim</th></tr>")
+    p += [f"<tr><td>{x(q['inicio'])}</td><td>{x(q.get('fim') or 'em andamento')}</td></tr>" for q in qi[-60:]] or ["<tr><td colspan=2>Nenhuma queda de internet registrada no período.</td></tr>"]
+    p.append("</table><h2>Últimos testes</h2><table><tr><th>Quando</th><th>Operadora</th><th>Download</th><th>Upload</th><th>Ping</th><th>Placa de rede</th></tr>")
+    ult = [t for t in testes if (t.get("data") or "") >= desde and t.get("down") is not None][-40:]
+    p += [f"<tr><td>{x(t['data'])}</td><td>{x(t.get('operadora') or '(sem nome)')}</td><td>{x(t['down'])} Mbps</td><td>{x(t.get('up'))} Mbps</td><td>{x(t.get('ping'))} ms</td><td>{x(str(t.get('link_rx')) + ' Mbps' if t.get('link_rx') else '-')}</td></tr>" for t in ult]
+    p.append("</table><h2>Como foi medido</h2><div class=mut><ul>"
+             "<li>Os testes foram feitos neste computador, com várias conexões ao mesmo tempo, descartando os 2 primeiros segundos (partida lenta) e medindo o ritmo sustentado, contra servidores públicos de teste na internet.</li>"
+             "<li>O resultado inclui o Wi-Fi ou cabo da casa e o roteador. Para ser mais convincente, faça alguns testes com o computador ligado por cabo diretamente ao roteador.</li>"
+             "<li>As quedas só entram quando o roteador respondia e a internet não, ou seja, o problema estava do lado da operadora.</li>"
+             "<li>Este relatório é uma evidência de apoio. Compare com as regras de qualidade da Anatel (anatel.gov.br) e guarde o número do protocolo de cada reclamação.</li></ul></div>")
+    return "".join(p)
+
+
 # ---- limpeza de caches ------------------------------------------------------------
 limp = {"itens": []}
 LIMPEZAS = {
@@ -3507,6 +3609,8 @@ ol{padding-left:20px;margin:12px 0;max-width:64ch;color:var(--mut)}
 <div class="card"><div class="n">Ping até o roteador</div><div class="v" id="vPingR">-</div><div class="mut">medido neste PC até o seu roteador</div></div>
 <div class="card"><div class="n">Oscilação (jitter)</div><div class="v" id="vJit">-</div><div class="mut">variação entre um ping e outro</div></div>
 <div class="card"><div class="n">Placa de rede deste PC</div><div class="v" id="vLink">-</div><div class="mut" id="vLinkT"></div></div></div>
+<div class="card" style="margin-top:14px"><div class="n">Relatório para a operadora</div><div class="mut" style="max-width:72ch;margin-top:4px">Reúne os seus testes, o percentual do plano, o desempenho por horário e as quedas de internet em uma página pronta para imprimir ou mandar para a operadora. Se você mudar de operadora, compara as duas. Informe o plano e a operadora em Configurações.</div>
+<div class="acts" style="margin-top:12px"><button class="btn" id="opRel30">Relatório de 30 dias</button><button class="btn sec" id="opRel7">Relatório de 7 dias</button></div></div>
 <div class="card" style="margin-top:14px"><div class="n">De onde vêm esses números</div><div id="vAna" style="margin-top:8px;display:grid;gap:6px"></div></div>
 <div class="card" style="margin-top:14px"><div class="leg"><span><i style="background:var(--ac)"></i>Download (Mbps)</span><span><i style="background:var(--info)"></i>Upload (Mbps)</span></div><canvas class="vel" id="velGraf" role="img" aria-label="Histórico dos testes de velocidade"></canvas><div class="mut" id="velVazio"></div><div class="axis"><span id="vAxL"></span><span id="vAxR"></span></div></div>
 <div class="tw"><table><thead><tr><th>Quando</th><th>Download (Mbps)</th><th>Upload (Mbps)</th><th>Observação</th></tr></thead><tbody id="vLista"></tbody></table></div>
@@ -3540,6 +3644,8 @@ ol{padding-left:20px;margin:12px 0;max-width:64ch;color:var(--mut)}
 <label class="chk"><input type="checkbox" id="aSegundo">Continuar vigiando em segundo plano quando eu fechar a janela</label>
 <div class="mut">Com as duas opções ligadas, o painel liga sozinho com o Windows, sem abrir janela, e avisa por balão e Telegram. Para abrir a janela, use o atalho.</div></div>
 <h3>Velocidade contratada</h3><div class="f"><label>Meu plano é de <input class="num" type="number" id="aPlano" min="0" max="10000"> Mbps (0 = não informar)</label></div>
+<div class="f"><label>Minha operadora <input type="text" id="aOper" maxlength="40" placeholder="ex.: Vivo, Claro, Oi" style="max-width:220px"></label></div>
+<div class="mut" style="max-width:70ch">Cada teste de velocidade guarda o nome da operadora. Se um dia você trocar de operadora, mude o nome aqui e o relatório compara as duas.</div>
 <h3>Redes conhecidas</h3><div class="mut" style="max-width:72ch">A Sentinela guarda a lista de aparelhos separada para cada rede. Em uma rede nova ela só mede a conexão, até você autorizar a busca de aparelhos. Autorize apenas em redes suas ou com permissão de quem administra.</div><div id="redesLista" style="max-width:760px"></div>
 <h3>Atualizações</h3><div class="f"><label class="chk"><input type="checkbox" id="aAuto">Instalar as atualizações sozinha</label><div class="mut">Versão instalada: <b id="verTxt"></b>. As atualizações são baixadas e instaladas pela própria Sentinela, e só valem se tiverem a assinatura digital de quem lança a versão: uma atualização adulterada é recusada. Cole abaixo o endereço de atualizações que você recebeu.</div>
 <input id="aUrl" type="text" autocomplete="off" placeholder="https://.../versao.json" aria-label="Endereço de verificação de atualização"><div class="acts"><button class="btn sec" id="btnAtual">Procurar atualização agora</button></div><div class="mut" id="atuTxt"></div></div>
@@ -3785,6 +3891,8 @@ $('#inBtn').onclick=()=>post('/api/inicio-listar').then(()=>setTimeout(ciclo,150
 $('#pgAlvo').onchange=()=>{$('#pgHost').hidden=$('#pgAlvo').value!=='outro'};
 $('#pgBtn').onclick=()=>{const v=$('#pgAlvo').value==='outro'?$('#pgHost').value.trim():$('#pgAlvo').value;post('/api/ping',{host:v,n:20}).then(r=>{if(r.erro)aviso('Digite um destino válido, como google.com.');setTimeout(ciclo,500)})};
 $('#auBtn').onclick=()=>post('/api/autoteste').then(()=>setTimeout(ciclo,800));
+$('#opRel30').onclick=()=>post('/api/relatorio-operadora',{dias:30}).then(r=>aviso(r.ok?'Relatório aberto no navegador.':(r.erro||'Não consegui criar.')));
+$('#opRel7').onclick=()=>post('/api/relatorio-operadora',{dias:7}).then(r=>aviso(r.ok?'Relatório aberto no navegador.':(r.erro||'Não consegui criar.')));
 $('#dgRodar').onclick=()=>post('/api/diag-rodar').then(()=>{ciclo();aviso('Diagnóstico feito.')});
 $('#dgHorasBtn').onclick=()=>post('/api/horas').then(ciclo);
 $('#dgAppsBtn').onclick=()=>post('/api/apps').then(ciclo);
@@ -3806,9 +3914,9 @@ $('#rFiltro').onchange=()=>D&&registro();
 $('#btnPasta').onclick=()=>post('/api/abrir-pasta').then(()=>aviso('Abrindo a pasta…'));
 let ex=[];
 function linhasEx(){const b=$('#extras');b.textContent='';ex.forEach((e,i)=>{const r=el('div','row'),n=el('input','g'),h=el('input','g'),x=el('button','btn sec','Remover');n.value=e.nome;h.value=e.host;n.placeholder='Nome (ex.: Servidor)';h.placeholder='Endereço (ex.: 192.168.0.10)';n.setAttribute('aria-label','Nome');h.setAttribute('aria-label','Endereço');n.oninput=()=>e.nome=n.value;h.oninput=()=>e.host=h.value;x.onclick=()=>{ex.splice(i,1);linhasEx()};r.append(n,h,x);b.append(r)})}
-function carregarAjustes(){const a=D.ajustes;$('#aPing').value=a.int_ping;$('#aScan').value=a.int_scan;$('#aLat').value=a.lat_alta;$('#aVelOn').checked=a.vel_on;$('#aVelMin').value=a.vel_min;$('#aNovo').checked=a.alerta_novo;$('#aQueda').checked=a.alerta_queda;$('#aBipe').checked=a.bipe;$('#aInicio').checked=a.inicio_win;$('#aNotif').checked=a.notif_win;$('#aSegundo').checked=a.segundo_plano;$('#aPlano').value=a.plano;$('#aUrl').value=a.url_versao;$('#aAuto').checked=a.atualizar_auto;$('#verTxt').textContent=D.versao;$('#atuTxt').textContent=D.atualizacao.checado?'Última verificação: '+D.atualizacao.checado.slice(5,16)+(D.atualizacao.nova?' · versão '+D.atualizacao.nova+' disponível.':' · você está com a versão mais nova.'):'Nenhuma verificação ainda.';ex=a.extras.map(e=>({...e}));linhasEx()}
+function carregarAjustes(){const a=D.ajustes;$('#aPing').value=a.int_ping;$('#aScan').value=a.int_scan;$('#aLat').value=a.lat_alta;$('#aVelOn').checked=a.vel_on;$('#aVelMin').value=a.vel_min;$('#aNovo').checked=a.alerta_novo;$('#aQueda').checked=a.alerta_queda;$('#aBipe').checked=a.bipe;$('#aInicio').checked=a.inicio_win;$('#aNotif').checked=a.notif_win;$('#aSegundo').checked=a.segundo_plano;$('#aPlano').value=a.plano;$('#aOper').value=a.operadora||'';$('#aUrl').value=a.url_versao;$('#aAuto').checked=a.atualizar_auto;$('#verTxt').textContent=D.versao;$('#atuTxt').textContent=D.atualizacao.checado?'Última verificação: '+D.atualizacao.checado.slice(5,16)+(D.atualizacao.nova?' · versão '+D.atualizacao.nova+' disponível.':' · você está com a versão mais nova.'):'Nenhuma verificação ainda.';ex=a.extras.map(e=>({...e}));linhasEx()}
 $('#addEx').onclick=()=>{if(ex.length<5){ex.push({nome:'',host:''});linhasEx()}};
-$('#btnAjustes').onclick=async()=>{const r=await post('/api/ajustes',{int_ping:+$('#aPing').value,int_scan:+$('#aScan').value,lat_alta:+$('#aLat').value,vel_on:$('#aVelOn').checked,vel_min:+$('#aVelMin').value,alerta_novo:$('#aNovo').checked,alerta_queda:$('#aQueda').checked,bipe:$('#aBipe').checked,inicio_win:$('#aInicio').checked,notif_win:$('#aNotif').checked,segundo_plano:$('#aSegundo').checked,plano:+$('#aPlano').value||0,url_versao:$('#aUrl').value.trim(),atualizar_auto:$('#aAuto').checked,extras:ex});
+$('#btnAjustes').onclick=async()=>{const r=await post('/api/ajustes',{int_ping:+$('#aPing').value,int_scan:+$('#aScan').value,lat_alta:+$('#aLat').value,vel_on:$('#aVelOn').checked,vel_min:+$('#aVelMin').value,alerta_novo:$('#aNovo').checked,alerta_queda:$('#aQueda').checked,bipe:$('#aBipe').checked,inicio_win:$('#aInicio').checked,notif_win:$('#aNotif').checked,segundo_plano:$('#aSegundo').checked,plano:+$('#aPlano').value||0,operadora:$('#aOper').value.trim(),url_versao:$('#aUrl').value.trim(),atualizar_auto:$('#aAuto').checked,extras:ex});
 aviso(r.ok?'Configurações salvas.':(r.erro||'Confira os valores e tente de novo.'));if(r.ok){await ciclo();carregarAjustes()}};
 $('#btnSalvar').onclick=async()=>{const r=await post('/api/config',{token:$('#tok').value,chat:$('#chat').value});aviso(r.ok?'Salvo. Clique em Enviar teste.':(r.erro||'Não foi possível salvar.'));if(r.ok){$('#tok').value='';ciclo()}};
 $('#btnTeste').onclick=async()=>{aviso('Enviando…');const r=await post('/api/telegram-teste');aviso(r.ok?'Mensagem enviada. Confira o Telegram.':'Não consegui enviar. Confira o token e o chat id, e se você mandou uma mensagem para o seu bot.')};
