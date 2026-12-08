@@ -16,7 +16,7 @@ try:
 except ImportError:
     winsound = None
 
-VERSAO = "7.8"
+VERSAO = "8.0"
 NOME = "Sentinela"
 INTERVALO_PING = 3      # segundos entre medições
 INTERVALO_SCAN = 60     # segundos entre varreduras de aparelhos
@@ -263,6 +263,9 @@ def alvos_varredura(rede, completa):
     return [i for i in todos if i in conh]
 
 
+_lat = {}
+
+
 def varrer(rede):
     chave = str(rede)
     if _varr["rede"] != chave:
@@ -273,9 +276,12 @@ def varrer(rede):
     if not completa:
         cutucar(todos)
     ips = alvos_varredura(rede, completa)
+    _lat.clear()
     if ips:
         with ThreadPoolExecutor(max_workers=64) as ex:
-            list(ex.map(lambda i: ping(i, 300), ips))
+            for i, ms in zip(ips, ex.map(lambda i: ping(i, 300), ips)):
+                if ms is not None:
+                    _lat[i] = ms
     texto = rodar(["arp", "-a"])
     arp_pares[:] = ler_arp_pares(texto, rede)
     return ler_arp(texto, rede)
@@ -616,7 +622,7 @@ def loop_vel():
         vel_evt.wait(conf("vel_min") * 60)
 
 
-def acao(caminho, d):
+def acao(caminho, d, eu=None):
     if caminho == "/api/nome":
         mac = str(d["mac"])
         if not MAC.match(mac):
@@ -862,6 +868,8 @@ def acao(caminho, d):
         serv_evt.set()
         log("sistema", f"Lista de serviços da empresa salva ({len(itens)}).")
         return {"ok": True, "n": len(itens)}
+    if caminho == "/api/reiniciar-rede":
+        return {"ok": em_fundo("reparo", reiniciar_conexao)}
     if caminho == "/api/reparo":
         return {"ok": em_fundo("reparo", reparar_conexao, bool(d.get("completo")))}
     if caminho == "/api/rot-verificar":
@@ -891,9 +899,9 @@ def acao(caminho, d):
         log("seguranca", f"{nome_} ({mac}) " + ("marcado como intruso: bloqueie no roteador. Aviso se voltar à rede." if d.get("marcado") else "não é mais vigiado como intruso."))
         return {"ok": True}
     if caminho == "/api/wifi-senha":
-        ok_, espera_ = conferir_senha(str(d.get("senha", "")))
+        ok_, espera_, _ = conferir_usuario(eu or "", str(d.get("senha", "")))
         if not ok_:
-            return {"erro": "Senha do painel errada." if not espera_ else "Muitas tentativas seguidas: aguarde.", "espera": espera_}
+            return {"erro": "Senha errada." if not espera_ else "Muitas tentativas seguidas: aguarde.", "espera": espera_}
         ssid, senha = senha_wifi_atual()
         return {"ssid": ssid, "senha": senha}
     if caminho == "/api/senha-gerar":
@@ -1188,12 +1196,18 @@ def loop_scan():
                     log("seguranca", "ATENÇÃO: " + aviso_i)
                     avisar("Atenção: " + aviso_i, "seguranca")
                 disp[mac]["ip"], disp[mac]["ultima"] = ip, agora()
+                ms_ = _lat.get(ip)
+                lh_ = disp[mac].setdefault("lat_hist", [])
+                lh_.append(ms_)
+                del lh_[:-20]
+                disp[mac]["lat"] = ms_
             for mac, d in disp.items():
                 if mac == "este-pc":
                     continue
                 if not ciclo1 and d.get("online") and mac not in achados:
                     log("aparelho", f"{d.get('nome') or d['ip']} saiu da rede.")
                 d["online"] = mac in achados
+                registrar_presenca(d, d["online"], time.time())
             if info["ip"]:
                 d = disp.setdefault("este-pc", {"ip": info["ip"], "nome": socket.gethostname()[:40],
                                                 "primeira": agora(), "novo": False})
@@ -1297,6 +1311,56 @@ def ps(cmd, t=25):
         return b.decode("utf-8", "ignore")
     except (subprocess.TimeoutExpired, OSError):
         return ""
+
+
+SID_ADMIN, SID_SISTEMA = "S-1-5-32-544", "S-1-5-18"
+GRUPOS_ABERTOS = ("BUILTIN\\Users", "BUILTIN\\Usuários", "Everyone", "Todos", "NT AUTHORITY\\Authenticated Users", "NT AUTHORITY\\Usuários Autenticados",
+                  "BUILTIN\\Convidados", "BUILTIN\\Guests")
+
+
+def acl_aberta(texto):
+    """Diz se a saída do 'icacls <pasta>' mostra acesso para grupos comuns (Usuários, Todos...). Função pura, testável em qualquer sistema."""
+    t = (texto or "").lower()
+    return any(g.lower() in t for g in GRUPOS_ABERTOS)
+
+
+def sid_usuario_atual():
+    """SID da conta do Windows que abriu a Sentinela (vazio se não der para saber)."""
+    if not WIN:
+        return ""
+    try:
+        out = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"], capture_output=True, text=True, timeout=10, creationflags=SEM_JANELA).stdout
+        m = re.search(r'"(S-1-5-[0-9-]+)"', out)
+        return m.group(1) if m else ""
+    except (subprocess.TimeoutExpired, OSError):
+        return ""
+
+
+def proteger_pasta_dados():
+    """Deixa a pasta da Sentinela (programa, contas, histórico) acessível só para: quem abriu o programa, Administradores do Windows e o Sistema.
+    Usuários comuns do Windows ficam sem acesso. Não precisa de UAC (a pasta é de quem a criou). Devolve True se ficou protegida."""
+    if not WIN:
+        return False
+    sid = sid_usuario_atual()
+    if not sid:
+        return False  # sem saber quem é o dono, não mexe (para não se trancar para fora)
+    try:
+        r = subprocess.run(["icacls", BASE, "/inheritance:r", "/grant:r", f"*{sid}:(OI)(CI)F", f"*{SID_ADMIN}:(OI)(CI)F", f"*{SID_SISTEMA}:(OI)(CI)F", "/C", "/Q"],
+                           capture_output=True, timeout=30, creationflags=SEM_JANELA)
+        return r.returncode == 0
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+
+
+def pasta_protegida():
+    """None = não dá para saber (fora do Windows ou icacls falhou); True/False = só administradores / aberta para outros."""
+    if not WIN:
+        return None
+    try:
+        out = subprocess.run(["icacls", BASE], capture_output=True, timeout=15, creationflags=SEM_JANELA).stdout.decode("cp850", "ignore")
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    return None if not out.strip() else not acl_aberta(out)
 
 
 def notificar(titulo, texto):
@@ -1612,6 +1676,44 @@ def classificar(d, gateway=False):
 
 
 NOMES_GENERICOS = {"iphone", "ipad", "android", "localhost", "unknown", "host", "device", "phone", "galaxy", "wifi", "espressif", "tablet", "admin", "guest"}
+
+
+def registrar_presenca(d, online, t):
+    """Guarda só as mudanças de estado (entrou/saiu) de um aparelho, no máximo 40. Função pura."""
+    h = d.setdefault("pres", [])
+    est = 1 if online else 0
+    if not h or h[-1][1] != est:
+        h.append([int(t), est])
+        del h[:-40]
+
+
+def situacao_aparelho(d, t):
+    """(nível, frase, código) explicando o que está acontecendo com o aparelho agora. Função pura."""
+    if d.get("meu"):
+        return "ok", "Este computador.", "meu"
+    h = d.get("pres") or []
+    online = bool(d.get("online"))
+    desde = h[-1][0] if h else None
+    if not online:
+        if desde is None:
+            return "info", "Offline.", "offline"
+        dur = max(0, t - desde)
+        if dur >= 3 * 86400:
+            return "info", f"Não aparece há {int(dur // 86400)} dias.", "offline"
+        return "info", f"Offline há {fmt_dur(dur)}" + (f" (visto pela última vez às {d['ultima'][11:16]})." if d.get("ultima") else "."), "offline"
+    trocas = sum(1 for x, _ in h[1:] if t - x <= 3600)
+    lat = d.get("lat")
+    lh = [x for x in (d.get("lat_hist") or []) if x is not None]
+    tempo = f"Online há {fmt_dur(max(0, t - desde))}. " if desde is not None and len(h) > 1 else "Online. "
+    if trocas >= 4:
+        return "aviso", f"Está entrando e saindo da rede ({trocas} mudanças na última hora). Costuma ser sinal Wi-Fi fraco, economia de energia do aparelho ou roteador sobrecarregado.", "instavel"
+    if lat is not None and lat >= 150:
+        return "aviso", tempo + f"Responde devagar ({lat} ms): sinal fraco ou rede ocupada.", "lento"
+    if lat is None and lh:
+        return "info", tempo + "Parou de responder a ping, mas continua na rede.", "mudo"
+    if lat is None:
+        return "ok", tempo + "Não responde a ping (normal em muitos celulares e TVs); a presença é confirmada pela rede.", "ok"
+    return "ok", tempo + f"Resposta em {lat} ms.", "ok"
 
 
 def confianca_tipo(motivo):
@@ -3865,8 +3967,8 @@ def loop_rot_vigia():
 
 # ---------- atalho de reparo ----------
 ARQ_REP = os.path.join(BASE, "reparo.json")
-reparo = {"quando": None, "passos": [], "antes": None, "depois": None, "texto": "", "completo": False}
-NOMES_REP = {"dns": "Limpar o cache de nomes (DNS)", "arp": "Limpar a lista de endereços da rede (ARP)", "ip": "Renovar o endereço IP do computador"}
+reparo = {"quando": None, "passos": [], "antes": None, "depois": None, "texto": "", "completo": False, "reinicio": False}
+NOMES_REP = {"adaptador": "Reiniciar a placa de rede", "dns": "Limpar o cache de nomes (DNS)", "arp": "Limpar a lista de endereços da rede (ARP)", "ip": "Renovar o endereço IP do computador"}
 
 
 def estado_conexao():
@@ -3932,6 +4034,62 @@ def passos_admin():
     return passos or [{"nome": "Reparo completo", "ok": False, "obs": "Sem resposta do Windows."}]
 
 
+def texto_reinicio(nome, placa_ok, voltou_em, internet_ok):
+    """Resumo em português do reinício da conexão. Função pura."""
+    if not placa_ok:
+        return "Não consegui reiniciar a placa de rede. Se a internet continua ruim, reinicie o roteador (veja o guia abaixo)."
+    p = f"Reiniciei a conexão de rede ({nome})." if nome else "Reiniciei a conexão de rede."
+    if internet_ok:
+        return p + (f" A internet voltou em {voltou_em} s." if voltou_em is not None else " A internet voltou.")
+    return p + " A placa voltou, mas a internet ainda não respondeu. Espere um minuto; se não voltar, o problema está no roteador ou na operadora: reinicie o roteador (guia abaixo)."
+
+
+def reiniciar_conexao():
+    """Reinicia a placa de rede que leva à internet (o Windows pede permissão). Não mexe no roteador."""
+    if not WIN:
+        reparo.update(quando=agora(), passos=[], antes=None, depois=None, completo=True, reinicio=True, texto="Reiniciar a conexão só funciona no Windows.")
+        return
+    t0 = agora()
+    antes = estado_conexao()
+    try:
+        os.remove(ARQ_REP)
+    except OSError:
+        pass
+    arq = ARQ_REP.replace("'", "''")
+    cmd = ("$r=@();try{$i=[int](Get-NetRoute -DestinationPrefix '0.0.0.0/0'|sort RouteMetric|select -First 1).InterfaceIndex;$a=Get-NetAdapter -InterfaceIndex $i;"
+           "Restart-NetAdapter -Name $a.Name -Confirm:$false;$ok=$false;"
+           "for($k=0;$k -lt 40;$k++){Start-Sleep 1;if((Get-NetAdapter -InterfaceIndex $i).Status -eq 'Up'){$ok=$true;break}};"
+           "Clear-DnsClientCache;$r+=,@{n='adaptador';ok=$ok;nome=[string]$a.Name}}catch{$r+=,@{n='adaptador';ok=$false;nome=''}};"
+           "ConvertTo-Json -InputObject @($r) -Compress|Set-Content -Path '" + arq + "' -Encoding UTF8")
+    b64 = base64.b64encode(cmd.encode("utf-16-le")).decode()
+    out = ps("try{$p=Start-Process -FilePath powershell -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','%s' -Verb RunAs -Wait -PassThru -WindowStyle Hidden;"
+             "'RC='+$p.ExitCode}catch{'CANCELADO'}" % b64, 150)
+    if "CANCELADO" in out or "RC=" not in out:
+        reparo.update(quando=agora(), passos=[{"nome": NOMES_REP["adaptador"], "ok": False, "obs": "Você não autorizou o pedido do Windows."}],
+                      antes=antes, depois=None, completo=True, reinicio=True, texto="Nada foi alterado: o pedido de permissão do Windows foi recusado.")
+        return
+    res = ler_json(ARQ_REP, [])
+    r0 = next((x for x in res if isinstance(x, dict) and x.get("n") == "adaptador"), {}) if isinstance(res, list) else {}
+    placa_ok = bool(r0.get("ok"))
+    nome = re.sub(r"[\x00-\x1f]", "", str(r0.get("nome") or ""))[:40]
+    ini, voltou = time.time(), None
+    while time.time() - ini < 40:
+        if ping("1.1.1.1", 1000) is not None:
+            voltou = int(time.time() - ini)
+            break
+        time.sleep(2)
+    depois = estado_conexao()
+    txt = texto_reinicio(nome, placa_ok, voltou, voltou is not None)
+    with lock:
+        for q_ in quedas:
+            if q_.get("inicio", "") >= t0 and not q_.get("obs"):
+                q_["obs"] = "reinicio"
+        salvar_json(ARQ_Q, quedas)
+    reparo.update(quando=agora(), passos=[{"nome": NOMES_REP["adaptador"], "ok": placa_ok, "obs": "" if placa_ok else "o Windows recusou ou a placa não voltou"}],
+                  antes=antes, depois=depois, completo=True, reinicio=True, texto=txt)
+    log("otimizacao", "Reinício da conexão: " + txt)
+
+
 def reparar_conexao(completo=False):
     if not WIN:
         reparo.update(quando=agora(), passos=[], antes=None, depois=None, completo=completo, texto="O reparo só funciona no Windows.")
@@ -3978,6 +4136,8 @@ def explicar_queda(q):
     d, aberta = dur_queda(q), not q.get("fim")
     if q.get("obs") == "fechada":
         return "A Sentinela foi fechada durante esta queda, então o fim real não é conhecido."
+    if q.get("obs") == "reinicio":
+        return "Você reiniciou a conexão de rede pelo painel: a queda é esperada."
     a = q.get("antes") or {}
     falhou, ok = q.get("falhou") or [], q.get("ok") or []
     txt = []
@@ -4118,9 +4278,10 @@ def montar_historia(eventos_, quedas_, limite=80):
     return itens[:limite]
 
 
-def estado():
+def estado(sess=None):
     dg = montar_diag()  # fora do lock: usa o mesmo lock por dentro
     dados_res = resumo_dados()
+    prot = auto_protecao()
     with lock:
         ult_vel = dict(vel[-1]) if vel else None
     ana_vel = gargalo(ult_vel, conf('plano'))
@@ -4132,11 +4293,13 @@ def estado():
                         "media": round(sum(v) / len(v)) if v else None,
                         "max": max(v) if v else None,
                         "perda": round(100 * (len(h) - len(v)) / len(h)) if h else 0})
-        return {"info": dict(info), "alvos": alv, "disp": {m: dict(d, tipo_conf=confianca_tipo(d.get("tipo_motivo"))) for m, d in disp.items()},
+        return {"info": dict(info), "alvos": alv, "disp": {m: dict(d, tipo_conf=confianca_tipo(d.get("tipo_motivo")), sit=list(situacao_aparelho(d, time.time()))) for m, d in disp.items()},
                 "quedas": [dict(q) for q in quedas[-50:]][::-1],
                 "vel": {"analise": ana_vel, "link": _link["v"], "lista": list(vel)[::-1], "rodando": vel_estado["rodando"], "erro": vel_estado["erro"]},
                 "tg": bool(cfg.get("tg_token") and cfg.get("tg_chat")),
-                "eventos": eventos[-200:][::-1], "historia": montar_historia(eventos[-300:], quedas[-60:]), "servicos": resumo_servicos(), "reparo": dict(reparo), "ajustes": {k: conf(k) for k in PADRAO},
+                "eventos": eventos[-200:][::-1], "historia": montar_historia(eventos[-300:], quedas[-60:]), "servicos": resumo_servicos(), "reparo": dict(reparo), "protecao": prot,
+                "eu": ({"usuario": sess["usuario"], "papel": sess["papel"], "papel_nome": PAPEIS.get(sess["papel"], ""), "trocar": bool(sess.get("trocar"))} if sess else None),
+                "usuarios": usuarios_publico() if sess and sess.get("papel") == "admin" else [], "recup": bool(ler_recup()), "ajustes": {k: conf(k) for k in PADRAO},
                 "versao": VERSAO, "atualizacao": dict(atualiz), "seguranca": dict(seg), "otim": resumo_otim(),
                 "tipos": TIPOS_PT, "portas": PORTAS, "rede": {"id": perfil["id"], "nome": redes_conh.get(perfil["id"], {}).get("nome", ""), "varrer": varrer_liberado(), "privada": bool(info["rede"])},
                 "diag": dg, "manut": {"lixo": manut["lixo"], "pc": manut["pc"], "inicio": manut["inicio"], "dados": dados_res}, "redes": resumo_redes(), "roteador": resumo_roteador(), "limpeza": {"itens": list(limp["itens"]), "descricoes": {k: [v[0], v[2]] for k, v in LIMPEZAS.items()}, "rodando": "limpeza" in otim["rodando"]}}
@@ -4158,25 +4321,145 @@ def registrar_bloqueio(motivo):
 
 
 
-# ---------- senha do painel ----------
-ARQ_SENHA = os.path.join(BASE, "senha.json")
-SESSOES_MAX = 20             # a sessão só cai ao bloquear manualmente, trocar a senha ou fechar o programa
+_prot = {"t": 0.0, "v": []}
+
+
+def auto_protecao():
+    """Confere ao vivo as proteções da própria Sentinela. Dura 60 s em cache (lê arquivos)."""
+    if time.time() - _prot["t"] < 60 and _prot["v"]:
+        return _prot["v"]
+    it = []
+
+    def add(nivel, titulo, detalhe, dica=""):
+        it.append({"nivel": nivel, "titulo": titulo, "detalhe": detalhe, **({"dica": dica} if dica else {})})
+    us = ler_usuarios()
+    adm_n = sum(1 for u in us if u["papel"] == "admin")
+    add("ok" if us else "ruim", "Usuários e senhas",
+        (f"{len(us)} usuário(s), {adm_n} administrador(es). Cada pessoa entra com a própria conta; senhas guardadas com PBKDF2 (600 mil voltas) e sal aleatório." if us
+         else "Ainda não há usuários: o primeiro administrador precisa ser criado ao abrir o painel."),
+        "" if us else "Abra o painel e crie o administrador.")
+    add("ok" if ler_recup() else "aviso", "Chave de recuperação",
+        "Existe. Só o administrador que a guardou consegue redefinir uma senha esquecida." if ler_recup() else "Ainda não existe. Sem ela, quem esquecer a senha de administrador não consegue recuperar o acesso.",
+        "" if ler_recup() else "Na página Administração, gere uma chave e guarde-a em lugar seguro.")
+    pp = pasta_protegida()
+    if pp is not None:
+        add("ok" if pp else "aviso", "Pasta de arquivos da Sentinela",
+            "Só o dono da conta, os Administradores do Windows e o Sistema abrem os arquivos (contas, histórico, programa)." if pp
+            else "Usuários comuns do Windows ainda têm acesso à pasta da Sentinela.",
+            "" if pp else "Feche e abra a Sentinela: ela ajusta as permissões sozinha. Se continuar assim, a pasta pode estar em um local compartilhado.")
+    add("ok", "Acesso só neste computador", f"O painel escuta apenas em 127.0.0.1:{PORTA[0]}. Outros aparelhos da rede não conseguem abrir.")
+    integ = checar_integridade()
+    add("ok" if integ == "ok" else "aviso" if integ == "sem-manifesto" else "ruim", "Arquivos do programa",
+        {"ok": "Os arquivos são os mesmos do instalador (nada foi alterado).", "sem-manifesto": "Sem registro de integridade (instalação manual): não dá para conferir.",
+         "alterado": "Algum arquivo do programa foi alterado depois da instalação."}.get(integ, ""),
+        "Reinstale pelo instalador oficial." if integ == "alterado" else "")
+    url = cfg.get("url_versao") or URL_PADRAO
+    add("ok" if url.startswith("https://") else "aviso", "Atualizações assinadas",
+        "Só são instaladas atualizações com a assinatura digital de quem lança a versão, baixadas por https." if url.startswith("https://") else "Endereço de atualização sem https: atualizações estão desligadas.")
+    if cfg.get("tg_token"):
+        prot = str(cfg["tg_token"]).startswith("w:")
+        add("ok" if prot else "aviso", "Token do Telegram", "Guardado criptografado com a sua conta do Windows." if prot else "Guardado sem a proteção do Windows (só o Windows protege).")
+    lim = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 86400))
+    with ev_lock:
+        erros = sum(1 for e in eventos if e.get("tipo") == "seguranca" and e.get("quando", "") >= lim and str(e.get("texto", "")).startswith(("Senha do painel errada", "Chave de recuperação errada")))
+        bloqs = sum(1 for e in eventos if e.get("tipo") == "seguranca" and e.get("quando", "") >= lim and str(e.get("texto", "")).startswith("Acesso ao painel bloqueado"))
+    nivel = "ok" if erros == 0 and bloqs == 0 else "aviso"
+    add(nivel, "Tentativas suspeitas nas últimas 24 h",
+        "Nenhuma senha errada e nenhum acesso recusado." if nivel == "ok" else f"{erros} senha(s) errada(s) e {bloqs} grupo(s) de acessos recusados. Se não foi você, troque a senha do painel.")
+    _prot.update(t=time.time(), v=it)
+    return it
+
+
+# ---------- usuários e senhas ----------
+ARQ_USU = os.path.join(BASE, "usuarios.json")
+ARQ_SENHA = os.path.join(BASE, "senha.json")      # só serve para migrar a senha única das versões 7.x
+SESSOES_MAX = 40             # a sessão só cai ao sair, trocar a senha, ser removida ou fechar o programa
 PAINEL_SENHA_MIN, PAINEL_SENHA_MAX, PAINEL_SENHA_ITER = 8, 128, 600_000
-sessoes = {}                 # token -> {"ini": t, "ult": t}; só na memória, some ao fechar o programa
+NOME_USU = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,31}$")
+PAPEIS = {"admin": "Administrador", "leitura": "Só visualizar"}
+SO_LEITURA_OK = {"/api/sair", "/api/painel-trocar", "/api/tema"}
+ROTAS_USU = {"/api/usuario-criar", "/api/usuario-remover", "/api/usuario-papel", "/api/usuario-senha", "/api/recuperacao-nova",
+              "/api/sessoes-encerrar", "/api/bloqueio-liberar"}
+ALFA_CHAVE = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+sessoes = {}                 # token -> {"ini", "usuario", "papel", "trocar"}; só na memória
 sen_lock = threading.Lock()
-sen_est = {"falhas": 0, "ate": 0.0}
+bloq_est = {"u": {}, "g": {"falhas": 0, "ate": 0.0}}
+ARQ_BLOQ = os.path.join(BASE, "bloqueio.json")
 SENHAS_FRACAS = {"12345678", "123456789", "1234567890", "87654321", "11111111", "00000000", "password", "senha123",
                  "senha1234", "12341234", "qwertyui", "qwerty123", "abc12345", "sentinela", "sentinela1", "sentinela123",
                  "admin123", "administrador", "mudar123", "brasil123", "internet", "roteador", "a1b2c3d4"}
 
 
+def ler_bloqueio(d, agora_t):
+    """(falhas, até_quando) lidos do arquivo, à prova de lixo. Espera nunca passa de 15 minutos. Função pura."""
+    try:
+        f = int(d.get("falhas", 0)); a = float(d.get("ate", 0))
+    except (TypeError, ValueError, OverflowError, AttributeError):
+        return 0, 0.0
+    if f < 0 or a != a:
+        return 0, 0.0
+    return min(f, 10000), min(a, agora_t + 900)
+
+
+def salvar_bloqueio():
+    try:
+        vazio = bloq_est["g"]["falhas"] <= 0 and not bloq_est["u"]
+        if vazio:
+            if os.path.exists(ARQ_BLOQ):
+                os.remove(ARQ_BLOQ)
+        else:
+            salvar_json(ARQ_BLOQ, {"g": dict(bloq_est["g"]), "u": {k: dict(v) for k, v in bloq_est["u"].items()}})
+    except OSError:
+        pass
+
+
+def carregar_bloqueio():
+    d = ler_json(ARQ_BLOQ, {})
+    t = time.time()
+    g = d.get("g") if isinstance(d.get("g"), dict) else {}
+    bloq_est["g"]["falhas"], bloq_est["g"]["ate"] = ler_bloqueio(g, t)
+    bloq_est["u"].clear()
+    for k, v in list((d.get("u") if isinstance(d.get("u"), dict) else {}).items())[:300]:
+        if isinstance(k, str) and isinstance(v, dict):
+            f, a = ler_bloqueio(v, t)
+            if f:
+                bloq_est["u"][k[:32].lower()] = {"falhas": f, "ate": a}
+
+
+def _espera(n, de):
+    return 0 if n < de else min(900, 10 * 2 ** (n - de))
+
+
+def checar_espera(nome_l, t):
+    """Segundos de espera ainda valendo para este usuário ou para o painel todo (0 = liberado). Chamar com sen_lock."""
+    for st in (bloq_est["g"], bloq_est["u"].get(nome_l)):
+        if st and t < st["ate"]:
+            return int(st["ate"] - t) + 1
+    return 0
+
+
+def registrar_falha(nome_l, t):
+    """Conta uma tentativa errada. Vale igual para usuário que existe e que não existe (não dá para descobrir quem existe). Chamar com sen_lock."""
+    g = bloq_est["g"]
+    g["falhas"] += 1
+    g["ate"] = t + _espera(g["falhas"], 8)
+    u = bloq_est["u"].setdefault(nome_l, {"falhas": 0, "ate": 0.0})
+    u["falhas"] += 1
+    u["ate"] = t + _espera(u["falhas"], 3)
+    while len(bloq_est["u"]) > 300:
+        del bloq_est["u"][next(iter(bloq_est["u"]))]
+    salvar_bloqueio()
+    return u["falhas"], max(int(g["ate"] - t), int(u["ate"] - t), 0)
+
+
+def registrar_sucesso(nome_l):
+    bloq_est["g"].update(falhas=0, ate=0.0)
+    bloq_est["u"].pop(nome_l, None)
+    salvar_bloqueio()
+
+
 def derivar_senha(senha, sal, it):
     return hashlib.pbkdf2_hmac("sha256", senha.encode("utf-8"), sal, it)
-
-
-def tem_senha():
-    d = ler_json(ARQ_SENHA, {})
-    return all(isinstance(d.get(k), (str, int)) for k in ("sal", "hash", "it"))
 
 
 def avaliar_senha(senha):
@@ -4192,105 +4475,399 @@ def avaliar_senha(senha):
     return ""
 
 
-def gravar_senha_painel(senha):
+def avaliar_senha_usuario(senha, nome):
+    m = avaliar_senha(senha)
+    if m:
+        return m
+    if nome and nome.lower() in senha.lower():
+        return "A senha não pode conter o nome do usuário."
+    return ""
+
+
+def avaliar_nome(nome):
+    return "" if isinstance(nome, str) and NOME_USU.match(nome) else "O usuário precisa ter de 3 a 32 letras, números, ponto, hífen ou sublinhado, começando por letra ou número."
+
+
+def novo_usuario(nome, senha, papel, por, trocar=False):
     sal = secrets.token_bytes(16)
-    salvar_json(ARQ_SENHA, {"v": 1, "alg": "pbkdf2-sha256", "it": PAINEL_SENHA_ITER, "sal": sal.hex(),
-                            "hash": derivar_senha(senha, sal, PAINEL_SENHA_ITER).hex()}, True)
-    cfg["senha_marca"] = True
+    return {"nome": nome, "papel": papel, "sal": sal.hex(), "it": PAINEL_SENHA_ITER, "hash": derivar_senha(senha, sal, PAINEL_SENHA_ITER).hex(),
+            "criado": agora(), "ultimo": "", "trocar": bool(trocar), "por": por[:32]}
+
+
+def ler_usuarios():
+    """Contas válidas do arquivo (ignora linhas estragadas ou com valores absurdos)."""
+    d = ler_json(ARQ_USU, {})
+    out, vistos = [], set()
+    for u in d.get("usuarios", []) if isinstance(d.get("usuarios"), list) else []:
+        try:
+            nome = str(u["nome"])
+            if not NOME_USU.match(nome) or u.get("papel") not in PAPEIS or nome.lower() in vistos:
+                continue
+            bytes.fromhex(str(u["sal"])); bytes.fromhex(str(u["hash"])); it = int(u["it"])
+            if not 1000 <= it <= 5_000_000:
+                continue
+        except (KeyError, ValueError, TypeError, AttributeError):
+            continue
+        vistos.add(nome.lower())
+        out.append({"nome": nome, "papel": u["papel"], "sal": str(u["sal"]), "hash": str(u["hash"]), "it": it, "criado": str(u.get("criado", ""))[:19],
+                    "ultimo": str(u.get("ultimo", ""))[:19], "trocar": bool(u.get("trocar")), "por": str(u.get("por", ""))[:32]})
+    return out
+
+
+def ler_recup():
+    for r in (ler_json(ARQ_USU, {}).get("recup"), cfg.get("recup")):
+        try:
+            bytes.fromhex(str(r["sal"])); bytes.fromhex(str(r["hash"])); int(r["it"])
+            return {"sal": str(r["sal"]), "hash": str(r["hash"]), "it": int(r["it"])}
+        except (KeyError, ValueError, TypeError):
+            continue
+    return None
+
+
+def gravar_usuarios(lista, recup=None):
+    """Grava as contas (e a chave de recuperação, se vier uma nova). Sempre com sen_lock."""
+    rec = recup if recup is not None else ler_recup()
+    salvar_json(ARQ_USU, {"v": 2, "usuarios": lista, "recup": rec}, True)
+    cfg["usuarios_ok"] = True
+    if rec:
+        cfg["recup"] = rec
     salvar_json(ARQ_CFG, cfg, True)
 
 
-def conferir_senha(senha):
-    """(ok, espera_em_segundos). Depois de 3 erros seguidos, espera cada vez maior (até 15 min)."""
-    agora_t = time.time()
+def nova_chave():
+    """Chave de recuperação (125 bits) e o registro dela, que guarda só o hash. Devolve (chave_para_mostrar, registro)."""
+    c = "".join(secrets.choice(ALFA_CHAVE) for _ in range(25))
+    sal = secrets.token_bytes(16)
+    return "-".join(c[i:i + 5] for i in range(0, 25, 5)), {"sal": sal.hex(), "it": PAINEL_SENHA_ITER, "hash": derivar_senha(c, sal, PAINEL_SENHA_ITER).hex()}
+
+
+def chave_confere(chave, rec):
+    c = re.sub(r"[\s-]", "", str(chave or "")).upper()
+    if not rec or len(c) != 25 or any(x not in ALFA_CHAVE for x in c):
+        return False
+    return secrets.compare_digest(derivar_senha(c, bytes.fromhex(rec["sal"]), rec["it"]), bytes.fromhex(rec["hash"]))
+
+
+def migrar_senha_antiga():
+    """As versões 7.x tinham uma senha única (senha.json). Ela vira o usuário 'admin', com a mesma senha."""
+    if os.path.exists(ARQ_USU):
+        return False
+    d = ler_json(ARQ_SENHA, {})
+    try:
+        bytes.fromhex(str(d["sal"])); bytes.fromhex(str(d["hash"])); it = int(d["it"])
+    except (KeyError, ValueError, TypeError):
+        return False
     with sen_lock:
-        if agora_t < sen_est["ate"]:
-            return False, int(sen_est["ate"] - agora_t) + 1
-        d = ler_json(ARQ_SENHA, {})
+        gravar_usuarios([{"nome": "admin", "papel": "admin", "sal": str(d["sal"]), "hash": str(d["hash"]), "it": it,
+                          "criado": agora(), "ultimo": "", "trocar": False, "por": "migração"}])
+    try:
+        os.remove(ARQ_SENHA)
+    except OSError:
+        pass
+    log("seguranca", "A senha única das versões anteriores virou o usuário 'admin' (mesma senha).")
+    return True
+
+
+def modo_acesso():
+    """'criar' (primeira vez), 'login' ou 'bloqueado' (o arquivo de usuários sumiu: só a chave de recuperação resolve)."""
+    if ler_usuarios():
+        return "login"
+    return "bloqueado" if cfg.get("usuarios_ok") else "criar"
+
+
+def tem_usuarios():
+    return bool(ler_usuarios())
+
+
+tem_senha = tem_usuarios
+
+
+def limpar_nome_log(n):
+    return re.sub(r"[^\w.-]", "?", str(n or ""))[:32]
+
+
+def conferir_usuario(nome, senha):
+    """(ok, espera_em_segundos, usuário). Erro igual para usuário que não existe e senha errada; depois de 3 erros seguidos no mesmo usuário
+    (ou 8 no painel todo), espera cada vez maior (até 15 min), que continua valendo se a Sentinela for reiniciada."""
+    t = time.time()
+    nome = str(nome or "").strip()[:32]
+    nl = nome.lower()
+    with sen_lock:
+        esp = checar_espera(nl, t)
+        if esp:
+            return False, esp, None
+        us = next((u for u in ler_usuarios() if u["nome"].lower() == nl), None)
         ok = False
         try:
             if isinstance(senha, str) and 0 < len(senha) <= PAINEL_SENHA_MAX:
-                esperado = bytes.fromhex(str(d["hash"]))
-                ok = secrets.compare_digest(derivar_senha(senha, bytes.fromhex(str(d["sal"])), int(d["it"])), esperado)
-        except (KeyError, ValueError, TypeError):
+                if us:
+                    ok = secrets.compare_digest(derivar_senha(senha, bytes.fromhex(us["sal"]), us["it"]), bytes.fromhex(us["hash"]))
+                else:
+                    derivar_senha(senha, b"\0" * 16, PAINEL_SENHA_ITER)  # gasta o mesmo tempo, para não revelar quem existe
+        except (ValueError, TypeError):
             ok = False
         if ok:
-            sen_est["falhas"], sen_est["ate"] = 0, 0.0
-            return True, 0
-        sen_est["falhas"] += 1
-        n = sen_est["falhas"]
-        espera = 0 if n < 3 else min(900, 10 * 2 ** (n - 3))
-        sen_est["ate"] = agora_t + espera
-    log("seguranca", f"Senha do painel errada ({n} erro(s) seguido(s)).")
+            registrar_sucesso(nl)
+            return True, 0, us
+        n, espera = registrar_falha(nl, t)
+    log("seguranca", f"Senha do painel errada para '{limpar_nome_log(nome)}' ({n} erro(s) seguido(s)).")
     if n in (5, 10, 20):
-        avisar(f"Alguém errou a senha do painel da Sentinela {n} vezes seguidas.", "seguranca")
-    return False, espera
+        avisar(f"Alguém errou a senha do usuário '{limpar_nome_log(nome)}' {n} vezes seguidas no painel da Sentinela.", "seguranca")
+    return False, espera, None
 
 
-def criar_sessao():
+def criar_sessao(nome, papel, trocar=False):
     t = secrets.token_urlsafe(32)
     with sen_lock:
         while len(sessoes) >= SESSOES_MAX:
             del sessoes[next(iter(sessoes))]
-        sessoes[t] = {"ini": time.time()}
+        sessoes[t] = {"ini": time.time(), "usuario": nome, "papel": papel, "trocar": bool(trocar)}
     return t
 
 
-def sessao_valida(t, tocar=False):
+def dados_sessao(t):
     if not t:
-        return False
+        return None
     with sen_lock:
-        return any(secrets.compare_digest(k.encode(), t.encode()) for k in sessoes)
+        for k, v in sessoes.items():
+            if secrets.compare_digest(k.encode(), t.encode()):
+                return dict(v)
+    return None
 
 
-def encerrar_sessoes(exceto=None):
+def sessao_valida(t, tocar=False):
+    return dados_sessao(t) is not None
+
+
+def encerrar_sessoes(exceto=None, usuario=None):
     with sen_lock:
-        for k in [k for k in sessoes if k != exceto]:
+        for k in [k for k, v in sessoes.items() if k != exceto and (usuario is None or v["usuario"].lower() == usuario.lower())]:
             del sessoes[k]
 
 
-def entrar_painel(senha):
-    """Devolve (resposta, token_da_sessao_ou_None)."""
-    if not tem_senha():
-        return {"erro": "Crie uma senha primeiro."}, None
-    ok, espera = conferir_senha(senha)
-    if ok:
-        log("sistema", "Entrada no painel com senha.")
-        return {"ok": True}, criar_sessao()
-    if espera:
-        return {"erro": "Senha errada. Muitas tentativas seguidas: aguarde.", "espera": espera}, None
-    return {"erro": "Senha errada."}, None
-
-
-def criar_senha_painel(senha, confirma):
+def ajustar_sessoes(usuario, **campos):
     with sen_lock:
-        ja = tem_senha()
-    if ja:
-        return {"erro": "O painel já tem senha."}, None
-    if senha != confirma:
-        return {"erro": "As duas senhas não são iguais."}, None
-    motivo = avaliar_senha(senha)
-    if motivo:
-        return {"erro": motivo}, None
-    gravar_senha_painel(senha)
-    log("seguranca", "Senha do painel criada.")
-    return {"ok": True}, criar_sessao()
+        for v in sessoes.values():
+            if v["usuario"].lower() == usuario.lower():
+                v.update(campos)
 
 
-def trocar_senha_painel(atual, nova, confirma, manter=None):
-    ok, espera = conferir_senha(atual)
+def marcar_ultimo(nome):
+    with sen_lock:
+        lista = ler_usuarios()
+        for u in lista:
+            if u["nome"].lower() == nome.lower():
+                u["ultimo"] = agora()
+        gravar_usuarios(lista)
+
+
+def entrar_painel(nome, senha):
+    """Devolve (resposta, token_da_sessao_ou_None)."""
+    if modo_acesso() != "login":
+        return {"erro": "Ainda não há usuários neste painel."}, None
+    ok, espera, us = conferir_usuario(nome, senha)
+    if ok:
+        marcar_ultimo(us["nome"])
+        log("sistema", f"Entrada no painel: {us['nome']} ({PAPEIS[us['papel']]}).")
+        return {"ok": True, "trocar": us["trocar"]}, criar_sessao(us["nome"], us["papel"], us["trocar"])
+    if espera:
+        return {"erro": "Muitas tentativas seguidas: aguarde.", "espera": espera}, None
+    return {"erro": "Usuário ou senha incorretos."}, None
+
+
+def criar_primeiro_admin(nome, senha, confirma):
+    """Só funciona na primeira vez. Depois, só um administrador cria contas."""
+    nome = str(nome or "").strip()
+    with sen_lock:  # verificar e gravar numa vez só: dois pedidos ao mesmo tempo não criam dois administradores
+        if modo_acesso() != "criar":
+            return {"erro": "Este painel já tem usuários. Peça a um administrador para criar o seu."}, None
+        m = avaliar_nome(nome) or ("As duas senhas não são iguais." if senha != confirma else "") or avaliar_senha_usuario(senha, nome)
+        if m:
+            return {"erro": m}, None
+        chave, rec = nova_chave()
+        gravar_usuarios([novo_usuario(nome, senha, "admin", "instalação")], rec)
+    log("seguranca", f"Primeiro administrador criado: {nome}.")
+    return {"ok": True, "chave": chave}, criar_sessao(nome, "admin")
+
+
+def trocar_senha_usuario(nome, atual, nova, confirma, manter=None):
+    ok, espera, us = conferir_usuario(nome, atual)
     if not ok:
         return {"erro": "A senha atual está errada." if not espera else "Muitas tentativas seguidas: aguarde.", "espera": espera}
     if nova != confirma:
         return {"erro": "As duas senhas novas não são iguais."}
-    motivo = avaliar_senha(nova)
-    if motivo:
-        return {"erro": motivo}
-    gravar_senha_painel(nova)
-    encerrar_sessoes(manter)
-    log("seguranca", "Senha do painel trocada. Outras sessões foram encerradas.")
+    if nova == atual:
+        return {"erro": "A senha nova precisa ser diferente da atual."}
+    m = avaliar_senha_usuario(nova, us["nome"])
+    if m:
+        return {"erro": m}
+    with sen_lock:
+        lista = ler_usuarios()
+        for u in lista:
+            if u["nome"].lower() == us["nome"].lower():
+                u.update({k: v for k, v in novo_usuario(u["nome"], nova, u["papel"], u["por"]).items() if k in ("sal", "it", "hash")}, trocar=False)
+        gravar_usuarios(lista)
+    ajustar_sessoes(us["nome"], trocar=False)
+    encerrar_sessoes(manter, us["nome"])
+    log("seguranca", f"{us['nome']} trocou a própria senha. As outras sessões dele foram encerradas.")
     return {"ok": True}
 
+
+def recuperar_acesso(chave, nome, nova, confirma):
+    """Redefine a senha de um usuário (ou recria o administrador, se o arquivo sumiu) com a chave de recuperação. Gera uma chave nova."""
+    t = time.time()
+    nome = str(nome or "").strip()[:32]
+    nl = nome.lower()
+    with sen_lock:
+        esp = checar_espera(nl, t)
+        if esp:
+            return {"erro": "Muitas tentativas seguidas: aguarde.", "espera": esp}, None
+        if not chave_confere(chave, ler_recup()):
+            n, espera = registrar_falha(nl, t)
+            log("seguranca", f"Chave de recuperação errada ({n} erro(s) seguido(s)).")
+            if n in (3, 5, 10):
+                avisar(f"Alguém errou a chave de recuperação do painel da Sentinela {n} vezes.", "seguranca")
+            return {"erro": "Chave de recuperação incorreta.", "espera": espera}, None
+        lista = ler_usuarios()
+        us = next((u for u in lista if u["nome"].lower() == nl), None)
+        if lista and not us:
+            return {"erro": "Esse usuário não existe."}, None
+        if nova != confirma:
+            return {"erro": "As duas senhas não são iguais."}, None
+        m = avaliar_nome(nome) or avaliar_senha_usuario(nova, nome)
+        if m:
+            return {"erro": m}, None
+        chave_nova, rec = nova_chave()
+        if us:
+            us.update({k: v for k, v in novo_usuario(us["nome"], nova, us["papel"], us["por"]).items() if k in ("sal", "it", "hash")}, trocar=False)
+            papel, nome_ok = us["papel"], us["nome"]
+        else:
+            lista = [novo_usuario(nome, nova, "admin", "recuperação")]
+            papel, nome_ok = "admin", nome
+        gravar_usuarios(lista, rec)
+        registrar_sucesso(nl)
+    encerrar_sessoes(usuario=nome_ok)
+    log("seguranca", f"Acesso recuperado com a chave de recuperação: {nome_ok}.")
+    avisar(f"A senha do usuário '{nome_ok}' foi redefinida com a chave de recuperação do painel.", "seguranca")
+    return {"ok": True, "chave": chave_nova}, criar_sessao(nome_ok, papel)
+
+
+def gerir_usuarios(caminho, d, sess):
+    """Criar, remover e mudar contas. Só administrador, e sempre com a senha dele de novo."""
+    adm = sess["usuario"]
+    ok, espera, _ = conferir_usuario(adm, str(d.get("senha_admin", "")))
+    if not ok:
+        return {"erro": "Sua senha está errada." if not espera else "Muitas tentativas seguidas: aguarde.", "espera": espera}
+    nome = str(d.get("nome", "")).strip()
+    if caminho == "/api/recuperacao-nova":
+        chave, rec = nova_chave()
+        with sen_lock:
+            gravar_usuarios(ler_usuarios(), rec)
+        log("seguranca", f"{adm} gerou uma nova chave de recuperação.")
+        return {"ok": True, "chave": chave}
+    if caminho == "/api/sessoes-encerrar":
+        if nome.lower() == adm.lower():
+            return {"erro": "Para encerrar a sua própria sessão, use Sair."}
+        encerrar_sessoes(usuario=nome)
+        log("seguranca", f"{adm} encerrou as sessões de {limpar_nome_log(nome)}.")
+        return {"ok": True}
+    if caminho == "/api/bloqueio-liberar":
+        with sen_lock:
+            bloq_est["u"].pop(nome.lower(), None)
+            bloq_est["g"].update(falhas=0, ate=0.0)
+            salvar_bloqueio()
+        log("seguranca", f"{adm} liberou o bloqueio de tentativas de {limpar_nome_log(nome)}.")
+        return {"ok": True}
+    if caminho == "/api/usuario-criar":
+        papel = str(d.get("papel", "leitura"))
+        senha = d.get("senha", "")
+        m = avaliar_nome(nome) or (avaliar_senha_usuario(senha, nome) if isinstance(senha, str) else "Senha inválida.") or ("" if papel in PAPEIS else "Tipo de conta inválido.")
+        if m:
+            return {"erro": m}
+        with sen_lock:
+            lista = ler_usuarios()
+            if any(u["nome"].lower() == nome.lower() for u in lista):
+                return {"erro": "Já existe um usuário com esse nome."}
+            if len(lista) >= 50:
+                return {"erro": "Limite de 50 usuários."}
+            lista.append(novo_usuario(nome, senha, papel, adm, True))
+            gravar_usuarios(lista)
+        log("seguranca", f"{adm} criou o usuário {nome} ({PAPEIS[papel]}).")
+        if papel == "admin":
+            avisar(f"{adm} criou o administrador '{nome}' no painel da Sentinela.", "seguranca")
+        return {"ok": True}
+    with sen_lock:
+        lista = ler_usuarios()
+        alvo = next((u for u in lista if u["nome"].lower() == nome.lower()), None)
+        if not alvo:
+            return {"erro": "Usuário não encontrado."}
+        ultimo_admin = alvo["papel"] == "admin" and sum(1 for u in lista if u["papel"] == "admin") <= 1
+        if caminho == "/api/usuario-remover":
+            if alvo["nome"].lower() == adm.lower():
+                return {"erro": "Você não pode remover a si mesmo."}
+            if ultimo_admin:
+                return {"erro": "Não dá para remover o último administrador."}
+            lista = [u for u in lista if u is not alvo]
+            msg = f"{adm} removeu o usuário {alvo['nome']}."
+        elif caminho == "/api/usuario-papel":
+            papel = str(d.get("papel", ""))
+            if papel not in PAPEIS:
+                return {"erro": "Tipo de conta inválido."}
+            if papel != "admin" and ultimo_admin:
+                return {"erro": "Não dá para tirar o último administrador."}
+            alvo["papel"] = papel
+            msg = f"{adm} mudou {alvo['nome']} para {PAPEIS[papel]}."
+        else:  # /api/usuario-senha
+            if alvo["nome"].lower() == adm.lower():
+                return {"erro": "Para trocar a sua senha, use 'Minha conta'."}
+            senha = d.get("senha", "")
+            m = avaliar_senha_usuario(senha, alvo["nome"]) if isinstance(senha, str) else "Senha inválida."
+            if m:
+                return {"erro": m}
+            alvo.update({k: v for k, v in novo_usuario(alvo["nome"], senha, alvo["papel"], alvo["por"]).items() if k in ("sal", "it", "hash")}, trocar=True)
+            msg = f"{adm} redefiniu a senha de {alvo['nome']} (ele terá de trocá-la no próximo acesso)."
+        gravar_usuarios(lista)
+    if caminho == "/api/usuario-papel":
+        ajustar_sessoes(alvo["nome"], papel=alvo["papel"])
+    else:
+        encerrar_sessoes(usuario=alvo["nome"])
+    log("seguranca", msg)
+    return {"ok": True}
+
+
+def dados_admin():
+    """Tudo que a página de administração mostra: contas, sessões abertas, bloqueios e o registro de acessos."""
+    t = time.time()
+    with sen_lock:
+        ses = [{"usuario": v["usuario"], "papel": PAPEIS.get(v["papel"], ""), "desde": time.strftime("%d/%m %H:%M", time.localtime(v["ini"]))} for v in sessoes.values()]
+        bl = [{"nome": k, "falhas": v["falhas"], "seg": int(v["ate"] - t)} for k, v in bloq_est["u"].items() if v["ate"] > t]
+    with ev_lock:
+        aud = [e for e in eventos if e["tipo"] == "seguranca" or e["texto"].startswith(("Entrada no painel", "Saída do painel"))][-120:][::-1]
+    return {"usuarios": usuarios_publico(), "sessoes": ses, "bloqueios": bl, "auditoria": aud, "recup": bool(ler_recup()),
+            "papeis": PAPEIS, "regras": {"min": PAINEL_SENHA_MIN}}
+
+
+def usuarios_publico():
+    return [{"nome": u["nome"], "papel": u["papel"], "papel_nome": PAPEIS[u["papel"]], "criado": u["criado"], "ultimo": u["ultimo"], "trocar": u["trocar"], "por": u["por"]}
+            for u in ler_usuarios()]
+
+
+class Servidor(ThreadingHTTPServer):
+    """Servidor local com teto de conexões ao mesmo tempo: um programa mal-comportado não consegue esgotar o computador."""
+    daemon_threads = True
+    _vagas = threading.BoundedSemaphore(48)
+
+    def process_request(self, request, client_address):
+        if not self._vagas.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        super().process_request(request, client_address)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._vagas.release()
 
 
 class H(BaseHTTPRequestHandler):
@@ -4318,6 +4895,9 @@ class H(BaseHTTPRequestHandler):
 
     def auth_ok(self, tocar=False):
         return sessao_valida(self.cookie("auth"), tocar)
+
+    def sessao(self):
+        return dados_sessao(self.cookie("auth"))
 
     def enviar(self, corpo, tipo, codigo=200, extra=(), nonce=None):
         self.send_response(codigo)
@@ -4355,7 +4935,24 @@ class H(BaseHTTPRequestHandler):
             if not self.auth_ok():
                 return self.enviar(b'{"erro":"login"}', "application/json", 401)
             ultimo[0], ultimo[1] = time.time(), True
-            self.enviar(json.dumps({**estado(), "token": TOKEN}).encode(), "application/json")
+            self.enviar(json.dumps({**estado(self.sessao()), "token": TOKEN}).encode(), "application/json")
+        elif u.path in ("/admin", "/api/admin"):
+            if not self.cookie_ok():
+                return self.enviar(b"negado", "text/plain", 403)
+            sess = self.sessao()
+            if not sess:
+                if u.path == "/api/admin":
+                    return self.enviar(b'{"erro":"login"}', "application/json", 401)
+                self.send_response(302); self.send_header("Location", "/"); self.end_headers(); return
+            if sess["papel"] != "admin":
+                return self.enviar("Só administradores abrem esta página.".encode(), "text/plain", 403)
+            if sess.get("trocar"):
+                self.send_response(302); self.send_header("Location", "/"); self.end_headers(); return
+            ultimo[0], ultimo[1] = time.time(), True
+            if u.path == "/api/admin":
+                return self.enviar(json.dumps(dados_admin()).encode(), "application/json")
+            nonce = secrets.token_urlsafe(12)
+            self.enviar(ADMIN.replace("__TOKEN__", TOKEN).replace("__NONCE__", nonce).encode(), "text/html", 200, (), nonce)
         elif u.path in ("/", "/index.html"):
             k = parse_qs(u.query).get("k", [""])[0]
             chave_ok = secrets.compare_digest(k.encode(), KEY.encode())
@@ -4368,7 +4965,7 @@ class H(BaseHTTPRequestHandler):
                 pagina = PAGINA.replace("__TOKEN__", TOKEN).replace("__NONCE__", nonce)
             else:
                 ultimo[0], ultimo[1] = time.time(), True
-                pagina = LOGIN.replace("__MODO__", "login" if tem_senha() else "criar").replace("__NONCE__", nonce)
+                pagina = LOGIN.replace("__MODO__", modo_acesso()).replace("__NONCE__", nonce)
             extra = [("Set-Cookie", f"sid={SID}; Path=/; HttpOnly; SameSite=Strict")] if chave_ok else []
             self.enviar(pagina.encode(), "text/html", 200, extra, nonce)
         else:
@@ -4381,11 +4978,13 @@ class H(BaseHTTPRequestHandler):
             tam = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             tam = 99999
+        if tam < 0:
+            tam = 99999
         base_ok = (self.host_ok() and self.cookie_ok()
                    and self.headers.get("Content-Type", "").startswith("application/json")
                    and self.headers.get("Sec-Fetch-Site", "same-origin") in ("same-origin", "none")
                    and origem in (None, f"http://127.0.0.1:{PORTA[0]}", f"http://localhost:{PORTA[0]}"))
-        publica = caminho in ("/api/login", "/api/painel-criar")
+        publica = caminho in ("/api/login", "/api/painel-criar", "/api/recuperar")
         token_ok = secrets.compare_digest(self.headers.get("X-Token", "").encode(), TOKEN.encode())
         if base_ok and tam <= 4096 and not publica and token_ok and not self.auth_ok(True):
             return self.enviar(b'{"erro":"login"}', "application/json", 401)  # sessão expirou: volta para a tela de entrada
@@ -4394,18 +4993,29 @@ class H(BaseHTTPRequestHandler):
             if self.cookie_ok() or not self.host_ok():  # janela antiga sem cookie válido não conta como ataque
                 registrar_bloqueio("pedido de alteração recusado")
             return self.enviar(b'{"erro":"negado"}', "application/json", 403)
+        sess = None if publica else self.sessao()
+        if sess:  # conta que ainda precisa trocar a senha provisória, ou que só pode visualizar
+            if sess.get("trocar") and caminho not in ("/api/sair", "/api/painel-trocar"):
+                return self.enviar(b'{"erro":"trocar_senha"}', "application/json", 409)
+            if sess["papel"] != "admin" and caminho not in SO_LEITURA_OK:
+                return self.enviar(b'{"erro":"sem_permissao"}', "application/json", 409)
         extra = []
         try:
             d = json.loads(self.rfile.read(tam) or b"{}")
             if not isinstance(d, dict):
                 raise ValueError
             if caminho == "/api/login":
-                r, tok = entrar_painel(d.get("senha", ""))
+                r, tok = entrar_painel(d.get("usuario", ""), d.get("senha", ""))
                 if tok:
                     extra = [("Set-Cookie", f"auth={tok}; Path=/; HttpOnly; SameSite=Strict")]
                 return self.enviar(json.dumps(r).encode(), "application/json", 200 if tok else 401, extra)
             if caminho == "/api/painel-criar":
-                r, tok = criar_senha_painel(d.get("senha", ""), d.get("confirma", ""))
+                r, tok = criar_primeiro_admin(d.get("usuario", ""), d.get("senha", ""), d.get("confirma", ""))
+                if tok:
+                    extra = [("Set-Cookie", f"auth={tok}; Path=/; HttpOnly; SameSite=Strict")]
+                return self.enviar(json.dumps(r).encode(), "application/json", 200 if tok else 400, extra)
+            if caminho == "/api/recuperar":
+                r, tok = recuperar_acesso(d.get("chave", ""), d.get("usuario", ""), d.get("senha", ""), d.get("confirma", ""))
                 if tok:
                     extra = [("Set-Cookie", f"auth={tok}; Path=/; HttpOnly; SameSite=Strict")]
                 return self.enviar(json.dumps(r).encode(), "application/json", 200 if tok else 400, extra)
@@ -4413,13 +5023,15 @@ class H(BaseHTTPRequestHandler):
                 encerrar_sessoes_do_cookie = self.cookie("auth")
                 with sen_lock:
                     sessoes.pop(encerrar_sessoes_do_cookie, None)
-                log("sistema", "Painel bloqueado.")
+                log("sistema", "Saída do painel" + (f": {sess['usuario']}." if sess else "."))
                 return self.enviar(b'{"ok":true}', "application/json", 200,
                                    [("Set-Cookie", "auth=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")])
             if caminho == "/api/painel-trocar":
-                r = trocar_senha_painel(d.get("atual", ""), d.get("nova", ""), d.get("confirma", ""), self.cookie("auth"))
+                r = trocar_senha_usuario(sess["usuario"], d.get("atual", ""), d.get("nova", ""), d.get("confirma", ""), self.cookie("auth")) if sess else {"erro": "login"}
+            elif caminho in ROTAS_USU:
+                r = gerir_usuarios(caminho, d, sess) if sess else {"erro": "login"}
             else:
-                r = acao(caminho, d) or {}
+                r = acao(caminho, d, sess["usuario"] if sess else None) or {}
         except (ValueError, KeyError, TypeError, AttributeError, OverflowError, IndexError, ZeroDivisionError, RecursionError):
             r = {"erro": "dados inválidos"}
         except OSError:
@@ -4451,34 +5063,132 @@ details{font-size:13.5px;color:var(--mut)}summary{cursor:pointer}
 <div class="logo"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/><path d="M9 12l2 2 4-4"/></svg>Sentinela</div>
 <h1 id="tit"></h1><p class="mut" id="sub"></p>
 <form id="f" autocomplete="on">
-<label>Senha<input id="sen" type="password" maxlength="128" required autofocus></label>
+<label>Usuário<input id="usu" type="text" maxlength="32" autocomplete="username" required autofocus></label>
+<label id="lc" hidden>Chave de recuperação<input id="chv" type="text" maxlength="40" autocomplete="off" placeholder="XXXXX-XXXXX-XXXXX-XXXXX-XXXXX"></label>
+<label id="ls">Senha<input id="sen" type="password" maxlength="128" required></label>
 <label id="l2" hidden>Repita a senha<input id="sen2" type="password" maxlength="128" autocomplete="new-password"></label>
 <label class="chk"><input type="checkbox" id="ver">Mostrar a senha</label>
 <div id="msg" role="alert"></div>
 <button class="p" id="ent" type="submit"></button>
 </form>
-<details id="esq"><summary>Esqueci a senha</summary><p style="margin-top:8px">Feche a Sentinela. Depois apague o arquivo <b>senha.json</b> na pasta <b>%APPDATA%\PainelDeRede</b> (cole esse caminho na barra do Explorador de Arquivos) e abra a Sentinela de novo para criar uma senha nova. Seus dados e histórico continuam. A Sentinela registra e avisa que a senha foi redefinida.</p></details>
+<details id="esq"><summary>Esqueci a senha</summary><p style="margin-top:8px">Quem tem a <b>chave de recuperação</b> (mostrada ao administrador quando a conta foi criada) pode redefinir a senha. Sem a chave, peça a um administrador para redefinir a sua senha.</p><button class="p" id="goRec" type="button" style="margin-top:8px;width:100%">Usar a chave de recuperação</button></details>
+<div id="cv" hidden>
+<p style="margin:6px 0">Esta é a sua <b>chave de recuperação</b>. Ela aparece <b>só esta vez</b>. Anote em papel e guarde em lugar seguro: é o único jeito de recuperar o acesso de administrador se a senha for esquecida.</p>
+<div id="chave" style="font:600 18px Consolas,monospace;letter-spacing:1px;padding:12px;border:1px dashed var(--line);border-radius:10px;text-align:center;background:var(--soft);user-select:all;word-break:break-all"></div>
+<label class="chk" style="margin:10px 0"><input type="checkbox" id="cvOk">Anotei e guardei a chave</label>
+<button class="p" id="cvGo" type="button" disabled style="width:100%">Continuar</button>
+</div>
 </main><script nonce="__NONCE__">
-const modo='__MODO__',$=s=>document.querySelector(s),ent=$('#ent');
-$('#tit').textContent=modo==='criar'?'Crie uma senha para o painel':'Entrar no painel';
-$('#sub').textContent=modo==='criar'?'Só quem souber a senha vê os dados da sua rede e muda as configurações. Mínimo de 8 caracteres; uma frase longa é mais segura. Guarde-a bem: ela não pode ser recuperada, só redefinida.':'Digite a senha do painel da Sentinela.';
-ent.textContent=modo==='criar'?'Criar senha e entrar':'Entrar';
-$('#l2').hidden=modo!=='criar';$('#sen2').required=modo==='criar';
-$('#sen').autocomplete=modo==='criar'?'new-password':'current-password';
-$('#esq').hidden=modo==='criar';
+const modo0='__MODO__',$=s=>document.querySelector(s),ent=$('#ent');
+let modo=modo0;
+function tela(){const c=modo==='criar',r=modo==='recuperar',b=modo0==='bloqueado';
+$('#tit').textContent=c?'Crie o administrador do painel':r?'Recuperar o acesso':'Entrar no painel';
+$('#sub').textContent=c?'Cada pessoa vai ter o próprio usuário e senha. Comece criando o administrador, que depois cadastra os outros. Senha com pelo menos 8 caracteres; uma frase longa é mais segura.':r?(b?'O arquivo de usuários desta instalação não foi encontrado. Digite a chave de recuperação e crie de novo o administrador.':'Digite a chave de recuperação, o usuário e uma senha nova.'):'Digite o seu usuário e a sua senha.';
+ent.textContent=c?'Criar administrador e entrar':r?'Redefinir a senha e entrar':'Entrar';
+$('#l2').hidden=!(c||r);$('#sen2').required=c||r;$('#lc').hidden=!r;$('#chv').required=r;
+$('#sen').autocomplete=(c||r)?'new-password':'current-password';$('#usu').autocomplete=c?'off':'username';
+$('#esq').hidden=c||r;if(b&&modo==='login'){modo='recuperar';tela();return}
+$('#ls').firstChild.textContent=(c||r)?'Senha nova':'Senha';if(c)$('#ls').firstChild.textContent='Senha'}
+tela();
+$('#goRec').onclick=()=>{modo='recuperar';erro('');tela()};
 const erro=t=>{$('#msg').textContent=t};
 $('#ver').onchange=e=>{$('#sen').type=$('#sen2').type=e.target.checked?'text':'password'};
 let tmr;
 function esperar(n){clearInterval(tmr);ent.disabled=true;const fim=Date.now()+n*1000;const f=()=>{const q=Math.ceil((fim-Date.now())/1000);if(q<=0){clearInterval(tmr);ent.disabled=false;erro('');return}erro('Muitas tentativas. Aguarde '+q+' s.')};f();tmr=setInterval(f,500)}
 $('#f').onsubmit=async e=>{e.preventDefault();const senha=$('#sen').value;
-if(modo==='criar'&&senha!==$('#sen2').value){erro('As duas senhas não são iguais.');return}
+if((modo==='criar'||modo==='recuperar')&&senha!==$('#sen2').value){erro('As duas senhas não são iguais.');return}
 ent.disabled=true;erro('');let espera=0;
-try{const r=await fetch(modo==='criar'?'/api/painel-criar':'/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({senha:senha,confirma:$('#sen2').value})});
-const j=await r.json();if(j.ok){location.reload();return}
+const url=modo==='criar'?'/api/painel-criar':modo==='recuperar'?'/api/recuperar':'/api/login';
+try{const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({usuario:$('#usu').value,senha:senha,confirma:$('#sen2').value,chave:$('#chv').value})});
+const j=await r.json();
+if(j.ok&&j.chave){$('#f').hidden=true;$('#esq').hidden=true;$('#tit').textContent='Guarde a chave de recuperação';$('#sub').textContent='';$('#chave').textContent=j.chave;$('#cv').hidden=false;return}
+if(j.ok){location.reload();return}
 erro(j.erro||'Não foi possível entrar.');espera=j.espera||0}
 catch(x){erro('A Sentinela não respondeu. Feche esta janela e abra pelo atalho.')}
 $('#sen').value='';$('#sen2').value='';if(espera)esperar(espera);else ent.disabled=false;$('#sen').focus()};
+$('#cvOk').onchange=e=>{$('#cvGo').disabled=!e.target.checked};$('#cvGo').onclick=()=>location.reload();
 const vivo=()=>fetch('/api/vivo').catch(()=>{});vivo();setInterval(vivo,30000);
+</script></body></html>
+"""
+
+ADMIN = r"""<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>Sentinela · Administração</title>
+<style>
+:root{--bg:#edf3f1;--panel:#fff;--soft:#f3f7f6;--ink:#0f2a2e;--mut:#5b7176;--line:#d6e2df;--ac:#10a07c;--bad:#d64545;--warn:#b57e00;--btn:#0d3740;--btnink:#fff;--sec:#e2ecea}
+@media(prefers-color-scheme:dark){:root{--bg:#0a181b;--panel:#10252a;--soft:#0d1f23;--ink:#e3efed;--mut:#8ca9a9;--line:#1e3a3f;--ac:#2fd3a7;--bad:#ff6b6b;--warn:#f0b72f;--btn:#2fd3a7;--btnink:#06221d;--sec:#193338}}
+*{box-sizing:border-box;margin:0}
+body{background:var(--bg);color:var(--ink);font:15px/1.5 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;padding:20px}
+.w{max-width:1000px;margin:0 auto;display:grid;gap:16px}
+header{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header h1{font-size:22px;flex:1}
+.mut{color:var(--mut);font-size:13.5px}
+section{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px;display:grid;gap:12px}
+h2{font-size:17px}
+table{width:100%;border-collapse:collapse;font-size:14px}th,td{text-align:left;padding:8px 6px;border-bottom:1px solid var(--line);vertical-align:middle}th{color:var(--mut);font-weight:600;font-size:12.5px}
+input,select{font:inherit;color:var(--ink);padding:9px 11px;border:1px solid var(--line);border-radius:9px;background:var(--soft)}
+input:focus-visible,select:focus-visible,button:focus-visible,a:focus-visible{outline:2px solid var(--ac);outline-offset:1px}
+button,a.b{font:inherit;font-weight:600;cursor:pointer;border:0;border-radius:9px;padding:8px 12px;background:var(--btn);color:var(--btnink);text-decoration:none;display:inline-block}
+button.s,a.b.s{background:var(--sec);color:var(--ink)}button.r{background:var(--bad);color:#fff}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.tag{font-size:12px;padding:2px 8px;border-radius:99px;background:var(--sec)}.tag.w2{background:var(--warn);color:#fff}
+#msg{min-height:1.4em;font-size:14px}#msg.e{color:var(--bad)}#msg.o{color:var(--ac)}
+#chaveBox{display:none;border:1px dashed var(--line);border-radius:10px;padding:12px;background:var(--soft)}
+#chaveBox b{font:600 18px Consolas,monospace;letter-spacing:1px;user-select:all;word-break:break-all}
+.cx{max-height:340px;overflow:auto}
+</style></head><body><div class="w">
+<header><h1>Administração da Sentinela</h1><span class="mut" id="eu"></span><a class="b s" href="/">Voltar ao painel</a></header>
+<section><h2>Confirme que é você</h2>
+<p class="mut">Toda alteração abaixo pede a sua senha de administrador, para que ninguém use uma janela deixada aberta para mexer nas contas.</p>
+<div class="row"><input id="adm" type="password" maxlength="128" autocomplete="current-password" placeholder="Sua senha" aria-label="Sua senha de administrador" style="min-width:260px"></div>
+<div id="msg" role="status" aria-live="polite"></div>
+<div id="chaveBox"><p class="mut" style="margin-bottom:6px">Nova chave de recuperação (aparece só agora; a anterior deixou de valer). Anote em papel e guarde em lugar seguro:</p><b id="chaveTxt"></b></div></section>
+<section><h2>Usuários</h2><div class="cx"><table><thead><tr><th>Usuário</th><th>Tipo</th><th>Último acesso</th><th>Situação</th><th>Ações</th></tr></thead><tbody id="us"></tbody></table></div>
+<h2 style="margin-top:6px">Novo usuário</h2>
+<div class="row"><input id="nNome" maxlength="32" placeholder="Usuário (ex.: nome.sobrenome)" aria-label="Novo usuário" autocomplete="off">
+<input id="nSen" type="text" maxlength="128" placeholder="Senha provisória" aria-label="Senha provisória" autocomplete="off">
+<select id="nPapel" aria-label="Tipo de conta"><option value="leitura">Só visualizar</option><option value="admin">Administrador</option></select>
+<button id="nGer" class="s" type="button">Gerar senha</button><button id="nCri" type="button">Criar usuário</button></div>
+<p class="mut">A pessoa precisa trocar a senha provisória no primeiro acesso. “Só visualizar” vê o painel, mas não muda nada. Só administradores abrem esta página.</p></section>
+<section><h2>Sessões abertas agora</h2><div class="cx"><table><thead><tr><th>Usuário</th><th>Tipo</th><th>Desde</th><th></th></tr></thead><tbody id="se"></tbody></table></div>
+<div id="bl"></div></section>
+<section><h2>Chave de recuperação</h2><p class="mut" id="rc"></p><div class="row"><button id="rcNova" class="s" type="button">Gerar nova chave</button></div></section>
+<section><h2>Registro de acessos e alterações</h2><div class="cx"><table><tbody id="au"></tbody></table></div></section>
+</div><script nonce="__NONCE__">
+let TK='__TOKEN__';const $=s=>document.querySelector(s);
+const el=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e};
+const msg=(t,ok)=>{const m=$('#msg');m.textContent=t;m.className=ok?'o':'e'};
+async function post(u,o){const r=await fetch(u,{method:'POST',headers:{'X-Token':TK,'Content-Type':'application/json'},body:JSON.stringify(o)});
+if(r.status===401){location.href='/';return {erro:'Sessão encerrada.'}}if(r.status===409){location.href='/';return {erro:'Sem permissão.'}}
+try{return await r.json()}catch(x){return {erro:'Resposta inválida.'}}}
+async function agir(u,o,ok){if(!$('#adm').value){msg('Digite a sua senha no campo acima.');$('#adm').focus();return null}
+const r=await post(u,{...o,senha_admin:$('#adm').value});if(r.ok){msg(ok||'Feito.',1);await carregar()}else msg(r.erro||'Não foi possível.');return r}
+function gerar(){const a='abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';const b=new Uint32Array(14);crypto.getRandomValues(b);let t='';for(const x of b)t+=a[x%a.length];return t.slice(0,4)+'-'+t.slice(4,9)+'-'+t.slice(9)+'7'}
+$('#nGer').onclick=()=>{$('#nSen').value=gerar()};
+$('#nCri').onclick=async()=>{const r=await agir('/api/usuario-criar',{nome:$('#nNome').value,senha:$('#nSen').value,papel:$('#nPapel').value},'Usuário criado. Passe o usuário e a senha provisória a ele, pessoalmente.');if(r&&r.ok){$('#nNome').value='';$('#nSen').value=''}};
+$('#rcNova').onclick=async()=>{const r=await agir('/api/recuperacao-nova',{},'Nova chave gerada.');if(r&&r.chave){$('#chaveTxt').textContent=r.chave;$('#chaveBox').style.display='block'}};
+function btn(t,c,f){const b=el('button',c,t);b.type='button';b.onclick=f;return b}
+function pintar(D){
+$('#rc').textContent=D.recup?'Existe uma chave de recuperação. Gerar outra invalida a atual.':'Ainda não existe chave de recuperação. Gere uma e guarde em lugar seguro.';
+const us=$('#us');us.replaceChildren();
+for(const u of D.usuarios){const tr=el('tr');tr.append(el('td','',u.nome),el('td','',u.papel_nome),el('td','',u.ultimo||'nunca entrou'));
+const st=el('td');if(u.trocar)st.append(el('span','tag w2','senha provisória'));else st.append(el('span','tag','ativo'));tr.append(st);
+const ac=el('td');const row=el('div','row');
+const sel=el('select');for(const k in D.papeis){const o=el('option','',D.papeis[k]);o.value=k;if(k===u.papel)o.selected=true;sel.append(o)}
+sel.setAttribute('aria-label','Tipo de '+u.nome);sel.onchange=()=>agir('/api/usuario-papel',{nome:u.nome,papel:sel.value},'Tipo alterado.').then(r=>{if(!r||!r.ok)carregar()});
+row.append(sel,btn('Redefinir senha','s',()=>{const nv=gerar();$('#nSen').value=nv;agir('/api/usuario-senha',{nome:u.nome,senha:nv},'Senha redefinida para: '+nv+'  (passe a ele; precisará trocá-la ao entrar).')}),btn('Remover','r',()=>{if(confirm('Remover o usuário '+u.nome+'?'))agir('/api/usuario-remover',{nome:u.nome},'Usuário removido.')}));
+ac.append(row);tr.append(ac);us.append(tr)}
+const se=$('#se');se.replaceChildren();
+for(const x of D.sessoes){const tr=el('tr');tr.append(el('td','',x.usuario),el('td','',x.papel),el('td','',x.desde));const t=el('td');
+if(x.usuario.toLowerCase()!==EU.toLowerCase())t.append(btn('Encerrar','s',()=>agir('/api/sessoes-encerrar',{nome:x.usuario},'Sessões encerradas.')));else t.append(el('span','mut','você'));tr.append(t);se.append(tr)}
+const bl=$('#bl');bl.replaceChildren();
+for(const b of D.bloqueios){const r=el('div','row');r.append(el('span','tag w2','bloqueado'),el('span','',b.nome+': '+b.falhas+' erros seguidos, espera de '+b.seg+' s'),btn('Liberar','s',()=>agir('/api/bloqueio-liberar',{nome:b.nome},'Bloqueio liberado.')));bl.append(r)}
+const au=$('#au');au.replaceChildren();
+for(const e of D.auditoria){const tr=el('tr');tr.append(el('td','mut',e.quando),el('td','',e.texto));au.append(tr)}
+if(!D.auditoria.length){const tr=el('tr');tr.append(el('td','mut','Nenhum registro ainda.'));au.append(tr)}}
+let EU='';
+async function carregar(){const r=await fetch('/api/admin');if(r.status===401||r.status===403){location.href='/';return}pintar(await r.json())}
+fetch('/api/estado').then(r=>r.json()).then(j=>{if(j.token)TK=j.token;EU=j.eu?j.eu.usuario:'';$('#eu').textContent='Entrou como '+EU;return carregar()}).catch(()=>location.href='/');
+setInterval(()=>{if(!document.hidden)carregar().catch(()=>{})},15000);
+fetch('/api/vivo').catch(()=>{});setInterval(()=>fetch('/api/vivo').catch(()=>{}),30000);
 </script></body></html>
 """
 
@@ -4592,7 +5302,7 @@ ol{padding-left:20px;margin:12px 0;max-width:64ch;color:var(--mut)}
 <button data-a="config"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg><span>Configurações</span></button>
 </nav>
 <div class="foot"><div class="mut" id="redeNome" style="color:#d6e8e5;font-size:12.5px"></div><div class="pill"><i id="pillDot"></i><span id="pillT">Medindo…</span></div>
-<div class="seg" role="group" aria-label="Aparência"><button data-t="auto" aria-pressed="true">Auto</button><button data-t="claro" aria-pressed="false">Claro</button><button data-t="escuro" aria-pressed="false">Escuro</button></div></div><button class="btn sec" id="btnBloq" type="button" style="margin-top:10px;width:100%">Bloquear painel</button></aside>
+<div class="seg" role="group" aria-label="Aparência"><button data-t="auto" aria-pressed="true">Auto</button><button data-t="claro" aria-pressed="false">Claro</button><button data-t="escuro" aria-pressed="false">Escuro</button></div></div><div class="mut" id="quem" style="margin-top:10px;font-size:13px"></div><a class="btn sec" id="lnkAdm" href="/admin" hidden style="margin-top:6px;width:100%;text-align:center;text-decoration:none;display:block">Administração</a><button class="btn sec" id="btnBloq" type="button" style="margin-top:6px;width:100%">Sair</button></aside>
 <main>
 <div class="aviso" id="redeAv" hidden><span id="redeAvT"></span> <button class="btn" id="redeAutBtn" style="margin-left:10px">Esta rede é minha: procurar aparelhos</button></div>
 <section id="geral"><div class="aviso" id="upd" hidden><span id="updT"></span> <button class="btn" id="updBtn" style="margin-left:10px">Atualizar agora</button></div><div class="hero"><h1><span class="lvl" id="lvl"></span><span id="ver">Medindo a conexão…</span></h1><p class="sub" id="sub"></p>
@@ -4652,10 +5362,14 @@ ol{padding-left:20px;margin:12px 0;max-width:64ch;color:var(--mut)}
 <li>Guarda o token do Telegram criptografado com a sua conta do Windows.</li>
 <li>Só varre redes privadas e nunca testa senhas.</li>
 <li>Confere ao abrir se os próprios arquivos continuam os do instalador.</li>
-<li>Conta e registra as tentativas suspeitas de acesso.</li></ul></div></section>
+<li>Conta e registra as tentativas suspeitas de acesso.</li>
+<li>Limita as conexões ao mesmo tempo e lembra o bloqueio de senha mesmo se a Sentinela for reiniciada.</li></ul>
+<div class="n" style="margin-top:14px">Conferência ao vivo</div><div id="prLista" style="display:grid;gap:10px;margin-top:8px"></div></div></section>
 <section id="otimizacao" hidden><h2 style="margin-top:0">Otimização da rede</h2>
 <div class="card" id="rpCard" style="margin-bottom:16px"><div class="n">Atalho de reparo</div><div class="mut" style="max-width:72ch;margin-top:4px">Para quando a internet “trava” só neste computador. O reparo rápido limpa o cache de nomes (DNS). O reparo completo também limpa a lista de endereços da rede e renova o IP do computador: pede permissão de administrador ao Windows e a conexão pode cair por alguns segundos. Nada é apagado nem desinstalado.</div>
-<div class="acts" style="margin-top:12px"><button class="btn" id="rpBtn" type="button">Reparo rápido</button><button class="btn sec" id="rpBtn2" type="button">Reparo completo (administrador)</button></div>
+<div class="acts" style="margin-top:12px"><button class="btn" id="rpBtn" type="button">Reparo rápido</button><button class="btn sec" id="rpBtn2" type="button">Reparo completo (administrador)</button><button class="btn sec" id="rpBtn3" type="button">Reiniciar a conexão de rede</button></div>
+<div id="rpConf" hidden style="margin-top:10px;padding:10px 12px;border:1px solid var(--warn);border-radius:10px"><div>A internet vai cair por uns 10 a 40 segundos neste computador e o Windows vai pedir sua permissão. Continuar?</div><div class="acts" style="margin-top:8px"><button class="btn" id="rpSim" type="button">Sim, reiniciar</button><button class="btn sec" id="rpNao" type="button">Cancelar</button></div></div>
+<details style="margin-top:10px"><summary>Como reiniciar o roteador</summary><ol class="mut" style="margin:8px 0 0 18px;max-width:72ch"><li>Desligue o roteador da tomada (ou do botão de energia).</li><li>Espere 30 segundos.</li><li>Ligue de novo e aguarde de 1 a 3 minutos até as luzes se firmarem.</li><li>A Sentinela registra a queda e mostra quando a internet voltou, na aba Visão geral.</li></ol><div class="mut" style="margin-top:6px">A Sentinela não consegue reiniciar o roteador sozinha: isso exigiria guardar a senha do painel dele, o que seria um risco.</div></details>
 <div id="rpRes" style="margin-top:10px"></div></div>
 <div id="otRec" style="display:grid;gap:10px"></div>
 <div class="grid" style="margin-top:16px"><div class="card"><div class="n">Chamadas de vídeo e jogos</div><div class="v" id="otQ">-</div><div class="mut" id="otQt"></div></div>
@@ -4733,9 +5447,9 @@ ol{padding-left:20px;margin:12px 0;max-width:64ch;color:var(--mut)}
 <div class="row"><button class="btn" id="btnSalvar">Salvar</button><button class="btn sec" id="btnTeste">Enviar teste</button><button class="btn sec" id="btnRemover">Desligar alertas</button></div>
 <div class="mut">O token fica guardado só neste computador, criptografado com a sua conta do Windows, e nunca é mostrado de volta na tela.</div></div></section>
 <section id="config" hidden><h2 style="margin-top:0">Configurações</h2>
-<h3>Senha do painel</h3><div class="f"><div class="mut" style="max-width:64ch">O painel pede essa senha sempre que é aberto. Ele só bloqueia quando você clica em Bloquear (ou fecha a Sentinela), e a senha do Wi-Fi só aparece se você digitar essa senha de novo.</div>
+<h3>Minha conta</h3><div class="f"><div class="mut" style="max-width:64ch">Você entrou com o seu usuário e senha. Trocar a senha encerra as suas outras sessões. A senha do Wi-Fi só aparece se você digitar a sua senha de novo. Quem administra contas usa a página Administração.</div>
 <input id="spAtual" type="password" autocomplete="current-password" maxlength="128" placeholder="Senha atual" aria-label="Senha atual"><input id="spNova" type="password" autocomplete="new-password" maxlength="128" placeholder="Senha nova (mínimo 8 caracteres)" aria-label="Senha nova"><input id="spConf" type="password" autocomplete="new-password" maxlength="128" placeholder="Repita a senha nova" aria-label="Repita a senha nova">
-<div class="row"><button class="btn" id="spTrocar" type="button">Trocar senha</button><button class="btn sec" id="spBloq" type="button">Bloquear agora</button></div></div>
+<div class="row"><button class="btn" id="spTrocar" type="button">Trocar senha</button><button class="btn sec" id="spBloq" type="button">Sair agora</button></div></div>
 <h3>Medição</h3><div class="f"><label>Medir a conexão a cada <input class="num" type="number" id="aPing" min="2" max="30"> segundos</label>
 <label>Procurar aparelhos a cada <input class="num" type="number" id="aScan" min="30" max="600"> segundos</label>
 <label>Considerar a latência alta acima de <input class="num" type="number" id="aLat" min="50" max="1000"> ms</label></div>
@@ -4765,6 +5479,7 @@ const el=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x!==u
 let TK='__TOKEN__';
 const post=async(u,o,tent)=>{const r=await fetch(u,{method:'POST',headers:{'X-Token':TK,'Content-Type':'application/json'},body:JSON.stringify(o||{})});
 if(r.status===401){location.reload();return {erro:'Sessão encerrada.'}}
+if(r.status===409){let j={};try{j=await r.json()}catch(x){}if(j.erro==='trocar_senha'){mostrarTroca();return {erro:'Troque a senha provisória primeiro.'}}return {erro:'Sua conta é só para visualizar: peça a um administrador.'}}
 if(r.status===403&&!tent){try{const e=await fetch('/api/estado');if(e.status===401){location.reload();return {erro:'Sessão encerrada.'}}if(e.ok){const j=await e.json();if(j.token){TK=j.token;return post(u,o,1)}}}catch(x){}
 return {erro:'A Sentinela foi reiniciada. Feche esta janela e abra pelo atalho.'}}
 return r.json()};
@@ -4881,9 +5596,10 @@ function dadosUso(){const d=D.manut.dados;$('#duH').textContent=fmtB(d.hoje[0])+
 const G=$('#duGraf');G.textContent='';const mx=Math.max(1,...d.dias.map(x=>x.baixou));const w=el('div');w.style.cssText='display:flex;align-items:flex-end;gap:5px;height:90px';
 d.dias.forEach(x=>{const b=el('div');b.style.cssText='flex:1;border-radius:3px 3px 0 0;background:'+css('--info')+';height:'+Math.max(3,Math.round(86*x.baixou/mx))+'px';b.title=x.dia.slice(5)+': '+fmtB(x.baixou)+' baixados, '+fmtB(x.enviou)+' enviados';w.append(b)});G.append(w);
 const e=el('div','axis');[d.dias[0],d.dias[6],d.dias[13]].forEach(x=>e.append(el('span','',x.dia.slice(8)+'/'+x.dia.slice(5,7))));G.append(e);$('#duTxt').textContent='Últimos 14 dias (barras = baixado por dia).'}
+function spark(h){const n=h.filter(x=>x!=null);if(n.length<3)return null;const w=160,ht=28,mx=Math.max(...n,1),s=document.createElementNS('http://www.w3.org/2000/svg','svg');s.setAttribute('viewBox','0 0 '+w+' '+ht);s.setAttribute('width',w);s.setAttribute('height',ht);s.setAttribute('role','img');s.setAttribute('aria-label','Tempo de resposta das últimas medições, de '+Math.min(...n)+' a '+Math.max(...n)+' ms');const pl=document.createElementNS('http://www.w3.org/2000/svg','polyline');pl.setAttribute('fill','none');pl.setAttribute('stroke',css('--ac'));pl.setAttribute('stroke-width','1.8');pl.setAttribute('points',h.map((x,i)=>x==null?null:(i*w/Math.max(1,h.length-1)).toFixed(1)+','+(ht-2-(x/mx)*(ht-4)).toFixed(1)).filter(Boolean).join(' '));s.append(pl);s.style.alignSelf='flex-start';return s}
 let rcMsg='',verMais=false,modoAp='lista';try{modoAp=localStorage.getItem('ap_modo')==='cartoes'?'cartoes':'lista'}catch(e){}
 function aparelhos(){const i=D.info,ds=Object.entries(D.disp),nov=ds.filter(([k,v])=>v.novo).length,av=$('#aviso');av.hidden=!nov;av.textContent=nov?(nov===1?'Um aparelho novo entrou na sua rede. Se não for seu, troque a senha do Wi-Fi.':nov+' aparelhos novos entraram na sua rede. Se algum não for seu, troque a senha do Wi-Fi.'):'';
-$('#dinfo').textContent=ds.filter(([k,v])=>v.online).length+' online agora'+((n=>n?' · '+n+' para confirmar o tipo':'')(ds.filter(([k,v])=>!v.meu&&k!=='este-pc'&&!v.tipo_manual&&v.tipo_conf==='baixa').length))+(i.escaneando?' · procurando…':i.scan?' · última busca '+i.scan.slice(11,16):'')+(i.rede?'':' · busca desativada (rede não privada)');
+$('#dinfo').textContent=ds.filter(([k,v])=>v.online).length+' online agora'+((n=>n?' · '+n+' para confirmar o tipo':'')(ds.filter(([k,v])=>!v.meu&&k!=='este-pc'&&!v.tipo_manual&&v.tipo_conf==='baixa').length))+((n=>n?' · '+n+' com problema (instável ou lento)':'')(ds.filter(([k,v])=>v.online&&v.sit&&(v.sit[2]==='instavel'||v.sit[2]==='lento')).length))+(i.escaneando?' · procurando…':i.scan?' · última busca '+i.scan.slice(11,16):'')+(i.rede?'':' · busca desativada (rede não privada)');
 const busca=$('#dBusca').value.trim().toLowerCase(),fil=$('#dFiltro').value;
 const L=$('#lista');L.textContent='';L.className=modoAp==='lista'?'grid lm':'grid';$('#vmLista').setAttribute('aria-pressed',String(modoAp==='lista'));$('#vmCards').setAttribute('aria-pressed',String(modoAp!=='lista'));if(!ds.length)L.append(el('div','vazio',D.rede.varrer?'Procurando aparelhos… leva cerca de 20 segundos.':'A busca de aparelhos está desligada nesta rede. Autorize pelo aviso no topo se a rede for sua.'));
 const vis=ds.filter(([m,v])=>{if(fil==='online'&&!v.online)return false;if(fil==='novo'&&!v.novo)return false;if(!busca)return true;
@@ -4896,12 +5612,13 @@ inp.onblur=async()=>{editando=false;await post('/api/nome',{mac,nome:inp.value})
 const tg=el('div','tags'),tt=el('span','tag'+(v.meu?' me':''),v.meu?'Este computador':nomeTipo(v,i));if(v.tipo_motivo)tt.title='Como descobri: '+v.tipo_motivo;tg.append(tt);
 const fab=v.fab||v.upnp_fab;if(fab)tg.append(el('span','tag',fab));
 if(v.macs_antigos&&v.macs_antigos.length){const r=el('span','tag','Reconhecido');r.title='Este aparelho usa endereço Wi-Fi privado e trocou de endereço. Reconheci pelo nome de rede e mantive o histórico.';tg.append(r)}
+const sit=v.sit||['info','',''];if(sit[2]==='instavel'||sit[2]==='lento'){const q0=el('span','tag',sit[2]==='instavel'?'Instável':'Lento');q0.style.cssText='background:#ffe0d6;color:#8a2b0f';q0.title=sit[1];tg.append(q0)}
 const dub=!v.meu&&mac!=='este-pc'&&!v.tipo_manual&&v.tipo_conf==='baixa';if(dub){const q=el('span','tag','Confirme o tipo');q.style.cssText='background:#fff3d6;color:#7a4b00';q.title='Não tenho certeza do que é este aparelho ('+(v.tipo_motivo||'sem dados')+'). Escolha o tipo na lista abaixo.';tg.append(q)}if(v.modelo)tg.append(el('span','tag',v.modelo));
 if(privado(mac)){const p=el('span','tag','Endereço privado');p.title='Este aparelho usa um endereço Wi-Fi privado, que pode mudar. Por isso ele pode aparecer como novo mais de uma vez, e o fabricante não dá para saber.';tg.append(p)}
 c.append(tg);
 const ch=el('div','chip'),dt=el('i');dt.style.background=v.online?css('--ac'):css('--mut');ch.append(dt,el('span','',v.online?'Online':'Offline'));
 c.append(el('div','mut',v.ip+(mac==='este-pc'?'':' · '+mac)),ch);
-const det=el('div','det'),nomes=[...new Set([v.host,v.nb,v.mdns,v.upnp_nome].filter(Boolean))];det.append(el('div','mut','Certeza da identificação: '+({alta:'alta',media:'média',baixa:'baixa'})[v.tipo_conf||'baixa']+(v.tipo_motivo?' ('+v.tipo_motivo+')':'')));if(nomes.length)det.append(el('div','mut','Nome na rede: '+nomes.join(' · ')));
+const det=el('div','det'),nomes=[...new Set([v.host,v.nb,v.mdns,v.upnp_nome].filter(Boolean))];if(sit[1])det.append(el('div','mut','O que está acontecendo: '+sit[1]));const sp=spark(v.lat_hist||[]);if(sp)det.append(sp);if(!v.meu)det.append(el('div','mut','Certeza da identificação: '+({alta:'alta',media:'média',baixa:'baixa'})[v.tipo_conf||'baixa']+(v.tipo_motivo?' ('+v.tipo_motivo+')':'')));if(nomes.length)det.append(el('div','mut','Nome na rede: '+nomes.join(' · ')));
 if(v.web)det.append(el('div','mut','Página web do aparelho: '+v.web));
 if(v.portas&&v.portas.length){const pt=el('div','tags');v.portas.forEach(p=>pt.append(el('span','tag'+([23,21,5900,5555].includes(p)?' risco':''),((D.portas||{})[p]||'Porta')+' '+p)));det.append(pt)}
 det.append(el('div','mut','Primeira vez: '+v.primeira.slice(5,16)));
@@ -4939,7 +5656,7 @@ function seguranca(){const s=D.seguranca,n=s.nota,run=rodando('seguranca');botao
 const cor=n==null?css('--mut'):n>=85?css('--ac'):n>=60?css('--warn'):css('--bad');$('#sgNota').textContent=n==null?'-':n;$('#sgNota').style.color=cor;
 $('#sgTxt').textContent=n==null?(run?'Verificando…':'Ainda não verificado'):n>=85?'Rede bem protegida':n>=60?'Há pontos de atenção':'Precisa de atenção';
 $('#sgBar').style.width=(n||0)+'%';$('#sgBar').style.background=cor;$('#sgQuando').textContent=s.quando?'Última verificação: '+s.quando.slice(5,16):'';
-const L=$('#sgLista');L.textContent='';[...s.itens].sort((a,b)=>ORD[a.nivel]-ORD[b.nivel]).forEach(it=>L.append(cartao(it)))}
+const L=$('#sgLista');L.textContent='';[...s.itens].sort((a,b)=>ORD[a.nivel]-ORD[b.nivel]).forEach(it=>L.append(cartao(it)));const PL=$('#prLista');PL.textContent='';(D.protecao||[]).forEach(it=>PL.append(cartao(it)))}
 function otCanal(o){const b=$('#otCanal');b.textContent='';const c=o.canais;
 if(!c){b.append(el('div','mut',rodando('canais')?'Analisando as redes vizinhas…':'Ainda não analisado (só funciona com Wi-Fi no Windows).'));return}
 if(c.erro){b.append(el('div','mut',c.erro));return}
@@ -5046,6 +5763,7 @@ aviso(r.ok?'Configurações salvas.':(r.erro||'Confira os valores e tente de nov
 $('#btnSalvar').onclick=async()=>{const r=await post('/api/config',{token:$('#tok').value,chat:$('#chat').value});aviso(r.ok?'Salvo. Clique em Enviar teste.':(r.erro||'Não foi possível salvar.'));if(r.ok){$('#tok').value='';ciclo()}};
 $('#btnTeste').onclick=async()=>{aviso('Enviando…');const r=await post('/api/telegram-teste');aviso(r.ok?'Mensagem enviada. Confira o Telegram.':'Não consegui enviar. Confira o token e o chat id, e se você mandou uma mensagem para o seu bot.')};
 $('#rvAgora').onclick=()=>post('/api/rot-verificar').then(()=>{aviso('Verificando o roteador…');setTimeout(ciclo,600);setTimeout(ciclo,4000)});$('#rvAceitar').onclick=()=>post('/api/rot-aceitar').then(r=>{aviso(r.erro||'Pronto: este estado agora é o normal.');ciclo()});
+$('#rpBtn3').onclick=()=>{$('#rpConf').hidden=false};$('#rpNao').onclick=()=>{$('#rpConf').hidden=true};$('#rpSim').onclick=()=>{$('#rpConf').hidden=true;post('/api/reiniciar-rede').then(r=>{aviso(r.ok?'Reiniciando… o Windows vai pedir sua permissão.':(r.erro||'Já está em andamento.'));setTimeout(ciclo,600)})};
 $('#rpBtn').onclick=()=>post('/api/reparo',{completo:false}).then(()=>{aviso('Reparando…');setTimeout(ciclo,600)});$('#rpBtn2').onclick=()=>post('/api/reparo',{completo:true}).then(()=>{aviso('O Windows vai pedir sua permissão.');setTimeout(ciclo,600)});
 $('#emTipo').onchange=()=>{const v=$('#emTipo').value;if(v!=='')$('#emPorta').value=v==='0'?'':v};
 $('#emAdd').onclick=()=>{const n=$('#emNome').value.trim(),h=$('#emHost').value.trim(),p=+$('#emPorta').value||0;if(!n||!h){emMsg('Preencha o nome e o endereço.');return}if(emEdit.length>=30){emMsg('Limite de 30 serviços.');return}
@@ -5054,10 +5772,19 @@ $('#emSalvar').onclick=async()=>{const r=await post('/api/servicos-salvar',{iten
 $('#emCopiar').onclick=()=>navigator.clipboard.writeText(emResumoTxt()).then(()=>aviso('Resumo copiado.'),()=>aviso('Não consegui copiar.'));
 $('#hMais').onclick=()=>{hMax+=20;historiaUI()};$('#hFiltro').onchange=()=>{hMax=8;historiaUI()};$('#hReg').onclick=()=>$('nav button[data-a=registro]').click();
 $('#btnRemover').onclick=async()=>{await post('/api/telegram-remover');aviso('Alertas desligados.');ciclo()};
+function quem(){const e=D.eu;if(!e)return;$('#quem').textContent='Entrou como '+e.usuario+' · '+e.papel_nome;$('#lnkAdm').hidden=e.papel!=='admin';
+document.body.classList.toggle('leitura',e.papel!=='admin');if(e.trocar)mostrarTroca()}
+function mostrarTroca(){if($('#troca'))return;const o=el('div');o.id='troca';o.setAttribute('role','dialog');o.setAttribute('aria-modal','true');o.style.cssText='position:fixed;inset:0;z-index:99;background:rgba(0,0,0,.6);display:grid;place-items:center;padding:16px';
+const c=el('div','card');c.style.cssText='max-width:420px;width:100%;display:grid;gap:10px';c.append(el('h3','','Troque a sua senha'),el('div','mut','A senha que você recebeu é provisória. Escolha uma senha só sua (mínimo 8 caracteres).'));
+const mk=(ph,ac)=>{const i=document.createElement('input');i.type='password';i.maxLength=128;i.placeholder=ph;i.autocomplete=ac;i.setAttribute('aria-label',ph);return i};
+const a=mk('Senha provisória','current-password'),n=mk('Senha nova','new-password'),f=mk('Repita a senha nova','new-password'),m=el('div','mut');m.setAttribute('role','alert');
+const b=el('button','btn','Trocar senha');b.type='button';b.onclick=async()=>{const r=await post('/api/painel-trocar',{atual:a.value,nova:n.value,confirma:f.value});if(r.ok){o.remove();location.reload()}else m.textContent=r.erro||'Não consegui trocar.'};
+const s2=el('button','btn sec','Sair');s2.type='button';s2.onclick=()=>post('/api/sair').then(()=>location.reload(),()=>location.reload());
+c.append(a,n,f,m,b,s2);o.append(c);document.body.append(o);a.focus()}
 const bloquear=()=>post('/api/sair').then(()=>location.reload(),()=>location.reload());
 $('#btnBloq').onclick=$('#spBloq').onclick=bloquear;
 $('#spTrocar').onclick=async()=>{const r=await post('/api/painel-trocar',{atual:$('#spAtual').value,nova:$('#spNova').value,confirma:$('#spConf').value});
-if(r.ok){['#spAtual','#spNova','#spConf'].forEach(i=>$(i).value='');aviso('Senha trocada. Outras janelas foram bloqueadas.')}else aviso(r.erro||'Não consegui trocar a senha.')};
+if(r.ok){['#spAtual','#spNova','#spConf'].forEach(i=>$(i).value='');aviso('Senha trocada. Suas outras sessões foram encerradas.');ciclo()}else aviso(r.erro||'Não consegui trocar a senha.')};
 
 let limpar=0;$('#btnLimpar').onclick=async()=>{const b=$('#btnLimpar');if(!limpar){limpar=setTimeout(()=>{limpar=0;b.textContent='Apagar histórico e registro'},4000);b.textContent='Clique de novo para confirmar';return}
 clearTimeout(limpar);limpar=0;b.textContent='Apagar histórico e registro';await post('/api/limpar');aviso('Histórico e registro apagados.');ciclo()};
@@ -5087,8 +5814,8 @@ $('#rvAceitar').hidden=!alt.length;
 $('#rvTxt').textContent=!V.base?'Ainda não gravei o estado normal do roteador. Clique em Verificar agora (leva alguns segundos).':alt.length?('Atenção: '+alt.length+' mudança(s) no roteador desde o estado normal.'):'Nenhuma mudança: o roteador está como foi gravado.';
 alt.forEach(a=>{const r=el('div','hi '+a.nivel);r.append(el('i'));r.append(el('div','t',a.titulo));r.append(el('div','w',a.detalhe));L.append(r)});
 $('#rvQuando').textContent=V.quando?'Última verificação: '+V.quando.slice(5,16)+' (a Sentinela confere sozinha a cada 30 minutos).':'';}
-function reparoUI(){const R=D.reparo||{},c=$('#rpRes');botao($('#rpBtn'),'reparo','Reparo rápido','Reparando…');$('#rpBtn2').disabled=rodando('reparo');c.textContent='';if(!R.quando)return;
-c.append(el('div','mut','Último reparo: '+R.quando.slice(5,16)+(R.completo?' (completo)':' (rápido)')));
+function reparoUI(){const R=D.reparo||{},c=$('#rpRes');botao($('#rpBtn'),'reparo','Reparo rápido','Reparando…');$('#rpBtn2').disabled=$('#rpBtn3').disabled=rodando('reparo');c.textContent='';if(!R.quando)return;
+c.append(el('div','mut','Último reparo: '+R.quando.slice(5,16)+(R.reinicio?' (reinício da conexão)':R.completo?' (completo)':' (rápido)')));
 (R.passos||[]).forEach(p=>c.append(el('div','',(p.ok?'✔ ':p.ignorado?'– ':'✖ ')+p.nome+(p.obs?' ('+p.obs+')':''))));
 if(R.antes&&R.depois){const t=e=>'roteador '+(e.roteador==null?'sem resposta':e.roteador+' ms')+' · internet '+(e.internet==null?'sem resposta':e.internet+' ms')+' · nomes '+(e.dns?'ok':'falhando');c.append(el('div','mut','Antes: '+t(R.antes)));c.append(el('div','mut','Depois: '+t(R.depois)))}
 c.append(el('div','',R.texto||''))}
@@ -5109,7 +5836,7 @@ it.slice(0,hMax).forEach(i=>{const r=el('div','hi '+i.nivel);r.append(el('i'));c
 if(!it.length)L.append(el('div','mut','Nada para mostrar ainda. Quedas, lentidão e outros fatos aparecem aqui, com a causa provável.'));
 $('#hRes').textContent=it.length>hMax?'Mostrando '+hMax+' de '+it.length:'';$('#hMais').hidden=it.length<=hMax}
 function render(){if(!D)return;cabecalho();badgeEmp();if(aba==='geral'){geral();historiaUI();cartaoEmpresa()}else if(aba==='empresa')empresa();else if(aba==='diag')diagnostico();else if(aba==='aparelhos'){if(!editando)aparelhos()}else if(aba==='seguranca')seguranca();else if(aba==='otimizacao'){otimizacao();pcInicio();reparoUI()}else if(aba==='limpeza'){limpeza();lixo()}else if(aba==='roteador'){roteador();vigiaUI()}else if(aba==='historico'){historico();dadosUso()}else if(aba==='registro')registro()}
-let ultTxt='',ultRen=0,oc=0;async function ciclo(){try{const rs=await fetch('/api/estado');if(rs.status===401){location.reload();return}const tx=await rs.text();D=JSON.parse(tx);if(D.token)TK=D.token;LAT=D.ajustes.lat_alta;if(!temaOk){temaOk=true;tema=D.ajustes.tema||'auto';aplicarTema();ultTxt=tx;ultRen=Date.now()}else if(tx!==ultTxt||Date.now()-ultRen>10000){ultTxt=tx;ultRen=Date.now();render()}}catch(e){ultTxt='';$('#ver').textContent='Painel parado';$('#sub').textContent='Abra a Sentinela de novo pelo atalho.'}}
+let ultTxt='',ultRen=0,oc=0;async function ciclo(){try{const rs=await fetch('/api/estado');if(rs.status===401){location.reload();return}const tx=await rs.text();D=JSON.parse(tx);if(D.token)TK=D.token;quem();LAT=D.ajustes.lat_alta;if(!temaOk){temaOk=true;tema=D.ajustes.tema||'auto';aplicarTema();ultTxt=tx;ultRen=Date.now()}else if(tx!==ultTxt||Date.now()-ultRen>10000){ultTxt=tx;ultRen=Date.now();render()}}catch(e){ultTxt='';$('#ver').textContent='Painel parado';$('#sub').textContent='Abra a Sentinela de novo pelo atalho.'}}
 ciclo();setInterval(()=>{if(!document.hidden||++oc%5===0)ciclo()},2000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)ciclo()});addEventListener('resize',render);
 </script></body></html>
 """
@@ -5167,11 +5894,13 @@ def main():
         abrir(f"http://127.0.0.1:{ja[0]}/?k={ja[1]}")
         return
     cfg.update(ler_json(ARQ_CFG, {}))
-    if cfg.get("senha_marca") and not tem_senha():
-        cfg.pop("senha_marca", None)
-        salvar_json(ARQ_CFG, cfg)
-        log("seguranca", "A senha do painel foi redefinida (o arquivo senha.json não existia). Crie uma senha nova ao abrir.")
-        avisar("A senha do painel da Sentinela foi redefinida neste computador.", "seguranca")
+    if proteger_pasta_dados():
+        log("seguranca", "Pasta da Sentinela protegida: só o dono da conta, administradores do Windows e o Sistema têm acesso.")
+    migrar_senha_antiga()
+    carregar_bloqueio()
+    if cfg.get("usuarios_ok") and not tem_usuarios():
+        log("seguranca", "O arquivo de usuários não foi encontrado: o acesso ao painel ficou bloqueado até usar a chave de recuperação.")
+        avisar("O arquivo de usuários da Sentinela sumiu. O painel só abre com a chave de recuperação do administrador.", "seguranca")
     redes_conh.update(ler_json(ARQ_REDES, {}))
     eventos.extend(ler_json(ARQ_E, []))
     quedas.extend(ler_json(ARQ_Q, []))
@@ -5199,7 +5928,7 @@ def main():
     srv = None
     for porta in range(8080, 8095):
         try:
-            srv = ThreadingHTTPServer(("127.0.0.1", porta), H)
+            srv = Servidor(("127.0.0.1", porta), H)
             break
         except OSError:
             continue
