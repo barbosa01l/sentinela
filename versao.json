@@ -1,18 +1,18 @@
 {
-  "versao": "6.9",
-  "notas": "Relatorio para a operadora e comparacao entre operadoras.",
+  "versao": "7.2",
+  "notas": "Registro O que aconteceu com a causa de cada queda, sem bloqueio por tempo e correcoes.",
   "arquivos": [
     {
       "nome": "painel_rede.py",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/painel_rede.py",
-      "sha256": "dfbd611bfd9ee826bb5d2d269f91b815dbb46356c0edfe35032815378e01ec80",
-      "assinatura": "74b3d56806e6dd7b6c1e752d11582fc855889cf3454b9f32d77445b259a9952c62931e584187a0c193de94c5b6cd2140878b176fcce9e74e0a5472ea28d99a08"
+      "sha256": "8c84ef6c2ac8b79045a3f5ae30aeef92169dbb1e025fcfe1dca9c33cdb6555eb",
+      "assinatura": "d5db8c5c272c2bcdf68e1684322b5c7340fbe989452b267b0d38600d7916f7fec27b360548e3d5b8535c513f21b7edc5a268d915343117db260c281d3e63c00e"
     },
     {
       "nome": "fabricantes.bin",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/fabricantes.bin",
       "sha256": "acc8b9048c7ed14e4b44dee5fe1a704598c6b55607eda7ea8fead4ba3d363b9d",
-      "assinatura": "04ad64c131b89a6ad6d40cf9354459f3b2abf3466e6cc3a978c73413664850bbd2535f55059aa2c07142fcd499545026a17c172ea31b472492c8932135266d08"
+      "assinatura": "fcaca16c711ae27ce9a362990b339b799581bef06547317350099e9797f1850df73764db72cb482463e1b6990615a68a6bf773d2db228ca2ae0839367737510e"
     }
   ]
 }
