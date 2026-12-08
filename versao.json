@@ -1,18 +1,18 @@
 {
-  "versao": "7.2",
-  "notas": "Registro O que aconteceu com a causa de cada queda, sem bloqueio por tempo e correcoes.",
+  "versao": "7.3",
+  "notas": "Vigia do roteador, atalho de reparo e guia para bloquear aparelhos.",
   "arquivos": [
     {
       "nome": "painel_rede.py",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/painel_rede.py",
-      "sha256": "8c84ef6c2ac8b79045a3f5ae30aeef92169dbb1e025fcfe1dca9c33cdb6555eb",
-      "assinatura": "d5db8c5c272c2bcdf68e1684322b5c7340fbe989452b267b0d38600d7916f7fec27b360548e3d5b8535c513f21b7edc5a268d915343117db260c281d3e63c00e"
+      "sha256": "11d96a7a28a53d9eca913fa31a76d6e866ff48fb895dd16bf5f3b1e93d6df803",
+      "assinatura": "96dc635d0ed732f1e10e5ab136e780178d15a15da309061cc447234471ed9f9e55b67c84d7f86e5d871e69b44ce3fa9582a04fbb1adcf0f238c3bd81e3cdfc0c"
     },
     {
       "nome": "fabricantes.bin",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/fabricantes.bin",
       "sha256": "acc8b9048c7ed14e4b44dee5fe1a704598c6b55607eda7ea8fead4ba3d363b9d",
-      "assinatura": "fcaca16c711ae27ce9a362990b339b799581bef06547317350099e9797f1850df73764db72cb482463e1b6990615a68a6bf773d2db228ca2ae0839367737510e"
+      "assinatura": "1af7b322a177217c689c4b86c7be7a248d71faddd2f19c892210b2a2827446b093de1b33e442bbebab32e1b39200e46fa134daa97f10919c496b587d50335b04"
     }
   ]
 }

@@ -16,7 +16,7 @@ try:
 except ImportError:
     winsound = None
 
-VERSAO = "7.2"
+VERSAO = "7.3"
 NOME = "Sentinela"
 INTERVALO_PING = 3      # segundos entre medições
 INTERVALO_SCAN = 60     # segundos entre varreduras de aparelhos
@@ -796,6 +796,34 @@ def acao(caminho, d):
             pass
         log("sistema", f"Rede {nome} esquecida.")
         return {"ok": True}
+    if caminho == "/api/reparo":
+        return {"ok": em_fundo("reparo", reparar_conexao, bool(d.get("completo")))}
+    if caminho == "/api/rot-verificar":
+        return {"ok": em_fundo("rotvig", verificar_roteador)}
+    if caminho == "/api/rot-aceitar":
+        f_ = foto_roteador()
+        with lock:
+            r_ = redes_conh.get(perfil["id"])
+            if not f_ or r_ is None:
+                return {"erro": "Roteador não identificado."}
+            r_["rot_base"] = f_
+            salvar_json(ARQ_REDES, redes_conh)
+            rot_vig.update(alt=[], assin="", quando=agora(), rede=perfil["id"])
+        log("seguranca", "Estado atual do roteador aceito como normal.")
+        return {"ok": True}
+    if caminho == "/api/intruso":
+        mac = str(d["mac"])
+        if not MAC.match(mac) or mac == "este-pc":
+            return {"erro": "mac inválido"}
+        with lock:
+            if mac not in disp or disp[mac].get("meu"):
+                return {"erro": "aparelho não encontrado"}
+            disp[mac]["intruso"] = bool(d.get("marcado"))
+            disp[mac]["novo"] = False
+            nome_ = disp[mac].get("nome") or disp[mac].get("ip")
+            salvar_disp()
+        log("seguranca", f"{nome_} ({mac}) " + ("marcado como intruso: bloqueie no roteador. Aviso se voltar à rede." if d.get("marcado") else "não é mais vigiado como intruso."))
+        return {"ok": True}
     if caminho == "/api/wifi-senha":
         ok_, espera_ = conferir_senha(str(d.get("senha", "")))
         if not ok_:
@@ -1070,6 +1098,10 @@ def loop_scan():
                             winsound.Beep(1000, 400)
                 elif not ciclo1 and not disp[mac].get("online"):
                     log("aparelho", f"{disp[mac].get('nome') or ip} entrou na rede.")
+                if disp[mac].get("intruso") and (ciclo1 or not disp[mac].get("online")):
+                    aviso_i = f"O aparelho que você marcou como intruso ({ip}, {mac}) está conectado à rede. Bloqueie no roteador e troque a senha do Wi-Fi."
+                    log("seguranca", "ATENÇÃO: " + aviso_i)
+                    avisar("Atenção: " + aviso_i, "seguranca")
                 disp[mac]["ip"], disp[mac]["ultima"] = ip, agora()
             for mac, d in disp.items():
                 if mac == "este-pc":
@@ -2693,6 +2725,7 @@ def resumo_roteador():
     fab = gw.get("fab") or gw.get("upnp_fab") or ""
     return {"ip": info["gateway"], "fab": fab, "modelo": gw.get("modelo", ""), "web": gw.get("web", ""),
             "dica": dica_marca(" ".join([fab, gw.get("modelo", ""), gw.get("web", "")])), "itens": ROT_ITENS,
+            "vigia": {"base": (r.get("rot_base") or {}).get("quando"), "alt": list(rot_vig["alt"]) if rot_vig["rede"] == perfil["id"] else [], "quando": rot_vig["quando"], "rodando": "rotvig" in otim["rodando"]},
             "marcados": list(r.get("lista", [])), "senha_trocada": r.get("senha_trocada"), "wifi": dict(otim["wifi_det"])}
 
 
@@ -3299,6 +3332,216 @@ def montar_diag():
 
 
 
+
+# ---------- vigia do roteador ----------
+PORTAS_VIGIA = [21, 22, 23, 53, 80, 443, 2323, 5555, 7547, 8080, 8443]
+PORTAS_GRAVES = {21: "FTP (sem criptografia)", 23: "Telnet (sem criptografia)", 2323: "Telnet (sem criptografia)",
+                 5555: "ADB (controle remoto de aparelho)", 7547: "gerência remota (TR-069)"}
+DNS_CONHECIDOS = {x for v in DNS_PARES.values() for x in v}
+rot_vig = {"alt": [], "quando": None, "assin": "", "rede": None}
+
+
+def web_assinatura(ip):
+    """Servidor e título da página do roteador (sem enviar senha nenhuma). Só para endereços da rede local."""
+    try:
+        if not ipaddress.ip_address(ip).is_private:
+            return ""
+        try:
+            r = urllib.request.urlopen(urllib.request.Request(f"http://{ip}/", headers=UA), timeout=3)
+            cab, corpo = r.headers, r.read(4096)
+        except urllib.error.HTTPError as e:
+            cab, corpo = e.headers, e.read(4096)
+    except (OSError, ValueError):
+        return ""
+    t = re.search(r"<title[^>]*>(.*?)</title>", corpo.decode("utf-8", "ignore"), re.I | re.S)
+    return re.sub(r"[\x00-\x1f]", " ", f"{cab.get('Server', '')}|{t.group(1).strip() if t else ''}").strip("| ")[:100]
+
+
+def foto_roteador():
+    """Como o roteador está agora: endereço físico, DNS entregue, portas abertas e identificação da página."""
+    gw = info.get("gateway")
+    if not gw:
+        return None
+    f = {"quando": agora(), "gw_mac": next((m for i, m in list(arp_pares) if i == gw), None)}
+    a = adaptador_dns() if WIN else {}
+    if a.get("i"):
+        f["dns"], f["dns_fixo"] = sorted(a.get("d", [])), bool(a.get("est"))
+    if varrer_liberado():
+        def um(p):
+            try:
+                socket.create_connection((gw, p), timeout=0.7).close()
+                return p
+            except OSError:
+                return None
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            f["portas"] = sorted(p for p in ex.map(um, PORTAS_VIGIA) if p)
+        f["web"] = web_assinatura(gw)
+    return f
+
+
+def comparar_fotos(base, atual):
+    """Lista de mudanças entre o estado normal gravado e o de agora. Função pura."""
+    alt = []
+    if base.get("gw_mac") and atual.get("gw_mac") and base["gw_mac"] != atual["gw_mac"]:
+        alt.append({"nivel": "ruim", "titulo": "O endereço físico do roteador mudou",
+                    "detalhe": f"Era {base['gw_mac']} e agora é {atual['gw_mac']}. Pode ser troca de equipamento, ou outro aparelho se passando pelo roteador."})
+    if base.get("dns") is not None and atual.get("dns") is not None and not base.get("dns_fixo") and not atual.get("dns_fixo") and set(base["dns"]) != set(atual["dns"]):
+        novos = set(atual["dns"]) - set(base["dns"])
+        def priv(x):
+            try:
+                return ipaddress.ip_address(x).is_private
+            except ValueError:
+                return False
+        estranho = [x for x in novos if not priv(x) and x not in DNS_CONHECIDOS]
+        alt.append({"nivel": "ruim" if estranho else "aviso", "titulo": "O DNS que o roteador entrega mudou",
+                    "detalhe": f"Antes: {', '.join(base['dns']) or 'nenhum'}. Agora: {', '.join(atual['dns']) or 'nenhum'}. "
+                               + ("Golpistas trocam o DNS do roteador para levar você a sites falsos. Se não foi você, entre no roteador, volte o DNS para automático e troque a senha do painel."
+                                  if estranho else "Pode ser mudança do provedor ou do próprio roteador.")})
+    if base.get("portas") is not None and atual.get("portas") is not None:
+        for p in sorted(set(atual["portas"]) - set(base["portas"])):
+            graves = p in PORTAS_GRAVES
+            alt.append({"nivel": "ruim" if graves else "aviso", "titulo": f"Nova porta aberta no roteador: {p}",
+                        "detalhe": (PORTAS_GRAVES[p] + ". " if graves else "") + "Antes essa porta estava fechada. Se você não ativou nenhum recurso novo, desligue serviços remotos (Telnet, acesso pela internet, UPnP) no roteador."})
+    if base.get("web") and atual.get("web") and base["web"] != atual["web"]:
+        alt.append({"nivel": "aviso", "titulo": "A identificação da página do roteador mudou",
+                    "detalhe": f"Era “{base['web']}” e agora é “{atual['web']}”. Costuma ser atualização de firmware, mas também acontece se o roteador foi trocado."})
+    return alt
+
+
+def verificar_roteador():
+    f = foto_roteador()
+    if not f:
+        return
+    with lock:
+        r = redes_conh.get(perfil["id"])
+        if rot_vig["rede"] != perfil["id"]:
+            rot_vig.update(alt=[], assin="", rede=perfil["id"])
+        if r is None:
+            return
+        base = r.get("rot_base")
+        if not base:
+            r["rot_base"] = f
+            salvar_json(ARQ_REDES, redes_conh)
+            rot_vig.update(alt=[], quando=agora())
+            gravou = True
+        else:
+            gravou = False
+            for k in ("dns", "dns_fixo", "portas", "web", "gw_mac"):  # preenche o que não dava para ver na primeira vez
+                if base.get(k) is None and f.get(k) is not None:
+                    base[k] = f[k]
+            alt = comparar_fotos(base, f)
+            rot_vig.update(alt=alt, quando=agora())
+    if gravou:
+        log("seguranca", "Estado normal do roteador gravado (endereço físico, DNS e portas abertas). Aviso se algo mudar.")
+        return
+    assin = json.dumps(alt, sort_keys=True)
+    if not alt:
+        rot_vig["assin"] = ""
+    elif assin != rot_vig["assin"]:
+        rot_vig["assin"] = assin
+        grave = any(a["nivel"] == "ruim" for a in alt)
+        txt = "O roteador mudou: " + "; ".join(a["titulo"] for a in alt) + "."
+        log("seguranca", ("ATENÇÃO: " if grave else "") + txt)
+        avisar(("Atenção: " if grave else "") + txt, "seguranca")
+        notificar(NOME, txt)
+
+
+@resiliente
+def loop_rot_vigia():
+    time.sleep(90)
+    while True:
+        try:
+            verificar_roteador()
+        except Exception as e:
+            log("sistema", f"Vigia do roteador: {str(e)[:80]}")
+        time.sleep(1800)
+
+
+# ---------- atalho de reparo ----------
+ARQ_REP = os.path.join(BASE, "reparo.json")
+reparo = {"quando": None, "passos": [], "antes": None, "depois": None, "texto": "", "completo": False}
+NOMES_REP = {"dns": "Limpar o cache de nomes (DNS)", "arp": "Limpar a lista de endereços da rede (ARP)", "ip": "Renovar o endereço IP do computador"}
+
+
+def estado_conexao():
+    gw = info.get("gateway")
+    r = {"roteador": ping(gw) if gw else None, "internet": ping("1.1.1.1"), "dns": False}
+    ok = []
+
+    def f():
+        try:
+            socket.gethostbyname("www.google.com")
+            ok.append(1)
+        except OSError:
+            pass
+    th = threading.Thread(target=f, daemon=True)
+    th.start()
+    th.join(6)
+    r["dns"] = bool(ok)
+    return r
+
+
+def resumo_reparo(antes, depois, passos):
+    """Explica em português o que o reparo mudou. Função pura."""
+    def bem(e):
+        return bool(e and e.get("roteador") is not None and e.get("internet") is not None and e.get("dns"))
+    if bem(depois) and not bem(antes):
+        t = "A conexão voltou a funcionar."
+    elif bem(depois):
+        t = "A conexão estava normal e continua normal. Se o problema é lentidão, veja a aba Diagnóstico."
+    elif not depois or depois.get("roteador") is None:
+        t = "O computador continua sem falar com o roteador: confira o cabo ou o Wi-Fi e reinicie o roteador (tire da tomada por 30 segundos)."
+    elif depois.get("internet") is None:
+        t = "O computador fala com o roteador, mas a internet não responde: o problema está fora do PC (modem ou operadora). Reiniciar o modem pode ajudar; se repetir, gere o relatório para a operadora."
+    else:
+        t = "Os números de internet respondem, mas os nomes de sites não: é problema de DNS. Veja Otimização > DNS."
+    if any(not p.get("ok") and not p.get("ignorado") for p in passos):
+        t += " Alguns passos precisam de permissão de administrador: use o Reparo completo."
+    return t
+
+
+def passos_admin():
+    """Roda os passos que exigem administrador (o Windows pede confirmação). Devolve a lista de passos."""
+    try:
+        os.remove(ARQ_REP)
+    except OSError:
+        pass
+    arq = ARQ_REP.replace("'", "''")
+    cmd = ("$r=@();function P($n,$b){try{& $b|Out-Null;$script:r+=,@{n=$n;ok=$true}}catch{$script:r+=,@{n=$n;ok=$false}}};"
+           "P 'dns' {Clear-DnsClientCache};"
+           "P 'arp' {netsh interface ip delete arpcache|Out-Null;if($LASTEXITCODE -ne 0){throw 'x'}};"
+           "P 'ip' {ipconfig /release|Out-Null;Start-Sleep 2;ipconfig /renew|Out-Null;if($LASTEXITCODE -ne 0){Start-Sleep 3;ipconfig /renew|Out-Null;if($LASTEXITCODE -ne 0){throw 'x'}}};"
+           "ConvertTo-Json -InputObject @($r) -Compress|Set-Content -Path '" + arq + "' -Encoding UTF8")
+    b64 = base64.b64encode(cmd.encode("utf-16-le")).decode()
+    out = ps("try{$p=Start-Process -FilePath powershell -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','%s' -Verb RunAs -Wait -PassThru -WindowStyle Hidden;"
+             "'RC='+$p.ExitCode}catch{'CANCELADO'}" % b64, 120)
+    if "CANCELADO" in out or "RC=" not in out:
+        return [{"nome": "Reparo completo", "ok": False, "obs": "Você não autorizou o pedido do Windows."}]
+    res = ler_json(ARQ_REP, [])
+    passos = []
+    for x in res if isinstance(res, list) else []:
+        if isinstance(x, dict) and x.get("n") in NOMES_REP:
+            passos.append({"nome": NOMES_REP[x["n"]], "ok": bool(x.get("ok")), "ignorado": x["n"] == "ip" and not x.get("ok"),
+                           "obs": "" if x.get("ok") else ("sem DHCP (IP fixo) ou o roteador não respondeu" if x["n"] == "ip" else "o Windows recusou")})
+    return passos or [{"nome": "Reparo completo", "ok": False, "obs": "Sem resposta do Windows."}]
+
+
+def reparar_conexao(completo=False):
+    if not WIN:
+        reparo.update(quando=agora(), passos=[], antes=None, depois=None, completo=completo, texto="O reparo só funciona no Windows.")
+        return
+    antes = estado_conexao()
+    out = ps("try{Clear-DnsClientCache;'OK'}catch{'ERRO'}", 15)
+    passos = [{"nome": NOMES_REP["dns"], "ok": "OK" in out, "obs": "" if "OK" in out else "precisa de administrador"}]
+    if completo:
+        passos = passos_admin()
+    time.sleep(3 if completo else 1)
+    depois = estado_conexao()
+    txt = resumo_reparo(antes, depois, passos)
+    reparo.update(quando=agora(), passos=passos, antes=antes, depois=depois, completo=completo, texto=txt)
+    log("otimizacao", "Reparo da conexão: " + txt)
+
+
 # ---------- o que aconteceu, e por quê ----------
 FMT_T = "%Y-%m-%d %H:%M:%S"
 CAUSA = "Causa provável: "
@@ -3485,7 +3728,7 @@ def estado():
                 "quedas": [dict(q) for q in quedas[-50:]][::-1],
                 "vel": {"analise": ana_vel, "link": _link["v"], "lista": list(vel)[::-1], "rodando": vel_estado["rodando"], "erro": vel_estado["erro"]},
                 "tg": bool(cfg.get("tg_token") and cfg.get("tg_chat")),
-                "eventos": eventos[-200:][::-1], "historia": montar_historia(eventos[-300:], quedas[-60:]), "ajustes": {k: conf(k) for k in PADRAO},
+                "eventos": eventos[-200:][::-1], "historia": montar_historia(eventos[-300:], quedas[-60:]), "reparo": dict(reparo), "ajustes": {k: conf(k) for k in PADRAO},
                 "versao": VERSAO, "atualizacao": dict(atualiz), "seguranca": dict(seg), "otim": resumo_otim(),
                 "tipos": TIPOS_PT, "portas": PORTAS, "rede": {"id": perfil["id"], "nome": redes_conh.get(perfil["id"], {}).get("nome", ""), "varrer": varrer_liberado(), "privada": bool(info["rede"])},
                 "diag": dg, "manut": {"lixo": manut["lixo"], "pc": manut["pc"], "inicio": manut["inicio"], "dados": dados_res}, "redes": resumo_redes(), "roteador": resumo_roteador(), "limpeza": {"itens": list(limp["itens"]), "descricoes": {k: [v[0], v[2]] for k, v in LIMPEZAS.items()}, "rodando": "limpeza" in otim["rodando"]}}
@@ -3868,6 +4111,7 @@ h2{font:650 17px "Segoe UI Variable Display","Segoe UI",sans-serif;margin:30px 0
 h3{font-size:15px;margin:20px 0 4px}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:14px}
 .hi{display:grid;grid-template-columns:auto 1fr;gap:2px 10px;padding:10px 0;border-bottom:1px solid var(--line)}.hi:last-child{border:0}.hi i{width:10px;height:10px;border-radius:50%;margin-top:7px;background:var(--mut)}.hi.ruim i{background:var(--bad)}.hi.aviso i{background:var(--warn)}.hi.ok i{background:var(--ac)}.hi .t{font-weight:600}.hi .q{color:var(--mut);font-size:12.5px;font-weight:400;margin-right:8px}.hi .w{grid-column:2;color:var(--mut);font-size:13.5px;max-width:78ch}
+.guia{max-width:80ch;margin-top:10px;padding:12px;border:1px dashed var(--line);border-radius:10px}.guia ol{margin:6px 0 8px 18px}.guia li{margin:3px 0}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
 .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 .spread{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
@@ -3983,6 +4227,9 @@ ol{padding-left:20px;margin:12px 0;max-width:64ch;color:var(--mut)}
 <li>Confere ao abrir se os próprios arquivos continuam os do instalador.</li>
 <li>Conta e registra as tentativas suspeitas de acesso.</li></ul></div></section>
 <section id="otimizacao" hidden><h2 style="margin-top:0">Otimização da rede</h2>
+<div class="card" id="rpCard" style="margin-bottom:16px"><div class="n">Atalho de reparo</div><div class="mut" style="max-width:72ch;margin-top:4px">Para quando a internet “trava” só neste computador. O reparo rápido limpa o cache de nomes (DNS). O reparo completo também limpa a lista de endereços da rede e renova o IP do computador: pede permissão de administrador ao Windows e a conexão pode cair por alguns segundos. Nada é apagado nem desinstalado.</div>
+<div class="acts" style="margin-top:12px"><button class="btn" id="rpBtn" type="button">Reparo rápido</button><button class="btn sec" id="rpBtn2" type="button">Reparo completo (administrador)</button></div>
+<div id="rpRes" style="margin-top:10px"></div></div>
 <div id="otRec" style="display:grid;gap:10px"></div>
 <div class="grid" style="margin-top:16px"><div class="card"><div class="n">Chamadas de vídeo e jogos</div><div class="v" id="otQ">-</div><div class="mut" id="otQt"></div></div>
 <div class="card"><div class="n">Uso agora neste computador</div><div class="v" id="otT">-</div><div class="mut">Mbps baixando e enviando</div></div>
@@ -4013,6 +4260,9 @@ ol{padding-left:20px;margin:12px 0;max-width:64ch;color:var(--mut)}
 <div class="mut" style="max-width:72ch">Dica: muitos roteadores têm "Reinício automático" ou "Agendamento" no painel. Programe para a madrugada, uma vez por semana.</div>
 <div class="acts" style="margin-top:12px"><button class="btn sec" id="lpRot">Abrir painel do roteador</button></div></div></section>
 <section id="roteador" hidden><h2 style="margin-top:0">Roteador e senhas</h2>
+<h3>Vigia do roteador</h3><div class="card"><div class="mut" style="max-width:72ch">A Sentinela grava como o seu roteador está hoje (endereço físico, DNS que ele entrega, portas abertas e identificação da página) e avisa se algo mudar. É assim que se descobre um roteador alterado por golpistas ou um recurso remoto ligado sem você saber.</div>
+<div id="rvTxt" style="margin-top:10px;font-weight:600"></div><div id="rvLista"></div>
+<div class="acts" style="margin-top:12px"><button class="btn" id="rvAgora" type="button">Verificar agora</button><button class="btn sec" id="rvAceitar" type="button" hidden>Aceitar como normal</button></div><div class="mut" id="rvQuando" style="margin-top:8px"></div></div>
 <div class="card"><div class="n" id="rtTitulo">Seu roteador</div><div class="mut" id="rtInfo"></div><div class="acts" style="margin-top:12px"><button class="btn sec" id="rtAbrir">Abrir painel do roteador</button></div></div>
 <h2>Senha do Wi-Fi atual</h2><div class="card"><div class="mut" style="max-width:72ch">Mostra a senha do Wi-Fi em que este computador está conectado, lida do próprio Windows. Ela só aparece aqui, por 30 segundos: não é salva, não vai para o histórico nem para o Telegram. Atenção: é a senha do Wi-Fi, não a de entrada no painel do roteador (essa costuma estar na etiqueta embaixo dele).</div>
 <div class="senha" id="wfSenha" aria-live="polite">Oculta</div><div class="mut" id="wfInfo" style="margin-top:6px"></div>
@@ -4227,8 +4477,10 @@ const ac=el('div','acts');
 if(!v.meu&&mac!=='este-pc'){const sel=el('select');sel.setAttribute('aria-label','Tipo do aparelho');sel.append(new Option('Tipo: automático',''));Object.entries(D.tipos).forEach(([k,n])=>sel.append(new Option(n,k)));sel.value=v.tipo_manual||'';
 sel.onfocus=()=>editando=true;sel.onblur=()=>editando=false;sel.onchange=async()=>{await post('/api/tipo',{mac,tipo:sel.value});editando=false;aviso('Tipo salvo.');ciclo()};c.append(sel);
 const cp=el('button','btn sec','Copiar endereço');cp.onclick=()=>navigator.clipboard.writeText(mac).then(()=>aviso('Endereço copiado.'),()=>aviso('Não consegui copiar.'));ac.append(cp)}
+if(!v.meu&&mac!=='este-pc'){const bl=el('button','btn sec',v.intruso?'Parar de vigiar':'Bloquear este aparelho');bl.onclick=async()=>{if(v.intruso){await post('/api/intruso',{mac,marcado:false});aviso('Deixei de vigiar.');ciclo()}else{guiaMac=mac;aparelhos()}};ac.append(bl)}
+if(v.intruso)tg.append(el('span','tag risco',v.online?'Intruso: ainda conectado!':'Intruso: bloqueado, vigiando'));
 if(v.novo){const b=el('button','btn','É meu aparelho');b.onclick=async()=>{await post('/api/nome',{mac,nome:v.nome});aviso('Aparelho confirmado.');ciclo()};ac.append(b)}
-if(ac.children.length)c.append(ac);L.append(c)})}
+if(ac.children.length)c.append(ac);if(guiaMac===mac){c.style.gridColumn='1/-1';c.append(guia(mac,v))}L.append(c)})}
 $('#dBusca').oninput=$('#dFiltro').onchange=()=>D&&aparelhos();
 $('#btnReid').onclick=()=>post('/api/reidentificar').then(()=>aviso('Identificando de novo… leva alguns segundos.'));
 $('#btnRot').onclick=()=>post('/api/abrir-roteador').then(r=>aviso(r.ok?'Abrindo o painel do roteador no navegador.':(r.erro||'Não consegui abrir.')));
@@ -4351,6 +4603,8 @@ $('#btnAjustes').onclick=async()=>{const r=await post('/api/ajustes',{int_ping:+
 aviso(r.ok?'Configurações salvas.':(r.erro||'Confira os valores e tente de novo.'));if(r.ok){await ciclo();carregarAjustes()}};
 $('#btnSalvar').onclick=async()=>{const r=await post('/api/config',{token:$('#tok').value,chat:$('#chat').value});aviso(r.ok?'Salvo. Clique em Enviar teste.':(r.erro||'Não foi possível salvar.'));if(r.ok){$('#tok').value='';ciclo()}};
 $('#btnTeste').onclick=async()=>{aviso('Enviando…');const r=await post('/api/telegram-teste');aviso(r.ok?'Mensagem enviada. Confira o Telegram.':'Não consegui enviar. Confira o token e o chat id, e se você mandou uma mensagem para o seu bot.')};
+$('#rvAgora').onclick=()=>post('/api/rot-verificar').then(()=>{aviso('Verificando o roteador…');setTimeout(ciclo,600);setTimeout(ciclo,4000)});$('#rvAceitar').onclick=()=>post('/api/rot-aceitar').then(r=>{aviso(r.erro||'Pronto: este estado agora é o normal.');ciclo()});
+$('#rpBtn').onclick=()=>post('/api/reparo',{completo:false}).then(()=>{aviso('Reparando…');setTimeout(ciclo,600)});$('#rpBtn2').onclick=()=>post('/api/reparo',{completo:true}).then(()=>{aviso('O Windows vai pedir sua permissão.');setTimeout(ciclo,600)});
 $('#hMais').onclick=()=>{hMax+=20;historiaUI()};$('#hFiltro').onchange=()=>{hMax=8;historiaUI()};$('#hReg').onclick=()=>$('nav button[data-a=registro]').click();
 $('#btnRemover').onclick=async()=>{await post('/api/telegram-remover');aviso('Alertas desligados.');ciclo()};
 const bloquear=()=>post('/api/sair').then(()=>location.reload(),()=>location.reload());
@@ -4361,13 +4615,34 @@ if(r.ok){['#spAtual','#spNova','#spConf'].forEach(i=>$(i).value='');aviso('Senha
 let limpar=0;$('#btnLimpar').onclick=async()=>{const b=$('#btnLimpar');if(!limpar){limpar=setTimeout(()=>{limpar=0;b.textContent='Apagar histórico e registro'},4000);b.textContent='Clique de novo para confirmar';return}
 clearTimeout(limpar);limpar=0;b.textContent='Apagar histórico e registro';await post('/api/limpar');aviso('Histórico e registro apagados.');ciclo()};
 $('#vBtn').onclick=()=>post('/api/velocidade').then(()=>{aviso('Teste de velocidade iniciado.');setTimeout(ciclo,300)});
-let hMax=8;
+let hMax=8,guiaMac=null;
+function vigiaUI(){const V=D.roteador.vigia||{},L=$('#rvLista');L.textContent='';const alt=V.alt||[];botao($('#rvAgora'),'rotvig','Verificar agora','Verificando…');
+$('#rvAceitar').hidden=!alt.length;
+$('#rvTxt').textContent=!V.base?'Ainda não gravei o estado normal do roteador. Clique em Verificar agora (leva alguns segundos).':alt.length?('Atenção: '+alt.length+' mudança(s) no roteador desde o estado normal.'):'Nenhuma mudança: o roteador está como foi gravado.';
+alt.forEach(a=>{const r=el('div','hi '+a.nivel);r.append(el('i'));r.append(el('div','t',a.titulo));r.append(el('div','w',a.detalhe));L.append(r)});
+$('#rvQuando').textContent=V.quando?'Última verificação: '+V.quando.slice(5,16)+' (a Sentinela confere sozinha a cada 30 minutos).':'';}
+function reparoUI(){const R=D.reparo||{},c=$('#rpRes');botao($('#rpBtn'),'reparo','Reparo rápido','Reparando…');$('#rpBtn2').disabled=rodando('reparo');c.textContent='';if(!R.quando)return;
+c.append(el('div','mut','Último reparo: '+R.quando.slice(5,16)+(R.completo?' (completo)':' (rápido)')));
+(R.passos||[]).forEach(p=>c.append(el('div','',(p.ok?'✔ ':p.ignorado?'– ':'✖ ')+p.nome+(p.obs?' ('+p.obs+')':''))));
+if(R.antes&&R.depois){const t=e=>'roteador '+(e.roteador==null?'sem resposta':e.roteador+' ms')+' · internet '+(e.internet==null?'sem resposta':e.internet+' ms')+' · nomes '+(e.dns?'ok':'falhando');c.append(el('div','mut','Antes: '+t(R.antes)));c.append(el('div','mut','Depois: '+t(R.depois)))}
+c.append(el('div','',R.texto||''))}
+function guia(mac,v){const g=el('div','guia'),fab=v.fab||v.upnp_fab,ol=el('ol');g.append(el('div','n','Como bloquear este aparelho'));
+['Abra o painel do roteador (botão abaixo) e entre com o usuário e a senha dele.',
+'Procure por “Controle de acesso”, “Filtro de MAC”, “Dispositivos conectados” ou “Bloqueio de dispositivos”. O nome muda de marca para marca.'+(D.roteador.dica?' Dica para o seu roteador: '+D.roteador.dica:''),
+'Bloqueie este endereço: '+mac+' (IP '+v.ip+(fab?', '+fab:'')+').',
+'Troque a senha do Wi-Fi por uma forte (aba Roteador). Só bloquear não basta: quem sabe a senha pode mudar o endereço do aparelho e voltar.',
+'Volte aqui e clique em “Já bloqueei”. A Sentinela passa a vigiar e avisa se ele voltar à rede.'].forEach(t=>ol.append(el('li','',t)));g.append(ol);
+if(privado(mac))g.append(el('div','mut','Atenção: este aparelho usa endereço privado (muda de tempos em tempos), então bloquear só pelo endereço pode não segurar. Trocar a senha do Wi-Fi é o mais importante.'));
+const b=el('div','acts');const a1=el('button','btn sec','Abrir painel do roteador');a1.onclick=()=>post('/api/abrir-roteador').then(r=>aviso(r.ok?'Abrindo o painel do roteador.':(r.erro||'Não consegui abrir.')));
+const a2=el('button','btn sec','Copiar endereço');a2.onclick=()=>navigator.clipboard.writeText(mac).then(()=>aviso('Endereço copiado.'),()=>aviso('Não consegui copiar.'));
+const a3=el('button','btn','Já bloqueei: vigiar');a3.onclick=async()=>{await post('/api/intruso',{mac,marcado:true});guiaMac=null;aviso('Certo. Vou avisar se ele voltar.');ciclo()};
+const a4=el('button','btn sec','Fechar');a4.onclick=()=>{guiaMac=null;aparelhos()};b.append(a1,a2,a3,a4);g.append(b);return g}
 function quandoTxt(q){const p=q.split(/[- :]/).map(Number),d=new Date(p[0],p[1]-1,p[2],p[3],p[4]),h=new Date(),z=x=>String(x).padStart(2,'0'),hh=z(p[3])+':'+z(p[4]),dia=Math.round((new Date(h.getFullYear(),h.getMonth(),h.getDate())-new Date(p[0],p[1]-1,p[2]))/864e5);return (dia===0?'hoje ':dia===1?'ontem ':z(p[2])+'/'+z(p[1])+' ')+hh}
 function historiaUI(){const L=$('#hLista');let it=D.historia||[];if($('#hFiltro').value==='p')it=it.filter(i=>i.nivel==='ruim'||i.nivel==='aviso');L.textContent='';
 it.slice(0,hMax).forEach(i=>{const r=el('div','hi '+i.nivel);r.append(el('i'));const t=el('div','t');t.append(el('span','q',quandoTxt(i.quando)));t.append(document.createTextNode(i.titulo));r.append(t);if(i.porque){const w=el('div','w','Por quê: '+i.porque);r.append(w)}L.append(r)});
 if(!it.length)L.append(el('div','mut','Nada para mostrar ainda. Quedas, lentidão e outros fatos aparecem aqui, com a causa provável.'));
 $('#hRes').textContent=it.length>hMax?'Mostrando '+hMax+' de '+it.length:'';$('#hMais').hidden=it.length<=hMax}
-function render(){if(!D)return;cabecalho();if(aba==='geral'){geral();historiaUI()}else if(aba==='diag')diagnostico();else if(aba==='aparelhos'){if(!editando)aparelhos()}else if(aba==='seguranca')seguranca();else if(aba==='otimizacao'){otimizacao();pcInicio()}else if(aba==='limpeza'){limpeza();lixo()}else if(aba==='roteador')roteador();else if(aba==='historico'){historico();dadosUso()}else if(aba==='registro')registro()}
+function render(){if(!D)return;cabecalho();if(aba==='geral'){geral();historiaUI()}else if(aba==='diag')diagnostico();else if(aba==='aparelhos'){if(!editando)aparelhos()}else if(aba==='seguranca')seguranca();else if(aba==='otimizacao'){otimizacao();pcInicio();reparoUI()}else if(aba==='limpeza'){limpeza();lixo()}else if(aba==='roteador'){roteador();vigiaUI()}else if(aba==='historico'){historico();dadosUso()}else if(aba==='registro')registro()}
 async function ciclo(){try{const rs=await fetch('/api/estado');if(rs.status===401){location.reload();return}D=await rs.json();if(D.token)TK=D.token;LAT=D.ajustes.lat_alta;if(!temaOk){temaOk=true;tema=D.ajustes.tema||'auto';aplicarTema()}else render()}catch(e){$('#ver').textContent='Painel parado';$('#sub').textContent='Abra a Sentinela de novo pelo atalho.'}}
 ciclo();setInterval(ciclo,2000);addEventListener('resize',render);
 </script></body></html>
@@ -4449,7 +4724,7 @@ def main():
         log("seguranca", "ATENÇÃO: os arquivos do programa não conferem com os do instalador.")
     if conf("inicio_win"):
         threading.Thread(target=aplicar_inicio, args=(True,), daemon=True).start()
-    for f in (loop_trafego, loop_seg, loop_canais, loop_atualizacao, loop_dns_auto):
+    for f in (loop_trafego, loop_seg, loop_canais, loop_atualizacao, loop_dns_auto, loop_rot_vigia):
         threading.Thread(target=f, daemon=True).start()
     for f in (loop_ident, loop_scan, loop_rede):
         threading.Thread(target=f, daemon=True).start()
