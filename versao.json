@@ -1,18 +1,18 @@
 {
-  "versao": "6.6",
-  "notas": "Nova aba Diagnóstico: nota da rede, disponibilidade, por que está lenta, melhores horários, quem usa a internet e rota até um site.",
+  "versao": "6.7",
+  "notas": "Limpeza de arquivos, saude do computador, programas de inicializacao e consumo de dados.",
   "arquivos": [
     {
       "nome": "painel_rede.py",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/painel_rede.py",
-      "sha256": "301fccb269c7b6824ce57dffc56d5268d1bc6ea790d2276036b291726c5b4caa",
-      "assinatura": "b62fa31317cc97be89f764baa41718a197844ef4224a3b52535b6af3384a4feb1d04a11c26650f0473ac6c0c7cb1d9f624efa647dd253a75640b8dc933c4af06"
+      "sha256": "09cec86b0bbba85a1291d4f731183662ecd7cbc9ae0792aef07ac8b0db88bc6f",
+      "assinatura": "68842b93179f6d25cbaf630b413702ba0718c4bc12d09b30897d8566d0cf45853ad0b68c2ad44f355b3ca70c2952cdb92381468682a2b2717563c0668789af03"
     },
     {
       "nome": "fabricantes.bin",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/fabricantes.bin",
       "sha256": "acc8b9048c7ed14e4b44dee5fe1a704598c6b55607eda7ea8fead4ba3d363b9d",
-      "assinatura": "b9b8aa36e4f74b778f045be86c94642309c88d23dd630433dbf328b5e0083f3ee10ef9b173011b50fa6454c236b7722aedc1c463b08c6acf438a25914fd4500b"
+      "assinatura": "73eea58d104415ce6c74a20b9de6e197264dab031b1db700c5dd6bee6ced977d1f5525f0d6ccfdc4029bf5a1bf367014c5444f2707bdea620c2e89355f272e05"
     }
   ]
 }

@@ -4,7 +4,7 @@ Mede ping/latência, lista os aparelhos do Wi-Fi, registra quedas e velocidade e
 numa janela própria. O servidor só aceita conexões deste computador (127.0.0.1), exige uma
 chave de abertura + cookie de sessão e só varre redes privadas. Use só na sua própria rede.
 """
-import base64, csv, hashlib, ipaddress, json, math, os, re, secrets, socket, subprocess, sys, threading, time, urllib.request, webbrowser, zlib
+import base64, csv, hashlib, shutil, stat, ipaddress, json, math, os, re, secrets, socket, subprocess, sys, threading, time, urllib.request, webbrowser, zlib
 from urllib.parse import parse_qs, urlsplit
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -16,7 +16,7 @@ try:
 except ImportError:
     winsound = None
 
-VERSAO = "6.6"
+VERSAO = "6.7"
 NOME = "Sentinela"
 INTERVALO_PING = 3      # segundos entre medições
 INTERVALO_SCAN = 60     # segundos entre varreduras de aparelhos
@@ -554,6 +554,21 @@ def acao(caminho, d):
         return {"ok": em_fundo("canais", escanear_canais)}
     if caminho == "/api/dns-teste":
         return {"ok": em_fundo("dns", testar_dns)}
+    if caminho == "/api/lixo-analisar":
+        return {"ok": em_fundo("lixo", analisar_lixo)}
+    if caminho == "/api/lixo-limpar":
+        validos = {c[0] for c in categorias_lixo()} | ({"lixeira"} if WIN else set())
+        ids = [i for i in d.get("ids", []) if isinstance(i, str) and i in validos][:10]
+        if not ids:
+            return {"erro": "nada selecionado"}
+        return {"ok": em_fundo("lixo", limpar_lixo, ids)}
+    if caminho == "/api/pc-saude":
+        return {"ok": em_fundo("pcsaude", ler_saude_pc)}
+    if caminho == "/api/inicio-listar":
+        return {"ok": em_fundo("inicio", listar_inicio)}
+    if caminho == "/api/inicio-alternar":
+        nome = str(d.get("nome", ""))[:80]
+        return {"ok": em_fundo("inicio", alternar_inicio, nome, bool(d.get("ativar")))}
     if caminho == "/api/diag-rodar":
         diag["res"] = diagnosticar(contexto_diag()[0])
         log("otimizacao", "Diagnóstico: " + diag["res"]["causa"])
@@ -1952,10 +1967,18 @@ def bytes_rede():
 
 @resiliente
 def loop_trafego():
+    uso_dados.update({k: v for k, v in ler_json(ARQ_DADOS, {}).items() if isinstance(v, list) and len(v) == 2})
+    ciclos = 0
     while True:
         b, t = bytes_rede(), time.time()
         if b and net_ant[0] and t > net_ant[0][1] and b[0] >= net_ant[0][0][0] and b[1] >= net_ant[0][0][1]:
             dt = t - net_ant[0][1]
+            if b[0] - net_ant[0][0][0] < 10 ** 10 and b[1] - net_ant[0][0][1] < 10 ** 10:
+                somar_dados(b[0] - net_ant[0][0][0], b[1] - net_ant[0][0][1])
+            ciclos += 1
+            if ciclos % 15 == 0:
+                with dados_lock:
+                    salvar_json(ARQ_DADOS, uso_dados)
             otim["trafego"] = {"baixa": round((b[0] - net_ant[0][0][0]) * 8 / dt / 1e6, 2),
                                "envia": round((b[1] - net_ant[0][0][1]) * 8 / dt / 1e6, 2)}
         net_ant[0] = (b, t) if b else None
@@ -2456,7 +2479,274 @@ def resumo_otim():
                         "admin": dns_est["admin"], "trocado": os.path.exists(ARQ_DNS), "ocupado": "dnsmudar" in otim["rodando"]},
             "trafego": otim["trafego"], "wifi": otim["wifi_det"], "jitter": j_ext, "jitter_rot": j_rot,
             "qualidade": {"pontos": q[0], "texto": q[1]} if q else None, "plano": conf("plano"), "melhor_down": melhor,
-            "recomendacoes": recomendacoes(ctx)}
+            "recomendacoes": recomendacoes(ctx) + [x for x in (manut.get("pc") or {}).get("achados", [])]}
+
+
+# ---- manutenção: arquivos desnecessários, saúde do PC, programas de inicialização, consumo de dados ----------
+manut = {"lixo": None, "pc": None, "inicio": None}
+ARQ_DADOS = os.path.join(BASE, "dados_uso.json")
+uso_dados, dados_lock = {}, threading.Lock()
+
+
+def e_reparse(st):
+    """True para link simbólico ou junção: nunca se entra nem se apaga por eles."""
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)
+
+
+def dentro(caminho, base):
+    try:
+        a, b = os.path.realpath(caminho), os.path.realpath(base)
+        return os.path.commonpath([a, b]) == b and a != b
+    except (ValueError, OSError):
+        return False
+
+
+def listar_arquivos(raiz, idade_s=0, rx=None, recursivo=True, agora_ts=None):
+    """[(caminho, tamanho)] dos arquivos comuns de raiz mais velhos que idade_s. Não segue links nem junções. Só lê."""
+    corte = (agora_ts or time.time()) - idade_s
+    achados, pilha = [], [raiz]
+    while pilha:
+        d = pilha.pop()
+        try:
+            with os.scandir(d) as it:
+                for e in it:
+                    try:
+                        st = e.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if e_reparse(st):
+                        continue
+                    if stat.S_ISDIR(st.st_mode):
+                        if recursivo:
+                            pilha.append(e.path)
+                    elif stat.S_ISREG(st.st_mode) and st.st_mtime <= corte and (rx is None or rx.match(e.name)):
+                        achados.append((e.path, st.st_size))
+        except OSError:
+            continue
+    return achados
+
+
+def categorias_lixo():
+    """Lista fechada do que a Sentinela pode apagar. Cada raiz precisa estar dentro do perfil do usuário."""
+    perfil = os.environ.get("USERPROFILE") or os.path.expanduser("~")
+    local = os.environ.get("LOCALAPPDATA", "")
+    temp = os.environ.get("TEMP", "")
+    cats = []
+
+    def ok(r):
+        return bool(r) and os.path.isdir(r) and dentro(r, perfil)
+    if ok(temp) and os.path.basename(os.path.normpath(temp)).lower() in ("temp", "tmp"):
+        cats.append(("temp", "Arquivos temporários", "Sobras de programas na pasta Temp. Só os que não são mexidos há mais de 2 dias.", [(temp, 2 * 86400, None, True)]))
+    wer = os.path.join(local, "Microsoft", "Windows", "WER")
+    if local and ok(wer):
+        cats.append(("wer", "Relatórios de erro do Windows", "Registros de travamentos antigos de programas.", [(wer, 2 * 86400, None, True)]))
+    th = os.path.join(local, "Microsoft", "Windows", "Explorer")
+    if local and ok(th):
+        cats.append(("miniaturas", "Miniaturas de imagens", "O Windows recria sozinho quando precisar.", [(th, 0, re.compile(r"^thumbcache_.*\.db$", re.I), False)]))
+    for id_, nome, rel in (("edge", "Cache do Microsoft Edge", ("Microsoft", "Edge", "User Data")), ("chrome", "Cache do Google Chrome", ("Google", "Chrome", "User Data"))):
+        base = os.path.join(local, *rel) if local else ""
+        raizes = []
+        if base and os.path.isdir(base):
+            for sub in sorted(os.listdir(base)):
+                if sub == "Default" or re.fullmatch(r"Profile \d{1,3}", sub):
+                    for pasta in ("Cache", "Code Cache", "GPUCache"):
+                        r = os.path.join(base, sub, pasta)
+                        if ok(r):
+                            raizes.append((r, 0, None, True))
+        if raizes:
+            cats.append((id_, nome, "Só imagens e arquivos guardados para abrir sites mais rápido. Senhas, cookies e histórico não são tocados.", raizes))
+    if os.path.isfile(ARQ_PING + ".antigo"):
+        cats.append(("sentinela", "Registro antigo da Sentinela", "Cópia antiga das medições de ping, já substituída por uma nova.", [(BASE, 0, re.compile(r"^ping_log\.csv\.antigo$"), False)]))
+    return cats
+
+
+def livre_disco():
+    try:
+        u = shutil.disk_usage(os.environ.get("SystemDrive", "C:") + os.sep)
+        return {"total": u.total, "livre": u.free}
+    except OSError:
+        return None
+
+
+def lixeira_info():
+    out = ps("try{$i=(New-Object -ComObject Shell.Application).NameSpace(0xA).Items();$t=0;foreach($x in $i){$t+=[int64]$x.Size};'N='+@($i).Count+';B='+$t}catch{'N=0;B=0'}", 20)
+    m = re.search(r"N=(\d+);B=(\d+)", out)
+    return (int(m.group(2)), int(m.group(1))) if m else (0, 0)
+
+
+def analisar_lixo():
+    itens = []
+    for id_, nome, desc, raizes in categorias_lixo():
+        tot, n = 0, 0
+        for r, idade, rx, rec in raizes:
+            for _, tam in listar_arquivos(r, idade, rx, rec):
+                tot += tam
+                n += 1
+        itens.append({"id": id_, "nome": nome, "desc": desc, "bytes": tot, "arquivos": n, "irreversivel": False})
+    if WIN:
+        b, n = lixeira_info()
+        itens.append({"id": "lixeira", "nome": "Lixeira", "desc": "Arquivos que você já apagou. Depois de esvaziar, não dá para recuperar.", "bytes": b, "arquivos": n, "irreversivel": True})
+    manut["lixo"] = {"quando": agora(), "itens": itens, "disco": livre_disco()}
+
+
+def limpar_categoria(id_):
+    """Apaga só arquivos comuns dentro da raiz (conferindo de novo o caminho real). Devolve (bytes, arquivos, ignorados)."""
+    cat = next((c for c in categorias_lixo() if c[0] == id_), None)
+    if not cat:
+        return 0, 0, 0
+    liberado = n = ign = 0
+    for r, idade, rx, rec in cat[3]:
+        for caminho, tam in listar_arquivos(r, idade, rx, rec):
+            try:
+                if not dentro(caminho, r) or e_reparse(os.lstat(caminho)):
+                    continue
+                os.remove(caminho)
+                liberado += tam
+                n += 1
+            except OSError:
+                ign += 1  # em uso por algum programa
+        if rec:
+            for d, _, _ in os.walk(r, topdown=False, followlinks=False):
+                if d != r and not e_reparse(os.lstat(d)):
+                    try:
+                        os.rmdir(d)  # só funciona se estiver vazia
+                    except OSError:
+                        pass
+    return liberado, n, ign
+
+
+def limpar_lixo(ids):
+    res = []
+    for i in ids:
+        if i == "lixeira":
+            if WIN:
+                antes, _ = lixeira_info()
+                ok_ = "OK" in ps("try{Clear-RecycleBin -Force -ErrorAction Stop;'OK'}catch{'ERRO'}", 60)
+                res.append({"id": i, "bytes": antes if ok_ else 0, "arquivos": 0, "ignorados": 0 if ok_ else 1})
+            continue
+        b, n, ign = limpar_categoria(i)
+        res.append({"id": i, "bytes": b, "arquivos": n, "ignorados": ign})
+    tot = sum(r["bytes"] for r in res)
+    log("otimizacao", f"Limpeza de arquivos: {tot // 1048576} MB liberados.")
+    analisar_lixo()
+    manut["lixo"]["resultado"] = {"quando": agora(), "bytes": tot, "ignorados": sum(r["ignorados"] for r in res)}
+
+
+def avaliar_pc(d):
+    """Achados sobre o computador a partir de {ram_total, ram_livre, boot, discos:[{letra,total,livre}], cpu}. Função pura."""
+    it = []
+    rt, rl = d.get("ram_total") or 0, d.get("ram_livre") or 0
+    if rt:
+        uso = round(100 * (rt - rl) / rt)
+        if uso >= 90:
+            it.append(("ruim", "Memória quase cheia", f"{uso}% da memória em uso. Feche programas e abas que não está usando; se for sempre assim, mais memória resolve."))
+        elif uso >= 80:
+            it.append(("aviso", "Memória alta", f"{uso}% da memória em uso."))
+    for dk in d.get("discos") or []:
+        if dk.get("total"):
+            pct = round(100 * dk["livre"] / dk["total"])
+            if pct < 8:
+                it.append(("ruim", f"Disco {dk['letra']} quase cheio", f"Só {pct}% livre. Use a aba Limpeza e apague o que não precisa."))
+            elif pct < 15:
+                it.append(("aviso", f"Pouco espaço no disco {dk['letra']}", f"{pct}% livre. O Windows fica lento com o disco muito cheio."))
+    dias = d.get("dias_ligado")
+    if dias is not None and dias >= 7:
+        it.append(("aviso", "O computador está ligado há muito tempo", f"Ligado há {dias} dias sem reiniciar. Reiniciar libera memória e aplica atualizações."))
+    if (d.get("cpu") or 0) >= 90:
+        it.append(("aviso", "Processador no limite", f"Uso de {d['cpu']}% agora. Veja os programas que mais usam memória abaixo."))
+    return it
+
+
+def ler_saude_pc():
+    out = ps("$ErrorActionPreference='SilentlyContinue';$o=Get-CimInstance Win32_OperatingSystem;$r=@{ram_total=[int64]$o.TotalVisibleMemorySize*1024;ram_livre=[int64]$o.FreePhysicalMemory*1024;"
+             "boot=$o.LastBootUpTime.ToString('s');cpu=[int](Get-CimInstance Win32_Processor|measure LoadPercentage -Average).Average;"
+             "discos=@(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3'|%{@{letra=$_.DeviceID;total=[int64]$_.Size;livre=[int64]$_.FreeSpace}});"
+             "top=@(Get-Process|sort WorkingSet64 -Descending|select -First 6|%{@{n=$_.ProcessName;m=[int64]$_.WorkingSet64}})};$r|ConvertTo-Json -Compress -Depth 4", 30)
+    try:
+        j = json.loads(out[out.index("{"):out.rindex("}") + 1])
+    except ValueError:
+        manut["pc"] = {"quando": agora(), "erro": "Não consegui ler os dados do computador."}
+        return
+    dias = None
+    b = ts_de((j.get("boot") or "").replace("T", " "))
+    if b:
+        dias = int((time.time() - b) // 86400)
+    for k in ("discos", "top"):
+        v = j.get(k)
+        j[k] = [v] if isinstance(v, dict) else [x for x in (v or []) if isinstance(x, dict)]
+    j["dias_ligado"] = dias
+    j["top"] = [{"nome": NOMES_APPS.get(re.sub(r"[^\w .+-]", "", str(x.get("n")))[:40].lower(), re.sub(r"[^\w .+-]", "", str(x.get("n")))[:40]), "mb": round((x.get("m") or 0) / 1048576)} for x in j["top"]]
+    j["discos"] = [{"letra": re.sub(r"[^A-Za-z:]", "", str(x.get("letra")))[:3], "total": x.get("total") or 0, "livre": x.get("livre") or 0} for x in j["discos"]]
+    manut["pc"] = {"quando": agora(), "ram_total": j.get("ram_total"), "ram_livre": j.get("ram_livre"), "cpu": j.get("cpu"), "dias_ligado": dias,
+                   "discos": j["discos"], "top": j["top"], "achados": [{"nivel": n, "titulo": t, "texto": x} for n, t, x in avaliar_pc(j)]}
+
+
+RUN_KEYS = {"usuario": r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run", "sistema": r"HKLM:\Software\Microsoft\Windows\CurrentVersion\Run"}
+APROVADO = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+
+
+def juntar_inicio(dados):
+    """Normaliza a lista de programas de inicialização lida do Windows. Função pura."""
+    out = []
+    for it in dados if isinstance(dados, list) else [dados]:
+        if not isinstance(it, dict):
+            continue
+        nome = re.sub(r"[\x00-\x1f]", "", str(it.get("n", "")))[:80]
+        if not nome or it.get("o") not in RUN_KEYS:
+            continue
+        cmd = re.sub(r"[\x00-\x1f]", "", str(it.get("c", "")))[:120]
+        out.append({"nome": nome, "origem": it["o"], "comando": cmd, "ativo": not bool(it.get("d"))})
+    return out
+
+
+def listar_inicio():
+    out = ps("$ErrorActionPreference='SilentlyContinue';$ap=Get-ItemProperty '%s';$l=@();foreach($o in @(@('usuario','%s'),@('sistema','%s'))){$k=Get-ItemProperty $o[1];"
+             "if($k){$k.PSObject.Properties|?{$_.Name -notmatch '^PS'}|%%{$st=$null;if($o[0] -eq 'usuario' -and $ap){$st=$ap.($_.Name)};"
+             "$l+=[pscustomobject]@{n=$_.Name;c=[string]$_.Value;o=$o[0];d=[bool]($st -and ($st[0] -band 1))}}}};@($l)|ConvertTo-Json -Compress" % (APROVADO, RUN_KEYS["usuario"], RUN_KEYS["sistema"]), 20)
+    try:
+        ini = min(i for i in (out.find("["), out.find("{")) if i >= 0)
+        dados = json.loads(out[ini:])
+    except ValueError:
+        dados = []
+    manut["inicio"] = {"quando": agora(), "lista": juntar_inicio(dados)}
+
+
+def alternar_inicio(nome, ativar):
+    """Liga/desliga um programa de inicialização do usuário (igual ao Gerenciador de Tarefas; dá para desfazer)."""
+    lista = (manut.get("inicio") or {}).get("lista") or []
+    if not any(x["nome"] == nome and x["origem"] == "usuario" for x in lista):
+        return False
+    nb = base64.b64encode(nome.encode("utf-8")).decode()
+    out = ps("try{$n=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('%s'));$k='%s';if(-not(Test-Path $k)){New-Item $k -Force|Out-Null};$b=New-Object byte[] 12;"
+             "if(%s){$b[0]=3;[BitConverter]::GetBytes([DateTime]::Now.ToFileTime()).CopyTo($b,4)}else{$b[0]=2};Set-ItemProperty -Path $k -Name $n -Value $b -Type Binary -ErrorAction Stop;'OK'}catch{'ERRO'}"
+             % (nb, APROVADO, "$false" if ativar else "$true"), 20)
+    ok_ = "OK" in out
+    if ok_:
+        log("otimizacao", f"Inicialização: {nome} {'reativado' if ativar else 'desativado'}.")
+        listar_inicio()
+    return ok_
+
+
+def somar_dados(baixou, enviou, quando=None):
+    dia = quando or time.strftime("%Y-%m-%d")
+    with dados_lock:
+        a = uso_dados.setdefault(dia, [0, 0])
+        a[0] += max(0, int(baixou))
+        a[1] += max(0, int(enviou))
+        for k in sorted(uso_dados)[:-120]:
+            del uso_dados[k]
+
+
+def resumo_dados(hoje=None):
+    hoje = hoje or time.strftime("%Y-%m-%d")
+    with dados_lock:
+        d = {k: list(v) for k, v in uso_dados.items()}
+    t = time.strptime(hoje, "%Y-%m-%d")
+    dias = [time.strftime("%Y-%m-%d", time.localtime(time.mktime(t) - i * 86400 + 3600)) for i in range(13, -1, -1)]
+    mes = hoje[:7]
+    soma = lambda ks: [sum(d.get(k, [0, 0])[0] for k in ks), sum(d.get(k, [0, 0])[1] for k in ks)]
+    return {"hoje": d.get(hoje, [0, 0]), "sete": soma(dias[-7:]), "mes": soma([k for k in d if k.startswith(mes)]),
+            "dias": [{"dia": k, "baixou": d.get(k, [0, 0])[0], "enviou": d.get(k, [0, 0])[1]} for k in dias]}
 
 
 # ---- diagnóstico: nota da rede, disponibilidade, causa da lentidão, horários, apps, rota -------------
@@ -2695,6 +2985,7 @@ def montar_diag():
 
 def estado():
     dg = montar_diag()  # fora do lock: usa o mesmo lock por dentro
+    dados_res = resumo_dados()
     with lock:
         alv = []
         for n, h in hist.items():
@@ -2710,7 +3001,7 @@ def estado():
                 "eventos": eventos[-200:][::-1], "ajustes": {k: conf(k) for k in PADRAO},
                 "versao": VERSAO, "atualizacao": dict(atualiz), "seguranca": dict(seg), "otim": resumo_otim(),
                 "tipos": TIPOS_PT, "portas": PORTAS, "rede": {"id": perfil["id"], "nome": redes_conh.get(perfil["id"], {}).get("nome", ""), "varrer": varrer_liberado(), "privada": bool(info["rede"])},
-                "diag": dg, "redes": resumo_redes(), "roteador": resumo_roteador(), "limpeza": {"itens": list(limp["itens"]), "descricoes": {k: [v[0], v[2]] for k, v in LIMPEZAS.items()}, "rodando": "limpeza" in otim["rodando"]}}
+                "diag": dg, "manut": {"lixo": manut["lixo"], "pc": manut["pc"], "inicio": manut["inicio"], "dados": dados_res}, "redes": resumo_redes(), "roteador": resumo_roteador(), "limpeza": {"itens": list(limp["itens"]), "descricoes": {k: [v[0], v[2]] for k, v in LIMPEZAS.items()}, "rodando": "limpeza" in otim["rodando"]}}
 
 
 bloq = {"total": 0, "log_t": 0, "pend": 0}
@@ -2958,6 +3249,12 @@ ol{padding-left:20px;margin:12px 0;max-width:64ch;color:var(--mut)}
 <div class="card"><div class="n">Uso agora neste computador</div><div class="v" id="otT">-</div><div class="mut">Mbps baixando e enviando</div></div>
 <div class="card"><div class="n">Plano contratado</div><div class="v" id="otPlano">-</div><div class="mut" id="otPlanoT"></div></div></div>
 <h2>Canal do Wi-Fi</h2><div class="card"><div id="otCanal"></div><div class="acts" style="margin-top:12px"><button class="btn sec" id="btnCanal">Analisar agora</button></div></div>
+<h2>Saúde do computador</h2><div class="card"><div class="mut" style="max-width:72ch">Memória, disco e tempo ligado, para saber se a lentidão é do computador e não da rede.</div>
+<div id="pcRes" style="margin-top:12px;display:grid;gap:8px"></div><div class="tw" id="pcTopT" hidden style="margin-top:12px"><table><thead><tr><th>Programas que mais usam memória</th><th>Memória</th></tr></thead><tbody id="pcTop"></tbody></table></div>
+<div class="acts" style="margin-top:12px"><button class="btn sec" id="pcBtn">Verificar agora</button></div></div>
+<h2>Programas que iniciam com o Windows</h2><div class="card"><div class="mut" style="max-width:72ch">Quanto mais programas abrem sozinhos, mais demora para o computador ficar pronto. Desativar aqui é o mesmo que fazer no Gerenciador de Tarefas e dá para reativar a qualquer momento. Não apaga nada.</div>
+<div class="tw" id="inT" hidden style="margin-top:12px"><table><thead><tr><th>Programa</th><th>Comando</th><th></th></tr></thead><tbody id="inLista"></tbody></table></div><div class="mut" id="inTxt" style="margin-top:8px"></div>
+<div class="acts" style="margin-top:12px"><button class="btn sec" id="inBtn">Atualizar lista</button></div></div>
 <h2>Velocidade do DNS</h2><div class="card"><div class="mut" style="max-width:70ch">O DNS traduz nomes de sites em endereços. Um DNS lento atrasa o início de cada página.</div><div class="tw" id="otDnsT" hidden><table><thead><tr><th>Servidor</th><th>Endereço</th><th>Tempo</th><th>Falhas</th></tr></thead><tbody id="otDns"></tbody></table></div><div id="otDnsRec" style="margin-top:10px;font-weight:600"></div><div class="acts" style="margin-top:12px"><button class="btn sec" id="btnDns">Testar DNS</button><button class="btn" id="btnDnsUsar" hidden>Trocar agora</button><button class="btn sec" id="btnDnsVoltar" hidden>Voltar ao DNS anterior</button></div>
 <label class="ck" style="margin-top:14px"><input type="checkbox" id="dnsAuto"><span>Trocar sozinha quando achar um DNS bem mais rápido (testa a cada 6 horas)</span></label>
 <div class="mut" id="dnsCtl" style="margin-top:8px;max-width:72ch"></div>
@@ -2967,6 +3264,11 @@ ol{padding-left:20px;margin:12px 0;max-width:64ch;color:var(--mut)}
 <p class="mut" style="max-width:72ch">Caches antigos são uma causa comum de sites que não abrem, aparelhos que somem da lista ou conexão lenta depois de trocar de DNS. Aqui você limpa os do computador e vê como limpar o do roteador.</p>
 <div class="card" style="display:flex;gap:16px;align-items:center;flex-wrap:wrap;margin:14px 0"><div style="flex:1;min-width:240px"><div class="n">Limpar tudo de uma vez</div><div class="mut">DNS, nomes do Windows e aparelhos da rede. Não derruba a conexão.</div></div><button class="btn" id="lpTudo">Limpar tudo</button></div>
 <div class="grid" id="lpLista"></div>
+<h2>Espaço no disco e arquivos desnecessários</h2><div class="card"><div class="mut" style="max-width:72ch">Mostra quanto cada tipo de sobra ocupa e só apaga o que você marcar. A Sentinela só mexe em uma lista fixa de pastas do seu usuário (temporários, cache de navegador, relatórios de erro), nunca em Documentos, Downloads, senhas ou histórico, e pula tudo que estiver em uso.</div>
+<div class="prog" style="margin-top:12px"><i id="lxBar"></i></div><div class="mut" id="lxLivre" style="margin-top:6px"></div>
+<div class="tw" id="lxT" hidden style="margin-top:12px"><table><thead><tr><th></th><th>O que é</th><th>Tamanho</th></tr></thead><tbody id="lxLista"></tbody></table></div>
+<div class="mut" id="lxTxt" style="margin-top:8px;font-weight:600"></div>
+<div class="acts" style="margin-top:12px"><button class="btn sec" id="lxAnalisar">Analisar</button><button class="btn" id="lxLimpar" hidden>Limpar selecionados</button></div></div>
 <h2>Cache do roteador</h2><div class="card"><div class="mut" style="max-width:72ch">O roteador também guarda um cache (DNS e tabela de conexões) e, depois de semanas ligado, pode ficar lento ou travar. Por segurança a Sentinela não guarda a senha dele, então não consegue limpá-lo sozinha. O jeito mais seguro:</div>
 <ol><li>Desligue o roteador da tomada.</li><li>Espere 30 segundos (isso esvazia a memória dele).</li><li>Ligue de novo e espere uns 2 minutos até o Wi-Fi voltar.</li><li>Volte aqui e rode Otimização &gt; Testar DNS para comparar.</li></ol>
 <div class="mut" style="max-width:72ch">Dica: muitos roteadores têm "Reinício automático" ou "Agendamento" no painel. Programe para a madrugada, uma vez por semana.</div>
@@ -2990,7 +3292,10 @@ ol{padding-left:20px;margin:12px 0;max-width:64ch;color:var(--mut)}
 <div class="card" style="margin-top:14px"><div class="leg"><span><i style="background:var(--ac)"></i>Download (Mbps)</span><span><i style="background:var(--info)"></i>Upload (Mbps)</span></div><canvas class="vel" id="velGraf" role="img" aria-label="Histórico dos testes de velocidade"></canvas><div class="mut" id="velVazio"></div><div class="axis"><span id="vAxL"></span><span id="vAxR"></span></div></div>
 <div class="tw"><table><thead><tr><th>Quando</th><th>Download (Mbps)</th><th>Upload (Mbps)</th><th>Observação</th></tr></thead><tbody id="vLista"></tbody></table></div>
 <h2>Quedas de conexão</h2><div class="mut">Uma queda é registrada quando o roteador ou a internet ficam sem resposta por alguns segundos.</div>
-<div class="tw"><table><thead><tr><th>Início</th><th>Fim</th><th>Duração</th><th>Onde foi</th></tr></thead><tbody id="qLista"></tbody></table></div></section>
+<div class="tw"><table><thead><tr><th>Início</th><th>Fim</th><th>Duração</th><th>Onde foi</th></tr></thead><tbody id="qLista"></tbody></table></div><h2>Consumo de dados</h2><div class="card"><div class="mut" style="max-width:72ch">Quanto este computador baixou e enviou, contado enquanto a Sentinela está aberta. Útil se o seu plano tem limite de franquia.</div>
+<div class="stats" style="margin-top:12px"><div><b id="duH">-</b><span>hoje</span></div><div><b id="du7">-</b><span>últimos 7 dias</span></div><div><b id="duM">-</b><span>neste mês</span></div></div>
+<div id="duGraf" style="margin-top:14px"></div><div class="mut" id="duTxt" style="margin-top:6px"></div></div>
+</section>
 <section id="registro" hidden><h2 style="margin-top:0">Registro do que aconteceu</h2>
 <div class="row" style="margin-bottom:4px"><label for="rFiltro" class="mut">Mostrar:</label><select id="rFiltro"><option value="">Tudo</option><option value="aparelho">Aparelhos</option><option value="queda">Quedas</option><option value="velocidade">Velocidade</option><option value="alerta">Alertas</option><option value="seguranca">Segurança</option><option value="otimizacao">Otimização</option><option value="sistema">Sistema</option></select><button class="btn sec" id="btnPasta">Abrir a pasta dos arquivos</button></div>
 <div class="mut">Os últimos 500 eventos ficam guardados só neste computador.</div>
@@ -3038,7 +3343,7 @@ $$('.seg button').forEach(b=>b.onclick=async()=>{tema=b.dataset.t;aplicarTema();
 document.documentElement.dataset.t=mq.matches?'dark':'light';
 function aviso(t){const e=$('#toast');e.textContent=t;e.classList.add('on');clearTimeout(aviso.h);aviso.h=setTimeout(()=>e.classList.remove('on'),2800)}
 $$('#nav button').forEach(b=>b.onclick=()=>{aba=b.dataset.a;mostrar()});
-function mostrar(){$$('#nav button').forEach(b=>b.setAttribute('aria-current',b.dataset.a===aba));['geral','diag','aparelhos','seguranca','otimizacao','limpeza','roteador','historico','registro','alertas','config'].forEach(i=>$('#'+i).hidden=aba!==i);if(aba==='config'&&D){carregarAjustes();redesConfig()}if(aba==='diag'&&D)abrirDiag();render()}
+function mostrar(){$$('#nav button').forEach(b=>b.setAttribute('aria-current',b.dataset.a===aba));['geral','diag','aparelhos','seguranca','otimizacao','limpeza','roteador','historico','registro','alertas','config'].forEach(i=>$('#'+i).hidden=aba!==i);if(aba==='config'&&D){carregarAjustes();redesConfig()}if(aba==='diag'&&D)abrirDiag();if(D&&aba==='otimizacao'){if(!D.manut.pc&&!rodando('pcsaude'))post('/api/pc-saude');if(!D.manut.inicio&&!rodando('inicio'))post('/api/inicio-listar')}if(D&&aba==='limpeza'&&!D.manut.lixo&&!rodando('lixo'))post('/api/lixo-analisar');render()}
 const corMs=m=>m===null?css('--bad'):m<LAT*.4?css('--ac'):m<LAT?css('--warn'):css('--bad');
 function tela(cv){const w=cv.width=cv.clientWidth*2,h=cv.height=cv.clientHeight*2;return w?[cv.getContext('2d'),w,h]:null}
 function trace(cv,p){const t=tela(cv);if(!t)return;const[c,w,h]=t,v=p.filter(x=>x!==null),mx=Math.max(20,...v)*1.25,n=Math.max(p.length-1,1),pad=26,X=i=>i/n*w,Y=m=>h-pad-(m/mx)*(h-pad-36);
@@ -3105,6 +3410,34 @@ if(r)r.hops.forEach(x=>linha(RT,[x.n+(x.n===1?' (roteador)':''),x.ip||'sem respo
 botao($('#dgHorasBtn'),'horas','Atualizar','Calculando…');botao($('#dgAppsBtn'),'apps','Ver agora','Lendo…');botao($('#dgRotaBtn'),'rota','Traçar rota','Traçando…')}
 function rotaDica(h){let m=0,i=-1;for(let k=1;k<h.length;k++){const a=h[k].ms,b=h[k-1].ms;if(a!=null&&b!=null&&a-b>m){m=a-b;i=k}}return m>=40?'Maior salto: +'+m+' ms no ponto '+h[i].n+'.':'Nenhum salto grande.'}
 function abrirDiag(){if(!D.diag.horas&&!rodando('horas'))post('/api/horas');if(!D.diag.res)post('/api/diag-rodar').then(ciclo)}
+const fmtB=n=>n>=1073741824?(n/1073741824).toFixed(1)+' GB':n>=1048576?Math.round(n/1048576)+' MB':n>=1024?Math.round(n/1024)+' KB':n+' B';
+const lxSel={};
+function lixo(){const m=D.manut.lixo,T=$('#lxLista');T.textContent='';botao($('#lxAnalisar'),'lixo','Analisar de novo','Analisando…');
+const dk=m&&m.disco;if(dk){const uso=Math.round(100*(dk.total-dk.livre)/dk.total);$('#lxBar').style.width=uso+'%';$('#lxBar').style.background=css(uso>=92?'--bad':uso>=85?'--warn':'--ac');$('#lxLivre').textContent=fmtB(dk.livre)+' livres de '+fmtB(dk.total)+' ('+uso+'% em uso)'}else $('#lxLivre').textContent='';
+$('#lxT').hidden=!m;if(!m){$('#lxTxt').textContent=rodando('lixo')?'Analisando…':'';$('#lxLimpar').hidden=true;return}
+let tot=0;m.itens.forEach(x=>{if(!(x.id in lxSel))lxSel[x.id]=!x.irreversivel;const tr=el('tr'),c=document.createElement('input');c.type='checkbox';c.checked=lxSel[x.id];c.setAttribute('aria-label',x.nome);c.onchange=()=>{lxSel[x.id]=c.checked;lixo()};
+const t1=el('td');t1.append(c);const t2=el('td');t2.append(el('div','n',x.nome),el('div','mut',x.desc+(x.irreversivel?' Vem desmarcada por segurança.':'')));tr.append(t1,t2,el('td','',x.arquivos?fmtB(x.bytes)+' ('+x.arquivos+' arquivos)':'nada para limpar'));T.append(tr);if(lxSel[x.id])tot+=x.bytes});
+const r=m.resultado;$('#lxTxt').textContent=r?'Última limpeza: '+fmtB(r.bytes)+' liberados'+(r.ignorados?' ('+r.ignorados+' arquivos em uso foram pulados)':'')+'.':'Selecionado: '+fmtB(tot)+'.';
+const b=$('#lxLimpar');b.hidden=false;b.disabled=!tot||rodando('lixo');b.textContent='Limpar selecionados ('+fmtB(tot)+')'}
+let lxConf=0;
+function pcInicio(){const P=D.manut.pc,R=$('#pcRes');R.textContent='';botao($('#pcBtn'),'pcsaude','Verificar agora','Verificando…');
+if(!P){R.append(el('div','mut',rodando('pcsaude')?'Verificando…':'Ainda não verificado.'))}else if(P.erro){R.append(el('div','mut',P.erro))}else{
+const l=(t,v)=>{const d=el('div','spread');d.append(el('span','mut',t),el('b','',v));return d};
+const uso=P.ram_total?Math.round(100*(P.ram_total-P.ram_livre)/P.ram_total):null;
+if(uso!=null)R.append(l('Memória em uso',uso+'% ('+fmtB(P.ram_total-P.ram_livre)+' de '+fmtB(P.ram_total)+')'));
+if(P.cpu!=null)R.append(l('Processador agora',P.cpu+'%'));
+P.discos.forEach(d=>R.append(l('Disco '+d.letra,fmtB(d.livre)+' livres de '+fmtB(d.total))));
+if(P.dias_ligado!=null)R.append(l('Ligado há',P.dias_ligado===0?'menos de 1 dia':P.dias_ligado+' dia(s)'));
+P.achados.forEach(a=>{const d=el('div','dica',a.titulo+': '+a.texto);d.style.color=css({ruim:'--bad',aviso:'--warn'}[a.nivel]||'--mut');R.append(d)})}
+const TT=$('#pcTop');TT.textContent='';$('#pcTopT').hidden=!(P&&P.top&&P.top.length);if(P&&P.top)P.top.forEach(x=>linha(TT,[x.nome,x.mb+' MB']));
+const I=D.manut.inicio,IL=$('#inLista');IL.textContent='';$('#inT').hidden=!(I&&I.lista.length);botao($('#inBtn'),'inicio','Atualizar lista','Lendo…');
+$('#inTxt').textContent=!I?(rodando('inicio')?'Lendo…':'Ainda não verificado.'):(I.lista.length?I.lista.filter(x=>x.ativo).length+' programa(s) abrem sozinhos com o Windows.':'Nenhum programa de inicialização encontrado nesta lista.');
+if(I)I.lista.forEach(x=>{const tr=el('tr'),n=el('td','',x.nome+(x.ativo?'':' (desativado)')),c=el('td','mut',x.comando),a=el('td');c.style.cssText='max-width:380px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';c.title=x.comando;
+if(x.origem==='usuario'){const b=el('button','btn sec',x.ativo?'Desativar':'Reativar');b.disabled=rodando('inicio');b.onclick=()=>post('/api/inicio-alternar',{nome:x.nome,ativar:!x.ativo}).then(()=>{aviso(x.ativo?'Desativando…':'Reativando…');setTimeout(ciclo,800);setTimeout(ciclo,2500)});a.append(b)}else a.append(el('span','mut','precisa de administrador'));tr.append(n,c,a);IL.append(tr)})}
+function dadosUso(){const d=D.manut.dados;$('#duH').textContent=fmtB(d.hoje[0])+' ↓ '+fmtB(d.hoje[1])+' ↑';$('#du7').textContent=fmtB(d.sete[0])+' ↓ '+fmtB(d.sete[1])+' ↑';$('#duM').textContent=fmtB(d.mes[0])+' ↓ '+fmtB(d.mes[1])+' ↑';
+const G=$('#duGraf');G.textContent='';const mx=Math.max(1,...d.dias.map(x=>x.baixou));const w=el('div');w.style.cssText='display:flex;align-items:flex-end;gap:5px;height:90px';
+d.dias.forEach(x=>{const b=el('div');b.style.cssText='flex:1;border-radius:3px 3px 0 0;background:'+css('--info')+';height:'+Math.max(3,Math.round(86*x.baixou/mx))+'px';b.title=x.dia.slice(5)+': '+fmtB(x.baixou)+' baixados, '+fmtB(x.enviou)+' enviados';w.append(b)});G.append(w);
+const e=el('div','axis');[d.dias[0],d.dias[6],d.dias[13]].forEach(x=>e.append(el('span','',x.dia.slice(8)+'/'+x.dia.slice(5,7))));G.append(e);$('#duTxt').textContent='Últimos 14 dias (barras = baixado por dia).'}
 function aparelhos(){const i=D.info,ds=Object.entries(D.disp),nov=ds.filter(([k,v])=>v.novo).length,av=$('#aviso');av.hidden=!nov;av.textContent=nov?(nov===1?'Um aparelho novo entrou na sua rede. Se não for seu, troque a senha do Wi-Fi.':nov+' aparelhos novos entraram na sua rede. Se algum não for seu, troque a senha do Wi-Fi.'):'';
 $('#dinfo').textContent=ds.filter(([k,v])=>v.online).length+' online agora'+(i.escaneando?' · procurando…':i.scan?' · última busca '+i.scan.slice(11,16):'')+(i.rede?'':' · busca desativada (rede não privada)');
 const busca=$('#dBusca').value.trim().toLowerCase(),fil=$('#dFiltro').value;
@@ -3216,6 +3549,11 @@ const rodar_=(rota,msg)=>post(rota).then(r=>{aviso(r.erro||(r.ok===false?'Já es
 $('#sgBtn').onclick=()=>rodar_('/api/seguranca','Verificando a segurança…');
 $('#sgRel').onclick=()=>post('/api/relatorio').then(r=>aviso(r.ok?'Relatório aberto no navegador.':(r.erro||'Não consegui criar.')));
 $('#btnCanal').onclick=()=>rodar_('/api/canais','Analisando o Wi-Fi…');
+$('#lxAnalisar').onclick=()=>post('/api/lixo-analisar').then(()=>setTimeout(ciclo,600));
+$('#lxLimpar').onclick=()=>{const b=$('#lxLimpar');if(!lxConf){lxConf=setTimeout(()=>{lxConf=0;lixo()},5000);b.textContent='Clique de novo para apagar';return}clearTimeout(lxConf);lxConf=0;
+post('/api/lixo-limpar',{ids:Object.keys(lxSel).filter(k=>lxSel[k])}).then(r=>{aviso(r.erro||(r.ok?'Limpando…':'Já está em andamento.'));setTimeout(ciclo,1000);setTimeout(ciclo,4000)})};
+$('#pcBtn').onclick=()=>post('/api/pc-saude').then(()=>setTimeout(ciclo,1500));
+$('#inBtn').onclick=()=>post('/api/inicio-listar').then(()=>setTimeout(ciclo,1500));
 $('#dgRodar').onclick=()=>post('/api/diag-rodar').then(()=>{ciclo();aviso('Diagnóstico feito.')});
 $('#dgHorasBtn').onclick=()=>post('/api/horas').then(ciclo);
 $('#dgAppsBtn').onclick=()=>post('/api/apps').then(ciclo);
@@ -3247,7 +3585,7 @@ $('#btnRemover').onclick=async()=>{await post('/api/telegram-remover');aviso('Al
 let limpar=0;$('#btnLimpar').onclick=async()=>{const b=$('#btnLimpar');if(!limpar){limpar=setTimeout(()=>{limpar=0;b.textContent='Apagar histórico e registro'},4000);b.textContent='Clique de novo para confirmar';return}
 clearTimeout(limpar);limpar=0;b.textContent='Apagar histórico e registro';await post('/api/limpar');aviso('Histórico e registro apagados.');ciclo()};
 $('#vBtn').onclick=()=>post('/api/velocidade').then(()=>{aviso('Teste de velocidade iniciado.');setTimeout(ciclo,300)});
-function render(){if(!D)return;cabecalho();if(aba==='geral')geral();else if(aba==='diag')diagnostico();else if(aba==='aparelhos'){if(!editando)aparelhos()}else if(aba==='seguranca')seguranca();else if(aba==='otimizacao')otimizacao();else if(aba==='limpeza')limpeza();else if(aba==='roteador')roteador();else if(aba==='historico')historico();else if(aba==='registro')registro()}
+function render(){if(!D)return;cabecalho();if(aba==='geral')geral();else if(aba==='diag')diagnostico();else if(aba==='aparelhos'){if(!editando)aparelhos()}else if(aba==='seguranca')seguranca();else if(aba==='otimizacao'){otimizacao();pcInicio()}else if(aba==='limpeza'){limpeza();lixo()}else if(aba==='roteador')roteador();else if(aba==='historico'){historico();dadosUso()}else if(aba==='registro')registro()}
 async function ciclo(){try{D=await (await fetch('/api/estado')).json();LAT=D.ajustes.lat_alta;if(!temaOk){temaOk=true;tema=D.ajustes.tema||'auto';aplicarTema()}else render()}catch(e){$('#ver').textContent='Painel parado';$('#sub').textContent='Abra a Sentinela de novo pelo atalho.'}}
 ciclo();setInterval(ciclo,2000);addEventListener('resize',render);
 </script></body></html>
