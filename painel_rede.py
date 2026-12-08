@@ -16,7 +16,7 @@ try:
 except ImportError:
     winsound = None
 
-VERSAO = "7.3"
+VERSAO = "7.4"
 NOME = "Sentinela"
 INTERVALO_PING = 3      # segundos entre medições
 INTERVALO_SCAN = 60     # segundos entre varreduras de aparelhos
@@ -55,7 +55,7 @@ SID = secrets.token_urlsafe(24)   # cookie de sessão (HttpOnly, SameSite=Strict
 BASE_ALVOS = ["Roteador", "Google DNS (8.8.8.8)", "Cloudflare (1.1.1.1)", "Site (google.com)"]
 PADRAO = {"int_ping": 3, "int_scan": 60, "lat_alta": 150, "vel_on": True, "vel_min": 180,
           "alerta_novo": True, "alerta_queda": True, "bipe": True, "inicio_win": False, "extras": [], "tema": "auto",
-          "notif_win": True, "segundo_plano": False, "plano": 0, "url_versao": "", "atualizar_auto": True, "dns_auto": False, "operadora": ""}
+          "notif_win": True, "segundo_plano": False, "plano": 0, "url_versao": "", "atualizar_auto": True, "dns_auto": False, "operadora": "", "servicos": []}
 eventos, ev_lock = [], threading.Lock()
 hist, alvos, disp = {}, {}, {}
 info = {"pc": {}, "gateway": None, "ip": None, "rede": None, "scan": None, "escaneando": False}
@@ -638,7 +638,7 @@ def acao(caminho, d):
             quedas.clear()
             vel.clear()
             q_est["falhas"] = 0
-            for arq in (ARQ_Q, ARQ_V, ARQ_PING, ARQ_PING + ".antigo"):
+            for arq in (ARQ_Q, ARQ_V, ARQ_PING, ARQ_PING + ".antigo", ARQ_SERV):
                 try:
                     os.remove(arq)
                 except OSError:
@@ -796,6 +796,14 @@ def acao(caminho, d):
             pass
         log("sistema", f"Rede {nome} esquecida.")
         return {"ok": True}
+    if caminho == "/api/servicos-salvar":
+        itens = limpar_servicos(d.get("itens", []))
+        with lock:
+            cfg["servicos"] = itens
+            salvar_json(ARQ_CFG, cfg, True)
+        serv_evt.set()
+        log("sistema", f"Lista de serviços da empresa salva ({len(itens)}).")
+        return {"ok": True, "n": len(itens)}
     if caminho == "/api/reparo":
         return {"ok": em_fundo("reparo", reparar_conexao, bool(d.get("completo")))}
     if caminho == "/api/rot-verificar":
@@ -3333,6 +3341,176 @@ def montar_diag():
 
 
 
+# ---------- serviços da empresa ----------
+ARQ_SERV = os.path.join(BASE, "servicos.json")
+MAX_SERV = 30
+serv_est = {}     # chave -> estado atual, só na memória
+serv_hist = {}    # chave -> {"desde": data, "quedas": [{"inicio", "fim"}]}, guardado em disco
+serv_evt = threading.Event()
+serv_ciclo = [None]
+
+
+def chave_serv(s):
+    return f"{str(s['host']).lower()}:{s['porta']}"
+
+
+def limpar_servicos(itens):
+    """Valida a lista de serviços vinda da tela. Função pura."""
+    out, vistos = [], set()
+    if not isinstance(itens, list):
+        return out
+    for e in itens[:MAX_SERV]:
+        if not isinstance(e, dict):
+            continue
+        nome = re.sub(r"[\x00-\x1f]", "", str(e.get("nome", ""))).strip().lstrip("=+-@")[:30]
+        host = str(e.get("host", "")).strip()
+        grupo = re.sub(r"[\x00-\x1f<>&\"']", "", str(e.get("grupo", ""))).strip().lstrip("=+-@")[:20]
+        try:
+            porta = int(e.get("porta") or 0)
+        except (TypeError, ValueError, OverflowError):
+            porta = -1
+        if not nome or not HOST.match(host) or not 0 <= porta <= 65535 or (host.lower(), porta) in vistos:
+            continue
+        vistos.add((host.lower(), porta))
+        out.append({"nome": nome, "host": host, "porta": porta, "grupo": grupo})
+    return out
+
+
+def explicar_servico(s, motivo, rede_fora):
+    host, porta = s["host"], s["porta"]
+    t = {"dns": f"O nome “{host}” não foi encontrado (DNS): confira se está escrito certo ou se o servidor de nomes da empresa está no ar.",
+         "porta": f"O aparelho responde, mas o serviço (porta {porta}) não: o programa do serviço parou ou um firewall está bloqueando.",
+         "mudo": "O aparelho não responde: pode estar desligado, sem rede (cabo, switch ou Wi-Fi) ou com outro endereço."}.get(motivo, "Sem resposta.")
+    return ("A rede toda também estava fora neste momento, então pode não ser culpa do serviço. " if rede_fora else "") + t
+
+
+def checar_servico(s):
+    """{'ms': latência ou None, 'motivo': '' | 'dns' | 'porta' | 'mudo'}."""
+    host, porta = s["host"], s["porta"]
+    ms = tcp(host, porta) if porta else ping(host)
+    if ms is not None:
+        return {"ms": ms, "motivo": ""}
+    try:
+        socket.gethostbyname(host)
+    except OSError:
+        return {"ms": None, "motivo": "dns"}
+    return {"ms": None, "motivo": "porta" if porta and ping(host) is not None else "mudo"}
+
+
+def avancar_servico(est, ms, motivo, lim, agora_t):
+    """Máquina de estados de um serviço: 2 falhas seguidas = fora do ar; 3 respostas lentas seguidas = lento. Devolve evento."""
+    ev = None
+    est["quando"] = agora_t
+    est["ms"] = ms
+    est.setdefault("hist", deque(maxlen=60)).append(ms)
+    if ms is not None:
+        est["falhas"] = 0
+        est["altos"] = est.get("altos", 0) + 1 if ms > lim else 0
+        if est.get("estado") == "fora":
+            ev = "voltou"
+        est.update(estado="lento" if est["altos"] >= 3 else "ok", motivo="", fora_desde=None)
+    else:
+        est["falhas"] = est.get("falhas", 0) + 1
+        est["altos"] = 0
+        if est["falhas"] >= 2 and est.get("estado") != "fora":
+            est.update(estado="fora", motivo=motivo, fora_desde=agora_t)
+            ev = "caiu"
+        elif est.get("estado") == "fora":
+            est["motivo"] = motivo
+        elif "estado" not in est:
+            est["estado"] = "?"
+    return ev
+
+
+def registrar_servico(s, r, rede_fora):
+    k, ev, txt, dur = chave_serv(s), None, "", ""
+    with lock:
+        est = serv_est.setdefault(k, {})
+        h = serv_hist.setdefault(k, {"desde": agora(), "quedas": []})
+        antes = est.get("fora_desde")
+        ev = avancar_servico(est, r["ms"], r["motivo"], conf("lat_alta"), agora())
+        if ev == "caiu":
+            txt = explicar_servico(s, r["motivo"], rede_fora)
+            est["txt"] = txt
+            h["quedas"].append({"inicio": agora(), "fim": None})
+            del h["quedas"][:-200]
+        elif ev == "voltou":
+            if h["quedas"] and h["quedas"][-1].get("fim") is None:
+                h["quedas"][-1]["fim"] = agora()
+            ini = ts_de(antes)
+            dur = fmt_dur(time.time() - ini) if ini else ""
+            est["txt"] = ""
+        if ev or "salvo" not in est:
+            est["salvo"] = True
+            salvar_json(ARQ_SERV, serv_hist)
+    alvo = s["host"] + (f":{s['porta']}" if s["porta"] else "")
+    if ev == "caiu":
+        log("servico", f"Fora do ar: {s['nome']} ({alvo}). {CAUSA}{txt}")
+        avisar(f"Fora do ar: {s['nome']} ({alvo}). {txt}", "queda")
+        notificar(NOME, f"{s['nome']} está fora do ar.")
+    elif ev == "voltou":
+        log("servico", f"Voltou: {s['nome']} ({alvo})" + (f" depois de {dur}." if dur else "."))
+        avisar(f"Voltou: {s['nome']}" + (f" depois de {dur}." if dur else "."), "queda")
+
+
+def fechar_orfas_serv():
+    """Quedas de serviço que ficaram abertas porque a Sentinela foi fechada: encerra sem contar como tempo fora."""
+    for h in serv_hist.values():
+        if isinstance(h, dict):
+            for q in h.get("quedas", []):
+                if q.get("fim") is None:
+                    q["fim"] = q.get("inicio")
+
+
+def pausa_servicos(ini_ts):
+    """O programa ficou parado (PC em repouso): zera as contagens e fecha as quedas abertas no início da pausa."""
+    fim_txt = datetime.fromtimestamp(ini_ts).strftime(FMT_T)
+    with lock:
+        for k, est in serv_est.items():
+            est.update(falhas=0, altos=0)
+            if est.get("estado") == "fora":
+                est.update(estado="?", fora_desde=None, txt="")
+                h = serv_hist.get(k)
+                if h and h["quedas"] and h["quedas"][-1].get("fim") is None:
+                    h["quedas"][-1]["fim"] = fim_txt
+        salvar_json(ARQ_SERV, serv_hist)
+
+
+def resumo_servicos():
+    """Dados da aba Empresa (chamar com o lock preso)."""
+    out = []
+    for s in conf("servicos"):
+        k = chave_serv(s)
+        e, h = serv_est.get(k, {}), serv_hist.get(k) or {"desde": None, "quedas": []}
+        ini = ts_de(h.get("desde")) if h.get("desde") else None
+        up = lambda dias: disponibilidade(dias, h["quedas"], None, ini)["pct"] if ini else None
+        out.append({**s, "estado": e.get("estado", "?"), "ms": e.get("ms"), "txt": e.get("txt", ""), "fora_desde": e.get("fora_desde"),
+                    "up24": up(1), "up7": up(7), "medido_min": round((time.time() - ini) / 60) if ini else 0})
+    return out
+
+
+@resiliente
+def loop_servicos():
+    with ThreadPoolExecutor(max_workers=12) as ex:
+        while True:
+            t0 = time.time()
+            if serv_ciclo[0] and t0 - serv_ciclo[0] > 90:
+                pausa_servicos(serv_ciclo[0])
+            itens = list(conf("servicos"))
+            if itens:
+                rs = list(ex.map(checar_servico, itens))
+                rede_fora = bool(quedas and quedas[-1].get("fim") is None)
+                for s_, r_ in zip(itens, rs):
+                    registrar_servico(s_, r_, rede_fora)
+                vivos = {chave_serv(x) for x in itens}
+                with lock:
+                    for k in [k for k in serv_est if k not in vivos]:
+                        del serv_est[k]
+            serv_ciclo[0] = time.time()
+            serv_evt.wait(15)
+            serv_evt.clear()
+
+
 # ---------- vigia do roteador ----------
 PORTAS_VIGIA = [21, 22, 23, 53, 80, 443, 2323, 5555, 7547, 8080, 8443]
 PORTAS_GRAVES = {21: "FTP (sem criptografia)", 23: "Telnet (sem criptografia)", 2323: "Telnet (sem criptografia)",
@@ -3700,6 +3878,8 @@ def montar_historia(eventos_, quedas_, limite=80):
             nivel = "ok" if txt.startswith("Voltou") else "aviso"
         elif tipo == "seguranca" and any(w in txt for w in ("ATENÇÃO", "recusad", "errada", "bloqueado")):
             nivel = "ruim"
+        elif tipo == "servico":
+            nivel = "ok" if txt.startswith("Voltou") else "ruim"
         elif tipo == "aparelho" and "novo" in txt:
             nivel = "aviso"
         elif tipo == "velocidade" and ("falhou" in txt or "adiado" in txt):
@@ -3728,7 +3908,7 @@ def estado():
                 "quedas": [dict(q) for q in quedas[-50:]][::-1],
                 "vel": {"analise": ana_vel, "link": _link["v"], "lista": list(vel)[::-1], "rodando": vel_estado["rodando"], "erro": vel_estado["erro"]},
                 "tg": bool(cfg.get("tg_token") and cfg.get("tg_chat")),
-                "eventos": eventos[-200:][::-1], "historia": montar_historia(eventos[-300:], quedas[-60:]), "reparo": dict(reparo), "ajustes": {k: conf(k) for k in PADRAO},
+                "eventos": eventos[-200:][::-1], "historia": montar_historia(eventos[-300:], quedas[-60:]), "servicos": resumo_servicos(), "reparo": dict(reparo), "ajustes": {k: conf(k) for k in PADRAO},
                 "versao": VERSAO, "atualizacao": dict(atualiz), "seguranca": dict(seg), "otim": resumo_otim(),
                 "tipos": TIPOS_PT, "portas": PORTAS, "rede": {"id": perfil["id"], "nome": redes_conh.get(perfil["id"], {}).get("nome", ""), "varrer": varrer_liberado(), "privada": bool(info["rede"])},
                 "diag": dg, "manut": {"lixo": manut["lixo"], "pc": manut["pc"], "inicio": manut["inicio"], "dados": dados_res}, "redes": resumo_redes(), "roteador": resumo_roteador(), "limpeza": {"itens": list(limp["itens"]), "descricoes": {k: [v[0], v[2]] for k, v in LIMPEZAS.items()}, "rodando": "limpeza" in otim["rodando"]}}
@@ -4112,6 +4292,7 @@ h3{font-size:15px;margin:20px 0 4px}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:14px}
 .hi{display:grid;grid-template-columns:auto 1fr;gap:2px 10px;padding:10px 0;border-bottom:1px solid var(--line)}.hi:last-child{border:0}.hi i{width:10px;height:10px;border-radius:50%;margin-top:7px;background:var(--mut)}.hi.ruim i{background:var(--bad)}.hi.aviso i{background:var(--warn)}.hi.ok i{background:var(--ac)}.hi .t{font-weight:600}.hi .q{color:var(--mut);font-size:12.5px;font-weight:400;margin-right:8px}.hi .w{grid-column:2;color:var(--mut);font-size:13.5px;max-width:78ch}
 .guia{max-width:80ch;margin-top:10px;padding:12px;border:1px dashed var(--line);border-radius:10px}.guia ol{margin:6px 0 8px 18px}.guia li{margin:3px 0}
+.emg{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:12px;margin-top:10px}.emc .st{display:flex;align-items:center;gap:8px;font-weight:600}.emc .st i{width:10px;height:10px;border-radius:50%;background:var(--mut)}.emc.ok .st i{background:var(--ac)}.emc.lento .st i{background:var(--warn)}.emc.fora{border-color:var(--bad)}.emc.fora .st i{background:var(--bad)}.emc .por{color:var(--mut);font-size:13px;margin-top:6px}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
 .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 .spread{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
@@ -4165,6 +4346,7 @@ ol{padding-left:20px;margin:12px 0;max-width:64ch;color:var(--mut)}
 <button data-a="geral" aria-current="true"><svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="3 12 7 12 10 4 14 20 17 12 21 12"/></svg><span>Visão geral</span></button>
 <button data-a="diag"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span>Diagnóstico</span></button>
 <button data-a="aparelhos"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg><span>Aparelhos</span><span class="badge" id="nNovo" hidden></span></button>
+<button data-a="empresa"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 21V5l8-2v18M12 8h8v13M8 8h.01M8 12h.01M8 16h.01M16 12h.01M16 16h.01M3 21h18"/></svg><span>Empresa</span><span class="badge" id="nEmp" hidden></span></button>
 <button data-a="seguranca"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/><path d="M9 12l2 2 4-4"/></svg><span>Segurança</span><span class="badge" id="nSeg" hidden></span></button>
 <button data-a="otimizacao"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2L4 14h7l-1 8 9-12h-7z"/></svg><span>Otimização</span></button>
 <button data-a="limpeza"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/></svg><span>Limpeza</span></button>
@@ -4187,6 +4369,16 @@ ol{padding-left:20px;margin:12px 0;max-width:64ch;color:var(--mut)}
 <div id="hLista"></div><div class="row" style="margin-top:8px"><button class="btn sec" id="hMais" type="button">Ver mais</button><button class="btn sec" id="hReg" type="button">Abrir o registro completo</button></div></div>
 <h2>Este computador</h2><div class="pc" id="pcInfo"></div>
 <h2>Saída para a internet</h2><div class="grid" id="outros"></div></section>
+<section id="empresa" hidden><h2 style="margin-top:0">Empresa: como estão as coisas</h2>
+<div class="card" style="display:flex;gap:18px;align-items:center;flex-wrap:wrap"><div><div class="v" id="emNum" style="font-size:44px;margin:0">-</div><div class="mut" id="emTxt"></div></div>
+<div class="acts" style="margin-left:auto"><button class="btn sec" id="emCopiar" type="button">Copiar resumo</button></div></div>
+<div id="emGrupos"></div>
+<h2>Serviços monitorados</h2><div class="card"><div class="mut" style="max-width:72ch">Cadastre o que importa para a empresa: servidores, impressoras, o sistema, a VPN. A Sentinela confere a cada 15 segundos e avisa (no registro, no Windows e no Telegram, se estiver ligado) quando algo sai do ar, com a causa provável. Sem porta, ela só testa se o aparelho responde. Com porta, testa se o serviço aceita conexão.</div>
+<div id="emLista" style="margin-top:12px"></div>
+<div class="row" style="margin-top:12px;flex-wrap:wrap"><select id="emTipo" aria-label="Tipo de serviço"><option value="0">Aparelho (só ping)</option><option value="443">Site ou sistema web (443)</option><option value="80">Site sem https (80)</option><option value="445">Arquivos do Windows (445)</option><option value="3389">Área de trabalho remota (3389)</option><option value="1433">Banco SQL Server (1433)</option><option value="3306">Banco MySQL (3306)</option><option value="9100">Impressora (9100)</option><option value="53">DNS (53)</option><option value="22">SSH (22)</option><option value="">Outra porta…</option></select>
+<input id="emNome" maxlength="30" placeholder="Nome (ex.: Servidor de arquivos)" aria-label="Nome" style="max-width:240px"><input id="emHost" maxlength="60" placeholder="Endereço (IP ou nome)" aria-label="Endereço" style="max-width:210px"><input id="emPorta" type="number" min="0" max="65535" placeholder="Porta" aria-label="Porta" style="max-width:100px"><input id="emGrupo" maxlength="20" placeholder="Grupo (ex.: Matriz)" aria-label="Grupo" list="emGrupoLista" style="max-width:160px"><datalist id="emGrupoLista"></datalist>
+<button class="btn sec" id="emAdd" type="button">Adicionar</button></div>
+<div class="row" style="margin-top:12px"><button class="btn" id="emSalvar" type="button">Salvar lista</button><span class="mut" id="emMsg"></span></div></div></section>
 <section id="diag" hidden><h2 style="margin-top:0">Diagnóstico da rede</h2>
 <div class="card" style="display:flex;gap:24px;align-items:center;flex-wrap:wrap"><div><div class="v" id="dgNota" style="font-size:48px;margin:0">-</div><div class="mut" id="dgTxt"></div></div>
 <div style="flex:1;min-width:240px"><div class="prog"><i id="dgBar"></i></div><div class="mut" id="dgDisp" style="margin-top:8px"></div></div></div>
@@ -4293,7 +4485,7 @@ ol{padding-left:20px;margin:12px 0;max-width:64ch;color:var(--mut)}
 <div id="duGraf" style="margin-top:14px"></div><div class="mut" id="duTxt" style="margin-top:6px"></div></div>
 </section>
 <section id="registro" hidden><h2 style="margin-top:0">Registro do que aconteceu</h2>
-<div class="row" style="margin-bottom:4px"><label for="rFiltro" class="mut">Mostrar:</label><select id="rFiltro"><option value="">Tudo</option><option value="aparelho">Aparelhos</option><option value="queda">Quedas</option><option value="velocidade">Velocidade</option><option value="lentidao">Lentidão</option><option value="alerta">Alertas</option><option value="seguranca">Segurança</option><option value="otimizacao">Otimização</option><option value="sistema">Sistema</option></select><button class="btn sec" id="btnPasta">Abrir a pasta dos arquivos</button></div>
+<div class="row" style="margin-bottom:4px"><label for="rFiltro" class="mut">Mostrar:</label><select id="rFiltro"><option value="">Tudo</option><option value="aparelho">Aparelhos</option><option value="queda">Quedas</option><option value="velocidade">Velocidade</option><option value="lentidao">Lentidão</option><option value="servico">Serviços</option><option value="alerta">Alertas</option><option value="seguranca">Segurança</option><option value="otimizacao">Otimização</option><option value="sistema">Sistema</option></select><button class="btn sec" id="btnPasta">Abrir a pasta dos arquivos</button></div>
 <div class="mut">Os últimos 500 eventos ficam guardados só neste computador.</div>
 <div class="tw"><table><thead><tr><th>Quando</th><th>Tipo</th><th>O que aconteceu</th></tr></thead><tbody id="rLista"></tbody></table></div></section>
 <section id="alertas" hidden><h2 style="margin-top:0">Alertas no celular (Telegram)</h2>
@@ -4349,7 +4541,7 @@ $$('.seg button').forEach(b=>b.onclick=async()=>{tema=b.dataset.t;aplicarTema();
 document.documentElement.dataset.t=mq.matches?'dark':'light';
 function aviso(t){const e=$('#toast');e.textContent=t;e.classList.add('on');clearTimeout(aviso.h);aviso.h=setTimeout(()=>e.classList.remove('on'),2800)}
 $$('#nav button').forEach(b=>b.onclick=()=>{aba=b.dataset.a;mostrar()});
-function mostrar(){$$('#nav button').forEach(b=>b.setAttribute('aria-current',b.dataset.a===aba));['geral','diag','aparelhos','seguranca','otimizacao','limpeza','roteador','historico','registro','alertas','config'].forEach(i=>$('#'+i).hidden=aba!==i);if(aba==='config'&&D){carregarAjustes();redesConfig()}if(aba==='diag'&&D)abrirDiag();if(D&&aba==='otimizacao'){if(!D.manut.pc&&!rodando('pcsaude'))post('/api/pc-saude');if(!D.manut.inicio&&!rodando('inicio'))post('/api/inicio-listar')}if(D&&aba==='limpeza'&&!D.manut.lixo&&!rodando('lixo'))post('/api/lixo-analisar');render()}
+function mostrar(){$$('#nav button').forEach(b=>b.setAttribute('aria-current',b.dataset.a===aba));['geral','diag','aparelhos','empresa','seguranca','otimizacao','limpeza','roteador','historico','registro','alertas','config'].forEach(i=>$('#'+i).hidden=aba!==i);if(aba==='config'&&D){carregarAjustes();redesConfig()}if(aba==='diag'&&D)abrirDiag();if(D&&aba==='otimizacao'){if(!D.manut.pc&&!rodando('pcsaude'))post('/api/pc-saude');if(!D.manut.inicio&&!rodando('inicio'))post('/api/inicio-listar')}if(D&&aba==='limpeza'&&!D.manut.lixo&&!rodando('lixo'))post('/api/lixo-analisar');render()}
 const corMs=m=>m===null?css('--bad'):m<LAT*.4?css('--ac'):m<LAT?css('--warn'):css('--bad');
 function tela(cv){const w=cv.width=cv.clientWidth*2,h=cv.height=cv.clientHeight*2;return w?[cv.getContext('2d'),w,h]:null}
 function trace(cv,p){const t=tela(cv);if(!t)return;const[c,w,h]=t,v=p.filter(x=>x!==null),mx=Math.max(20,...v)*1.25,n=Math.max(p.length-1,1),pad=26,X=i=>i/n*w,Y=m=>h-pad-(m/mx)*(h-pad-36);
@@ -4605,6 +4797,11 @@ $('#btnSalvar').onclick=async()=>{const r=await post('/api/config',{token:$('#to
 $('#btnTeste').onclick=async()=>{aviso('Enviando…');const r=await post('/api/telegram-teste');aviso(r.ok?'Mensagem enviada. Confira o Telegram.':'Não consegui enviar. Confira o token e o chat id, e se você mandou uma mensagem para o seu bot.')};
 $('#rvAgora').onclick=()=>post('/api/rot-verificar').then(()=>{aviso('Verificando o roteador…');setTimeout(ciclo,600);setTimeout(ciclo,4000)});$('#rvAceitar').onclick=()=>post('/api/rot-aceitar').then(r=>{aviso(r.erro||'Pronto: este estado agora é o normal.');ciclo()});
 $('#rpBtn').onclick=()=>post('/api/reparo',{completo:false}).then(()=>{aviso('Reparando…');setTimeout(ciclo,600)});$('#rpBtn2').onclick=()=>post('/api/reparo',{completo:true}).then(()=>{aviso('O Windows vai pedir sua permissão.');setTimeout(ciclo,600)});
+$('#emTipo').onchange=()=>{const v=$('#emTipo').value;if(v!=='')$('#emPorta').value=v==='0'?'':v};
+$('#emAdd').onclick=()=>{const n=$('#emNome').value.trim(),h=$('#emHost').value.trim(),p=+$('#emPorta').value||0;if(!n||!h){emMsg('Preencha o nome e o endereço.');return}if(emEdit.length>=30){emMsg('Limite de 30 serviços.');return}
+emEdit.push({nome:n,host:h,porta:p,grupo:$('#emGrupo').value.trim()});['#emNome','#emHost','#emPorta'].forEach(i=>$(i).value='');emMsg('Adicionado: clique em Salvar lista.');empresa()};
+$('#emSalvar').onclick=async()=>{const r=await post('/api/servicos-salvar',{itens:emEdit});if(r.ok){emIni=false;emMsg('Salvo: '+r.n+' serviço(s). A primeira verificação leva até 15 segundos.');setTimeout(ciclo,800);setTimeout(ciclo,4000)}else emMsg(r.erro||'Não consegui salvar.')};
+$('#emCopiar').onclick=()=>navigator.clipboard.writeText(emResumoTxt()).then(()=>aviso('Resumo copiado.'),()=>aviso('Não consegui copiar.'));
 $('#hMais').onclick=()=>{hMax+=20;historiaUI()};$('#hFiltro').onchange=()=>{hMax=8;historiaUI()};$('#hReg').onclick=()=>$('nav button[data-a=registro]').click();
 $('#btnRemover').onclick=async()=>{await post('/api/telegram-remover');aviso('Alertas desligados.');ciclo()};
 const bloquear=()=>post('/api/sair').then(()=>location.reload(),()=>location.reload());
@@ -4615,7 +4812,26 @@ if(r.ok){['#spAtual','#spNova','#spConf'].forEach(i=>$(i).value='');aviso('Senha
 let limpar=0;$('#btnLimpar').onclick=async()=>{const b=$('#btnLimpar');if(!limpar){limpar=setTimeout(()=>{limpar=0;b.textContent='Apagar histórico e registro'},4000);b.textContent='Clique de novo para confirmar';return}
 clearTimeout(limpar);limpar=0;b.textContent='Apagar histórico e registro';await post('/api/limpar');aviso('Histórico e registro apagados.');ciclo()};
 $('#vBtn').onclick=()=>post('/api/velocidade').then(()=>{aviso('Teste de velocidade iniciado.');setTimeout(ciclo,300)});
-let hMax=8,guiaMac=null;
+let hMax=8,guiaMac=null,emEdit=null,emIni=false;
+const emFora=s=>s.estado==='fora',emStatus=s=>emFora(s)?'Fora do ar'+(s.fora_desde?' há '+duracao(s.fora_desde):''):s.estado==='lento'?'Lento · '+s.ms+' ms':s.estado==='ok'?'No ar · '+s.ms+' ms':'Verificando…';
+function duracao(q){const p=q.split(/[- :]/).map(Number),m=Math.max(0,Math.round((Date.now()-new Date(p[0],p[1]-1,p[2],p[3],p[4],p[5]))/60000));return m<1?'menos de 1 min':m<60?m+' min':Math.floor(m/60)+' h '+String(m%60).padStart(2,'0')+' min'}
+const pct=v=>v==null?'-':String(v).replace('.',',')+'%';
+function badgeEmp(){const n=(D.servicos||[]).filter(emFora).length,b=$('#nEmp');b.hidden=!n;b.textContent=n}
+function cartaoEmpresa(){const S=D.servicos||[];if(!S.length)return;const ok=S.filter(s=>s.estado==='ok'||s.estado==='lento').length,fora=S.filter(emFora).length,c=el('div','card'),v=el('div','v',ok+' de '+S.length);v.style.color=css(fora?'--bad':'--ac');
+c.append(el('span','n','Serviços da empresa'),v,el('div','mut',fora?fora+' fora do ar':'Tudo funcionando'));c.style.cursor='pointer';c.onclick=()=>{aba='empresa';mostrar()};$('#gResumo').append(c)}
+function empresa(){const S=D.servicos||[];if(!emIni){emIni=true;emEdit=S.map(s=>({nome:s.nome,host:s.host,porta:s.porta,grupo:s.grupo}))}
+const fora=S.filter(emFora).length,ok=S.filter(s=>s.estado==='ok'||s.estado==='lento').length,N=$('#emNum');N.textContent=S.length?ok+' de '+S.length:'-';N.style.color=css(!S.length?'--mut':fora?'--bad':'--ac');
+$('#emTxt').textContent=!S.length?'Nenhum serviço cadastrado ainda. Adicione abaixo.':fora?fora+' serviço(s) fora do ar agora':S.some(s=>s.estado==='?')?'Verificando…':'Tudo funcionando';
+const G=$('#emGrupos');G.textContent='';const grupos={};S.forEach(s=>(grupos[s.grupo||'Geral']=grupos[s.grupo||'Geral']||[]).push(s));
+Object.keys(grupos).sort().forEach(g=>{G.append(el('h3','',g));const gr=el('div','emg');grupos[g].sort((a,b)=>emFora(b)-emFora(a)||a.nome.localeCompare(b.nome)).forEach(s=>{const c=el('div','card emc '+(emFora(s)?'fora':s.estado)),st=el('div','st');st.append(el('i'),el('span','',s.nome));c.append(st,el('div','mut',s.host+(s.porta?':'+s.porta:' (ping)')),el('div','',emStatus(s)));
+if(s.txt)c.append(el('div','por','Por quê: '+s.txt));c.append(el('div','por',s.medido_min<30?'Disponibilidade: coletando dados (medindo há '+s.medido_min+' min)':'Disponível: 24 h '+pct(s.up24)+' · 7 dias '+pct(s.up7)));gr.append(c)});G.append(gr)});
+$('#emGrupoLista').textContent='';[...new Set(S.map(s=>s.grupo).filter(Boolean))].forEach(g=>{const o=document.createElement('option');o.value=g;$('#emGrupoLista').append(o)});
+const L=$('#emLista');L.textContent='';emEdit.forEach((s,i)=>{const r=el('div','row');r.style.marginBottom='6px';r.append(el('span','',s.nome+' · '+s.host+(s.porta?':'+s.porta:' (ping)')+(s.grupo?' · '+s.grupo:'')));const x=el('button','btn sec','Remover');x.onclick=()=>{emEdit.splice(i,1);emMsg('Lista alterada: clique em Salvar lista.');empresa()};r.append(x);L.append(r)});
+if(!emEdit.length)L.append(el('div','mut','Nenhum serviço na lista.'))}
+function emMsg(t){$('#emMsg').textContent=t}
+function emResumoTxt(){const S=D.servicos||[],h=new Date(),z=x=>String(x).padStart(2,'0'),fora=S.filter(emFora),ok=S.length-fora.length;let t='Sentinela, Empresa ('+z(h.getDate())+'/'+z(h.getMonth()+1)+' '+z(h.getHours())+':'+z(h.getMinutes())+')\n';
+if(!S.length)return t+'Nenhum serviço cadastrado.';t+='Serviços funcionando: '+ok+' de '+S.length+'\n';fora.forEach(s=>t+='FORA DO AR: '+s.nome+' ('+s.host+(s.porta?':'+s.porta:'')+')'+(s.fora_desde?' há '+duracao(s.fora_desde):'')+(s.txt?'. '+s.txt:'')+'\n');
+S.filter(s=>s.estado==='lento').forEach(s=>t+='Lento: '+s.nome+' ('+s.ms+' ms)\n');return t.trim()}
 function vigiaUI(){const V=D.roteador.vigia||{},L=$('#rvLista');L.textContent='';const alt=V.alt||[];botao($('#rvAgora'),'rotvig','Verificar agora','Verificando…');
 $('#rvAceitar').hidden=!alt.length;
 $('#rvTxt').textContent=!V.base?'Ainda não gravei o estado normal do roteador. Clique em Verificar agora (leva alguns segundos).':alt.length?('Atenção: '+alt.length+' mudança(s) no roteador desde o estado normal.'):'Nenhuma mudança: o roteador está como foi gravado.';
@@ -4642,7 +4858,7 @@ function historiaUI(){const L=$('#hLista');let it=D.historia||[];if($('#hFiltro'
 it.slice(0,hMax).forEach(i=>{const r=el('div','hi '+i.nivel);r.append(el('i'));const t=el('div','t');t.append(el('span','q',quandoTxt(i.quando)));t.append(document.createTextNode(i.titulo));r.append(t);if(i.porque){const w=el('div','w','Por quê: '+i.porque);r.append(w)}L.append(r)});
 if(!it.length)L.append(el('div','mut','Nada para mostrar ainda. Quedas, lentidão e outros fatos aparecem aqui, com a causa provável.'));
 $('#hRes').textContent=it.length>hMax?'Mostrando '+hMax+' de '+it.length:'';$('#hMais').hidden=it.length<=hMax}
-function render(){if(!D)return;cabecalho();if(aba==='geral'){geral();historiaUI()}else if(aba==='diag')diagnostico();else if(aba==='aparelhos'){if(!editando)aparelhos()}else if(aba==='seguranca')seguranca();else if(aba==='otimizacao'){otimizacao();pcInicio();reparoUI()}else if(aba==='limpeza'){limpeza();lixo()}else if(aba==='roteador'){roteador();vigiaUI()}else if(aba==='historico'){historico();dadosUso()}else if(aba==='registro')registro()}
+function render(){if(!D)return;cabecalho();badgeEmp();if(aba==='geral'){geral();historiaUI();cartaoEmpresa()}else if(aba==='empresa')empresa();else if(aba==='diag')diagnostico();else if(aba==='aparelhos'){if(!editando)aparelhos()}else if(aba==='seguranca')seguranca();else if(aba==='otimizacao'){otimizacao();pcInicio();reparoUI()}else if(aba==='limpeza'){limpeza();lixo()}else if(aba==='roteador'){roteador();vigiaUI()}else if(aba==='historico'){historico();dadosUso()}else if(aba==='registro')registro()}
 async function ciclo(){try{const rs=await fetch('/api/estado');if(rs.status===401){location.reload();return}D=await rs.json();if(D.token)TK=D.token;LAT=D.ajustes.lat_alta;if(!temaOk){temaOk=true;tema=D.ajustes.tema||'auto';aplicarTema()}else render()}catch(e){$('#ver').textContent='Painel parado';$('#sub').textContent='Abra a Sentinela de novo pelo atalho.'}}
 ciclo();setInterval(ciclo,2000);addEventListener('resize',render);
 </script></body></html>
@@ -4710,6 +4926,8 @@ def main():
     eventos.extend(ler_json(ARQ_E, []))
     quedas.extend(ler_json(ARQ_Q, []))
     fechar_quedas_orfas()
+    serv_hist.update(ler_json(ARQ_SERV, {}))
+    fechar_orfas_serv()
     vel.extend(ler_json(ARQ_V, []))
     trocar_rede(descobrir_perfil())
     log("sistema", f"Sentinela {VERSAO} iniciada.")
@@ -4724,7 +4942,7 @@ def main():
         log("seguranca", "ATENÇÃO: os arquivos do programa não conferem com os do instalador.")
     if conf("inicio_win"):
         threading.Thread(target=aplicar_inicio, args=(True,), daemon=True).start()
-    for f in (loop_trafego, loop_seg, loop_canais, loop_atualizacao, loop_dns_auto, loop_rot_vigia):
+    for f in (loop_trafego, loop_seg, loop_canais, loop_atualizacao, loop_dns_auto, loop_rot_vigia, loop_servicos):
         threading.Thread(target=f, daemon=True).start()
     for f in (loop_ident, loop_scan, loop_rede):
         threading.Thread(target=f, daemon=True).start()

@@ -1,18 +1,18 @@
 {
-  "versao": "7.3",
-  "notas": "Vigia do roteador, atalho de reparo e guia para bloquear aparelhos.",
+  "versao": "7.4",
+  "notas": "Nova aba Empresa: status dos servicos com causa provavel de cada falha.",
   "arquivos": [
     {
       "nome": "painel_rede.py",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/painel_rede.py",
-      "sha256": "11d96a7a28a53d9eca913fa31a76d6e866ff48fb895dd16bf5f3b1e93d6df803",
-      "assinatura": "96dc635d0ed732f1e10e5ab136e780178d15a15da309061cc447234471ed9f9e55b67c84d7f86e5d871e69b44ce3fa9582a04fbb1adcf0f238c3bd81e3cdfc0c"
+      "sha256": "1a4ab1d1261d634795a44121cb57e9cdfe6860a6e7833f43c085ea02b329cbc5",
+      "assinatura": "d1ba3e3e2387aa0f4edce32e2ec19ef2310d7ca10310db0a99f3d717bf36eb7e4675d90b6e153d6795620cc147567990b341e3b99772720b0bfaeeefaea7bf08"
     },
     {
       "nome": "fabricantes.bin",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/fabricantes.bin",
       "sha256": "acc8b9048c7ed14e4b44dee5fe1a704598c6b55607eda7ea8fead4ba3d363b9d",
-      "assinatura": "1af7b322a177217c689c4b86c7be7a248d71faddd2f19c892210b2a2827446b093de1b33e442bbebab32e1b39200e46fa134daa97f10919c496b587d50335b04"
+      "assinatura": "96b91e5fcf4924e984536dbcb54e2b892ed0761329c1535407f7d4c474caa1f52265d445c05f9a4bb75b1d8a19bb7b79d04dd81c5994d5757d438d13e8037801"
     }
   ]
 }
