@@ -1,18 +1,18 @@
 {
-  "versao": "8.0",
-  "notas": "Contas com usuário e senha, página de Administração, chave de recuperação, pasta protegida, painel de aparelhos com mais detalhes e reinício da conexão",
+  "versao": "8.2",
+  "notas": "Aparelhos: confiáveis e modo inventário, grupos, aviso quando sumir, linha do tempo, exportar e imprimir, uso de internet do computador. Segurança: verificação em dois passos, saída por inatividade opcional, checagem do Windows. Correção da tela de entrada.",
   "arquivos": [
     {
       "nome": "painel_rede.py",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/painel_rede.py",
-      "sha256": "74df4f9b93e781b57a1007fa6d7265337461e213c47ee04210029672421d1be7",
-      "assinatura": "cdfd6dcb3e3eadaf1e6cf3a4c9df73db29219365a7124b550b2cff4583173dd118197fd25306a4f25cb69a19692ed0a6c004a23e9f4710d51305675b43fa9f0c"
+      "sha256": "5438e3f1c35a862cde3803a74996c3b6f451602c243acf789f1027add90fa4c0",
+      "assinatura": "ba1c9516c96ce9614e08cca221624d2be704df908a0e8448882ea6730a9b83261d68d229d67e0df9702b42bf3c53a2c4791dd4c94a17e7a2ad89d21e1f729605"
     },
     {
       "nome": "fabricantes.bin",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/fabricantes.bin",
       "sha256": "acc8b9048c7ed14e4b44dee5fe1a704598c6b55607eda7ea8fead4ba3d363b9d",
-      "assinatura": "86fe538bbe7dcc1124c79b14d8d412d5e684782c4eea7fafaa6b58667b83df54529ce2abd47831ef0e72aec5acf17e3f3a85b6034589f60b091e20f1c7513f00"
+      "assinatura": "86dc938c7fa043999a60d45e633ba41b93b6684bf6668cbde0d65896bdb27193c27b858c1fe82d90d1403548293afcea2b7e1f0064171c361e0cefaeca765d0b"
     }
   ]
 }
