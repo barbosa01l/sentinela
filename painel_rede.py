@@ -16,7 +16,7 @@ try:
 except ImportError:
     winsound = None
 
-VERSAO = "8.4"
+VERSAO = "8.5"
 NOME = "Sentinela"
 INTERVALO_PING = 3      # segundos entre medições
 INTERVALO_SCAN = 60     # segundos entre varreduras de aparelhos
@@ -55,7 +55,7 @@ SID = secrets.token_urlsafe(24)   # cookie de sessão (HttpOnly, SameSite=Strict
 BASE_ALVOS = ["Roteador", "Google DNS (8.8.8.8)", "Cloudflare (1.1.1.1)", "Site (google.com)"]
 PADRAO = {"int_ping": 3, "int_scan": 60, "lat_alta": 150, "vel_on": True, "vel_min": 180,
           "alerta_novo": True, "alerta_queda": True, "bipe": True, "inicio_win": False, "extras": [], "tema": "auto",
-          "notif_win": True, "segundo_plano": False, "plano": 0, "url_versao": "", "atualizar_auto": True, "dns_auto": False, "operadora": "", "servicos": [], "aprendido": [], "aviso_login": True}
+          "notif_win": True, "segundo_plano": False, "plano": 0, "url_versao": "", "atualizar_auto": True, "dns_auto": False, "operadora": "", "servicos": [], "aprendido": [], "aviso_login": True, "resumo_on": True, "resumo_hora": 20, "resumo_ultimo": "", "lento_on": True, "lento_pct": 70, "lento_n": 3, "lento_avisado": False}
 eventos, ev_lock = [], threading.Lock()
 hist, alvos, disp = {}, {}, {}
 info = {"pc": {}, "gateway": None, "ip": None, "rede": None, "scan": None, "escaneando": False}
@@ -389,6 +389,67 @@ def avisar(texto, cat=None):
         del pendentes[:-20]
 
 
+def _min_queda(q, agora_dt):
+    try:
+        ini = datetime.strptime(q["inicio"], "%Y-%m-%d %H:%M:%S")
+        fim = datetime.strptime(q["fim"], "%Y-%m-%d %H:%M:%S") if q.get("fim") else agora_dt
+        return max(0, int((fim - ini).total_seconds() // 60))
+    except (KeyError, TypeError, ValueError):
+        return 0
+
+
+def montar_resumo(dispositivos, lista_quedas, lista_acessos, agora_dt, pc):
+    """Texto do resumo do dia (puro: só lê os dados que recebe)."""
+    hoje = agora_dt.strftime("%Y-%m-%d")
+    ap = [(m, v) for m, v in dispositivos.items() if m != "este-pc" and not v.get("meu")]
+    on = sum(1 for m, v in ap if v.get("online"))
+    falta = sum(1 for m, v in ap if not v.get("conf"))
+    novos = sum(1 for m, v in ap if str(v.get("primeira", "")).startswith(hoje))
+    qs = [q for q in lista_quedas if str(q.get("inicio", "")).startswith(hoje)]
+    mins = sum(_min_queda(q, agora_dt) for q in qs)
+    ac = [a for a in lista_acessos if str(a.get("quando", "")).startswith(hoje)]
+    ent, err = sum(1 for a in ac if a.get("tipo") == "entrou"), sum(1 for a in ac if a.get("tipo") in ("falhou", "bloqueado"))
+    l = [f"Resumo do dia {agora_dt.strftime('%d/%m')} (computador {pc})",
+         f"Aparelhos: {on} online agora de {len(ap)} conhecidos" + (f"; {falta} ainda sem conferir." if falta else "; todos conferidos."),
+         f"Aparelhos novos hoje: {novos}." if novos else "Nenhum aparelho novo hoje.",
+         (f"Quedas hoje: {len(qs)} (cerca de {mins} min no total)." if qs else "Nenhuma queda hoje."),
+         f"Painel: {ent} entrada(s)" + (f" e {err} senha(s) errada(s)." if err else ", nenhuma senha errada.")]
+    return "\n".join(l)
+
+
+def resumo_devido(c, agora_dt):
+    """True quando já passou da hora escolhida e o resumo de hoje ainda não foi enviado."""
+    if not c.get("resumo_on", True):
+        return False
+    try:
+        hora = int(c.get("resumo_hora", 20))
+    except (TypeError, ValueError):
+        hora = 20
+    return agora_dt.hour >= max(0, min(23, hora)) and c.get("resumo_ultimo", "") != agora_dt.strftime("%Y-%m-%d")
+
+
+def enviar_resumo():
+    with lock:
+        d = {m: dict(v) for m, v in disp.items()}
+    with ac_lock:
+        a = list(acessos)
+    txt = montar_resumo(d, list(quedas), a, datetime.now(), socket.gethostname()[:40])
+    avisar(txt)
+    return txt
+
+
+@resiliente
+def loop_resumo():
+    time.sleep(90)
+    while True:
+        if resumo_devido(cfg, datetime.now()) and cfg.get("tg_token") and cfg.get("tg_chat"):
+            enviar_resumo()
+            cfg["resumo_ultimo"] = datetime.now().strftime("%Y-%m-%d")
+            salvar_json(ARQ_CFG, cfg)
+            log("alerta", "Resumo do dia enviado.")
+        time.sleep(60)
+
+
 def drenar():
     if not dren_lock.acquire(False):
         return
@@ -606,6 +667,37 @@ def gargalo(r, plano=0):
     return {"nivel": nivel, "linhas": linhas}
 
 
+def velocidade_abaixo(testes, plano, pct, n):
+    """True se os últimos n testes com resultado ficaram TODOS abaixo de pct% do plano contratado."""
+    try:
+        plano, pct, n = float(plano), float(pct), max(1, int(n))
+    except (TypeError, ValueError):
+        return False
+    if plano <= 0:
+        return False
+    ult = [t.get("down") for t in testes if isinstance(t, dict) and isinstance(t.get("down"), (int, float))][-n:]
+    return len(ult) >= n and all(d < plano * pct / 100 for d in ult)
+
+
+def checar_lento():
+    """Avisa uma vez quando a internet fica abaixo do plano por vários testes seguidos, e outra quando volta ao normal."""
+    if not conf("lento_on"):
+        return
+    n, pct, plano = conf("lento_n"), conf("lento_pct"), conf("plano")
+    with lock:
+        t = list(vel)
+    if velocidade_abaixo(t, plano, pct, n):
+        if not cfg.get("lento_avisado"):
+            ult = [x["down"] for x in t if isinstance(x.get("down"), (int, float))][-max(1, int(n)):]
+            cfg["lento_avisado"] = True
+            salvar_json(ARQ_CFG, cfg)
+            avisar(f"Internet lenta: os últimos {len(ult)} testes deram em média {sum(ult) / len(ult):.0f} Mbps, abaixo de {pct}% do seu plano de {plano} Mbps.", "vigia")
+    elif cfg.get("lento_avisado") and t and isinstance(t[-1].get("down"), (int, float)) and t[-1]["down"] >= float(plano) * float(pct) / 100:
+        cfg["lento_avisado"] = False
+        salvar_json(ARQ_CFG, cfg)
+        avisar(f"A velocidade da internet voltou ao normal ({t[-1]['down']:.0f} Mbps no último teste).", "vigia")
+
+
 @resiliente
 def loop_vel():
     vel_evt.wait(45)  # dá tempo de a janela abrir
@@ -623,6 +715,7 @@ def loop_vel():
                 with lock:
                     vel.append(r)
                     salvar_json(ARQ_V, list(vel))
+                checar_lento()
                 log("velocidade", f"Velocidade: {r['down']} Mbps de download e {r['up']} Mbps de upload. {r['erro']}".strip())
             else:
                 log("velocidade", "O teste de velocidade falhou. " + r["erro"])
@@ -686,6 +779,10 @@ def acao(caminho, d, eu=None):
         salvar_json(ARQ_CFG, cfg, True)
         log("seguranca", "Modo inventário " + ("ligado: aparelhos que não são confiáveis geram aviso ao entrar." if cfg["inv_modo"] else "desligado."))
         return {"ok": True}
+    if caminho == "/api/resumo-agora":
+        if not (cfg.get("tg_token") and cfg.get("tg_chat")):
+            return {"erro": "O Telegram ainda não está configurado."}
+        return {"ok": True, "texto": enviar_resumo()}
     if caminho == "/api/conf-todos":
         with lock:
             n = 0
@@ -706,8 +803,15 @@ def acao(caminho, d, eu=None):
             return min(b, max(a, int(d[k])))
         novo = {"int_ping": lim("int_ping", 2, 30), "int_scan": lim("int_scan", 30, 600),
                 "vel_min": lim("vel_min", 15, 1440), "lat_alta": lim("lat_alta", 50, 1000)}
-        for k in ("vel_on", "alerta_novo", "alerta_queda", "bipe", "inicio_win", "notif_win", "segundo_plano", "atualizar_auto"):
+        for k in ("vel_on", "alerta_novo", "alerta_queda", "bipe", "inicio_win", "notif_win", "segundo_plano", "atualizar_auto", "resumo_on", "lento_on"):
             novo[k] = bool(d.get(k, conf(k)))
+        try:
+            novo["resumo_hora"] = min(23, max(0, int(d.get("resumo_hora", conf("resumo_hora")))))
+        except (TypeError, ValueError, OverflowError):
+            novo["resumo_hora"] = conf("resumo_hora")
+        novo["lento_pct"] = lim("lento_pct", 30, 100) if "lento_pct" in d else conf("lento_pct")
+        novo["lento_n"] = lim("lento_n", 2, 10) if "lento_n" in d else conf("lento_n")
+        novo["lento_avisado"] = conf("lento_avisado")
         novo["plano"] = lim("plano", 0, 10000) if "plano" in d else conf("plano")
         novo["operadora"] = re.sub(r"[\x00-\x1f<>&\"']", "", str(d.get("operadora", conf("operadora")))).strip()[:40]
         url = str(d.get("url_versao", conf("url_versao"))).strip()
@@ -1008,6 +1112,21 @@ def acao(caminho, d, eu=None):
 
 def conf(k):
     return cfg.get(k, PADRAO[k])
+
+
+def sanear_cfg(c):
+    """Um config.json com valor de tipo errado (editado à mão ou corrompido) volta ao padrão em vez de travar telas."""
+    n = 0
+    for k, pad in PADRAO.items():
+        if k not in c:
+            continue
+        v = c[k]
+        ok = (isinstance(v, list) if isinstance(pad, list) else isinstance(v, bool) if isinstance(pad, bool)
+              else isinstance(v, (int, float)) and not isinstance(v, bool) if isinstance(pad, (int, float)) else isinstance(v, str))
+        if not ok:
+            c[k] = list(pad) if isinstance(pad, list) else pad
+            n += 1
+    return n
 
 
 def log(tipo, texto):
@@ -3115,7 +3234,7 @@ def gerar_relatorio_operadora(dias, testes, plano, operadora, quedas_, pc_info, 
         conc.append(f"Quedas de internet (com o roteador funcionando): <b>{len(qi)}</b>, somando <b>{round(fora / 60)} minutos</b> fora do ar.")
         p.append("<div class=caixa><b>Resumo</b><ul>" + "".join(f"<li>{c}</li>" for c in conc) + "</ul></div>")
     else:
-        p.append("<div class=caixa>Ainda não há testes de velocidade neste período para esta operadora. Faça testes na aba Histórico e gere o relatório de novo.</div>")
+        p.append("<div class=caixa>Ainda não há testes de velocidade neste período para esta operadora. Faça testes na aba Velocidade e gere o relatório de novo.</div>")
     if res:
         p.append("<h2>Velocidade por operadora</h2><table><tr><th>Operadora</th><th>Testes</th><th>Download (mediana)</th><th>Mín. – Máx.</th><th>Upload (mediana)</th><th>Ping</th><th>% do plano</th></tr>")
         for nome, r in sorted(res.items()):
@@ -4388,7 +4507,7 @@ def explicar_queda(q):
             if d < 120:
                 txt.append("Queda curta: oscilação na operadora ou o modem reiniciando.")
             else:
-                txt.append("Queda longa: se acontecer de novo, olhe as luzes do modem e gere o Relatório para a operadora (aba Histórico).")
+                txt.append("Queda longa: se acontecer de novo, olhe as luzes do modem e gere o Relatório para a operadora (aba Velocidade).")
     if q.get("obs") == "repouso":
         txt.append("O computador entrou em repouso durante esta queda, então o fim real não é conhecido.")
     return ("Ainda em andamento. " if aberta else "") + " ".join(txt)
@@ -5806,7 +5925,6 @@ body{background:var(--bg);color:var(--ink);font:15px/1.5 "Segoe UI Variable Text
 aside{background:var(--side);color:var(--sideink);padding:22px 14px 16px;overflow-y:auto;display:flex;flex-direction:column;gap:4px;position:sticky;top:0;height:100vh}
 .logo{display:flex;align-items:center;gap:10px;color:#fff;font:650 18px "Segoe UI Variable Display","Segoe UI",sans-serif;margin:0 8px 24px}
 nav{display:flex;flex-direction:column;gap:2px;flex:0 1 auto;min-height:60px;overflow-y:auto}
-@media(max-height:1000px){nav button{padding:6px 12px}nav .gn{padding:7px 12px 1px!important}aside{padding-top:14px;padding-bottom:10px;gap:2px}.foot{gap:8px}}
 .cfm{display:flex;align-items:center;cursor:pointer;flex:none}.cfm input{width:20px;height:20px;cursor:pointer;accent-color:var(--ac)}
 nav .gn{font-size:10.5px;letter-spacing:.08em;text-transform:uppercase;opacity:.55;padding:12px 12px 3px}nav .gn:first-child{padding-top:2px}
 nav button{all:unset;box-sizing:border-box;cursor:pointer;display:flex;align-items:center;gap:11px;padding:10px 12px;border-radius:10px}
@@ -5890,6 +6008,50 @@ ol{padding-left:20px;margin:12px 0;max-width:64ch;color:var(--mut)}
 .senha{font:600 22px/1.3 Consolas,"Cascadia Mono",monospace;letter-spacing:.04em;background:var(--soft);border:1px dashed var(--line);border-radius:10px;padding:12px 14px;word-break:break-all;min-height:52px}
 .ck{display:flex;gap:10px;align-items:flex-start;padding:8px 0;border-bottom:1px solid var(--line)}.ck:last-child{border:0}.ck input{margin:4px 0 0}
 .rede{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:10px 0;border-bottom:1px solid var(--line)}.rede:last-child{border:0}.rede input[type=text]{flex:1;min-width:160px}
+/* ---- visual 8.5: camada de acabamento (só aparência) ---- */
+:root{--sh:0 1px 2px rgba(13,55,64,.05),0 6px 18px rgba(13,55,64,.06);--rd:14px}
+html[data-t=dark]{--sh:0 1px 2px rgba(0,0,0,.3),0 6px 18px rgba(0,0,0,.28)}
+body{background:radial-gradient(1200px 500px at 85% -10%,color-mix(in srgb,var(--ac) 9%,transparent),transparent 70%),var(--bg)}
+aside{background:linear-gradient(180deg,color-mix(in srgb,var(--side) 100%,#fff 4%),var(--side) 55%,color-mix(in srgb,var(--side) 100%,#000 18%))}
+.logo{font-size:19px;letter-spacing:-.01em}.logo svg,.logo img{filter:drop-shadow(0 2px 6px rgba(0,0,0,.25))}
+nav button{position:relative;transition:background .15s,color .15s}
+nav button:hover{background:rgba(255,255,255,.09);color:#fff}
+nav button[aria-current=true]{background:linear-gradient(90deg,rgba(255,255,255,.18),rgba(255,255,255,.08))}
+nav button[aria-current=true]::before{content:"";position:absolute;left:-14px;top:8px;bottom:8px;width:4px;border-radius:0 4px 4px 0;background:var(--ac)}
+nav .gn{opacity:.5;font-weight:600}
+.foot{gap:7px;padding:8px 4px 0;border-top:1px solid rgba(255,255,255,.1)}
+.foot #redeNome{font-size:12px!important;opacity:.85;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.seg button{padding:4px 0;font-size:12px}
+.usr{display:grid;gap:6px;margin-top:8px}.usr #quem{margin:0!important;font-size:12px!important;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;opacity:.8}
+.usr2{display:grid;grid-template-columns:1fr 1fr;gap:6px}.usr2:has(#lnkAdm[hidden]){grid-template-columns:1fr}
+.usr2 .btn{margin:0!important;width:auto!important;text-align:center;padding:6px 8px;background:rgba(255,255,255,.1);color:#fff;font-size:12.5px;border-radius:9px;transition:background .15s}
+.usr2 .btn:hover{background:rgba(255,255,255,.2)}
+main{padding:32px 38px 70px}
+.hero,.card,.pc,.tw{border-radius:var(--rd);box-shadow:var(--sh)}
+.hero{padding:28px 32px 24px;position:relative;overflow:hidden}
+.hero::before{content:"";position:absolute;inset:0 0 auto 0;height:4px;background:linear-gradient(90deg,var(--ac),color-mix(in srgb,var(--ac) 30%,var(--info)))}
+.lvl{width:16px;height:16px;box-shadow:0 0 0 6px rgba(128,128,128,.16)}
+h1{font-size:36px;letter-spacing:-.025em}
+h2{font-size:18px;margin:34px 0 14px;letter-spacing:-.01em}
+.card{transition:box-shadow .15s,transform .15s,border-color .15s}
+.grid>.card:hover,#lista .dev:hover{box-shadow:0 2px 4px rgba(13,55,64,.06),0 10px 26px rgba(13,55,64,.1);transform:translateY(-1px)}
+.stats{gap:44px}.stats b{font-size:27px;letter-spacing:-.02em}
+.v{font-size:32px;letter-spacing:-.02em}
+.btn{border-radius:10px;padding:8px 16px;font-weight:500;transition:filter .15s,transform .05s,box-shadow .15s;box-shadow:0 1px 2px rgba(13,55,64,.15)}
+.btn:hover{filter:brightness(1.12)}.btn:active{transform:translateY(1px)}.btn.sec{box-shadow:none}.btn.sec:hover{filter:brightness(.95)}
+input,select{border-radius:10px;padding:8px 11px;transition:border-color .15s,box-shadow .15s}
+input:focus,select:focus{border-color:var(--ac);box-shadow:0 0 0 3px var(--acs)}
+.tag{border-radius:99px;padding:2px 10px}
+.badge{box-shadow:0 1px 3px rgba(0,0,0,.25);font-weight:600}
+th{font-size:12px;text-transform:uppercase;letter-spacing:.05em;font-weight:600}
+tbody tr{transition:background .12s}tbody tr:hover{background:var(--soft)}
+.prog{height:12px}.hb div{height:12px}
+.aviso{box-shadow:var(--sh)}
+.hi{padding:12px 0}
+#toast{border-radius:12px;box-shadow:0 8px 28px rgba(0,0,0,.28)}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+@media(max-height:960px){nav button{padding:6px 12px}nav .gn{padding:8px 12px 1px!important}nav .gn:first-child{padding-top:0!important}aside{padding-top:14px;padding-bottom:10px;gap:2px}.logo{margin-bottom:12px}.foot{gap:5px;padding-top:6px}.usr{margin-top:4px}}
+@media(max-width:780px){nav button[aria-current=true]::before{display:none}main{padding:20px 16px 60px}.foot{border:0}}
 @media(prefers-reduced-motion:reduce){#toast{transition:none}.prog i{transition:none}}
 @media(max-width:780px){body{grid-template-columns:1fr}aside{position:static;height:auto;flex-direction:row;flex-wrap:wrap;align-items:center}nav{flex-direction:row;flex-wrap:wrap;overflow:visible}nav .gn{display:none}.logo{margin:0 12px 0 0}.foot{display:none}main{padding:18px 14px}h1{font-size:28px}}
 #invPrint{display:none}
@@ -5904,7 +6066,7 @@ ol{padding-left:20px;margin:12px 0;max-width:64ch;color:var(--mut)}
 <div class="gn" aria-hidden="true">Minha rede</div>
 <button data-a="aparelhos"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg><span>Aparelhos</span><span class="badge" id="nNovo" hidden></span></button>
 <button data-a="roteador"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="14" width="18" height="6" rx="2"/><path d="M7 17h.01M12 14V9M8.5 6.5a5 5 0 0 1 7 0"/></svg><span>Roteador</span></button>
-<button data-a="historico"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 17a8 8 0 1 1 16 0"/><path d="M12 17l4-6"/></svg><span>Histórico</span></button>
+<button data-a="historico"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 17a8 8 0 1 1 16 0"/><path d="M12 17l4-6"/></svg><span>Velocidade</span></button>
 <div class="gn" aria-hidden="true">Proteção</div>
 <button data-a="seguranca"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/><path d="M9 12l2 2 4-4"/></svg><span>Segurança</span><span class="badge" id="nSeg" hidden></span></button>
 <button data-a="empresa"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 21V5l8-2v18M12 8h8v13M8 8h.01M8 12h.01M8 16h.01M16 12h.01M16 16h.01M3 21h18"/></svg><span>Empresa</span><span class="badge" id="nEmp" hidden></span></button>
@@ -5917,7 +6079,7 @@ ol{padding-left:20px;margin:12px 0;max-width:64ch;color:var(--mut)}
 <button data-a="config"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg><span>Configurações</span></button>
 </nav>
 <div class="foot"><div class="mut" id="redeNome" style="color:#d6e8e5;font-size:12.5px"></div><div class="pill"><i id="pillDot"></i><span id="pillT">Medindo…</span></div>
-<div class="seg" role="group" aria-label="Aparência"><button data-t="auto" aria-pressed="true">Auto</button><button data-t="claro" aria-pressed="false">Claro</button><button data-t="escuro" aria-pressed="false">Escuro</button></div></div><div class="mut" id="quem" style="margin-top:10px;font-size:13px"></div><a class="btn sec" id="lnkAdm" href="/admin" hidden style="margin-top:6px;width:100%;text-align:center;text-decoration:none;display:block">Administração</a><button class="btn sec" id="btnBloq" type="button" style="margin-top:6px;width:100%">Sair</button></aside>
+<div class="seg" role="group" aria-label="Aparência"><button data-t="auto" aria-pressed="true">Auto</button><button data-t="claro" aria-pressed="false">Claro</button><button data-t="escuro" aria-pressed="false">Escuro</button></div></div><div class="usr"><div class="mut" id="quem"></div><div class="usr2"><a class="btn sec" id="lnkAdm" href="/admin" hidden style="text-decoration:none;display:block">Administração</a><button class="btn sec" id="btnBloq" type="button">Sair</button></div></div></aside>
 <main>
 <div class="aviso" id="redeAv" hidden><span id="redeAvT"></span> <button class="btn" id="redeAutBtn" style="margin-left:10px">Esta rede é minha: procurar aparelhos</button></div>
 <section id="geral"><div class="aviso" id="upd" hidden><span id="updT"></span> <button class="btn" id="updBtn" style="margin-left:10px">Atualizar agora</button></div><div class="hero"><h1><span class="lvl" id="lvl"></span><span id="ver">Medindo a conexão…</span></h1><p class="sub" id="sub"></p>
@@ -6037,6 +6199,7 @@ ol{padding-left:20px;margin:12px 0;max-width:64ch;color:var(--mut)}
 <div class="acts" style="margin-top:12px"><button class="btn" id="rtTrocou">Já troquei</button></div><div class="mut" id="rtQuando" style="margin-top:8px"></div></div>
 <h2>Lista de cuidados com o roteador</h2><div class="card"><div class="mut" id="rtProg"></div><div id="rtLista"></div></div></section>
 <section id="historico" hidden><h2 style="margin-top:0">Velocidade da internet</h2>
+<div class="row" style="margin:-4px 0 14px"><button class="btn" id="vBtnTopo" type="button">Testar agora</button><button class="btn sec" id="vAjusta" type="button">Ajustar o teste automático</button><span class="mut">Cada teste usa até cerca de 90 MB.</span></div>
 <div class="grid"><div class="card"><div class="n">Download</div><div class="v" id="vD">-</div><div class="mut" id="vData"></div></div>
 <div class="card"><div class="n">Upload</div><div class="v" id="vU">-</div></div>
 <div class="card"><button class="btn" id="vBtn">Testar agora</button><div class="mut" style="margin-top:8px" id="vNota"></div><div id="vErro" style="color:var(--bad);font-size:13px;margin-top:6px"></div></div></div>
@@ -6078,9 +6241,11 @@ ol{padding-left:20px;margin:12px 0;max-width:64ch;color:var(--mut)}
 <label>Procurar aparelhos a cada <input class="num" type="number" id="aScan" min="30" max="600"> segundos</label>
 <label>Considerar a latência alta acima de <input class="num" type="number" id="aLat" min="50" max="1000"> ms</label></div>
 <h3>Teste de velocidade</h3><div class="f"><label class="chk"><input type="checkbox" id="aVelOn">Fazer o teste automaticamente</label>
-<label>A cada <input class="num" type="number" id="aVelMin" min="15" max="1440"> minutos (cada teste usa até cerca de 90 MB)</label></div>
+<label>A cada <input class="num" type="number" id="aVelMin" min="15" max="1440"> minutos (cada teste usa até cerca de 90 MB)</label>
+<label class="chk"><input type="checkbox" id="aLento">Avisar se os últimos <input class="num" type="number" id="aLentoN" min="2" max="10" style="width:64px" aria-label="Quantidade de testes"> testes ficarem abaixo de <input class="num" type="number" id="aLentoP" min="30" max="100" style="width:72px" aria-label="Porcentagem do plano"> % do plano</label><div class="mut">Precisa do plano contratado (Mbps) preenchido mais abaixo, em "Velocidade contratada".</div></div>
 <h3>Avisos</h3><div class="f"><label class="chk"><input type="checkbox" id="aNovo">Avisar no Telegram quando entrar um aparelho novo</label>
 <label class="chk"><input type="checkbox" id="aQueda">Avisar no Telegram quando a conexão cair e voltar</label>
+<label class="chk"><input type="checkbox" id="aResumo">Enviar um resumo do dia no Telegram, depois das <input class="num" type="number" id="aResHora" min="0" max="23" style="width:64px" aria-label="Hora do resumo"> h <button class="btn sec" id="btnResumo" type="button">Enviar resumo agora</button></label>
 <label class="chk"><input type="checkbox" id="aBipe">Tocar um bipe quando entrar um aparelho novo</label>
 <label class="chk"><input type="checkbox" id="aNotif">Mostrar avisos no Windows (aparelho novo, queda e volta da conexão)</label></div>
 <h3>Computador</h3><div class="f"><label class="chk"><input type="checkbox" id="aInicio">Abrir o painel junto com o Windows</label>
@@ -6419,9 +6584,10 @@ $('#rFiltro').onchange=()=>D&&registro();
 $('#btnPasta').onclick=()=>post('/api/abrir-pasta').then(()=>aviso('Abrindo a pasta…'));
 let ex=[];
 function linhasEx(){const b=$('#extras');b.textContent='';ex.forEach((e,i)=>{const r=el('div','row'),n=el('input','g'),h=el('input','g'),x=el('button','btn sec','Remover');n.value=e.nome;h.value=e.host;n.placeholder='Nome (ex.: Servidor)';h.placeholder='Endereço (ex.: 192.168.0.10)';n.setAttribute('aria-label','Nome');h.setAttribute('aria-label','Endereço');n.oninput=()=>e.nome=n.value;h.oninput=()=>e.host=h.value;x.onclick=()=>{ex.splice(i,1);linhasEx()};r.append(n,h,x);b.append(r)})}
-function carregarAjustes(){const a=D.ajustes;$('#aPing').value=a.int_ping;$('#aScan').value=a.int_scan;$('#aLat').value=a.lat_alta;$('#aVelOn').checked=a.vel_on;$('#aVelMin').value=a.vel_min;$('#aNovo').checked=a.alerta_novo;$('#aQueda').checked=a.alerta_queda;$('#aBipe').checked=a.bipe;$('#aInicio').checked=a.inicio_win;$('#aNotif').checked=a.notif_win;$('#aSegundo').checked=a.segundo_plano;$('#aPlano').value=a.plano;$('#aOper').value=a.operadora||'';$('#aUrl').value=a.url_versao;$('#aAuto').checked=a.atualizar_auto;$('#verTxt').textContent=D.versao;$('#atuTxt').textContent=D.atualizacao.checado?'Última verificação: '+D.atualizacao.checado.slice(5,16)+(D.atualizacao.nova?' · versão '+D.atualizacao.nova+' disponível.':' · você está com a versão mais nova.'):'Nenhuma verificação ainda.';ex=a.extras.map(e=>({...e}));linhasEx()}
+function carregarAjustes(){const a=D.ajustes;$('#aPing').value=a.int_ping;$('#aScan').value=a.int_scan;$('#aLat').value=a.lat_alta;$('#aVelOn').checked=a.vel_on;$('#aVelMin').value=a.vel_min;$('#aNovo').checked=a.alerta_novo;$('#aQueda').checked=a.alerta_queda;$('#aResumo').checked=a.resumo_on;$('#aLento').checked=a.lento_on;$('#aLentoN').value=a.lento_n;$('#aLentoP').value=a.lento_pct;if(document.activeElement!==$('#aResHora'))$('#aResHora').value=a.resumo_hora;$('#aBipe').checked=a.bipe;$('#aInicio').checked=a.inicio_win;$('#aNotif').checked=a.notif_win;$('#aSegundo').checked=a.segundo_plano;$('#aPlano').value=a.plano;$('#aOper').value=a.operadora||'';$('#aUrl').value=a.url_versao;$('#aAuto').checked=a.atualizar_auto;$('#verTxt').textContent=D.versao;$('#atuTxt').textContent=D.atualizacao.checado?'Última verificação: '+D.atualizacao.checado.slice(5,16)+(D.atualizacao.nova?' · versão '+D.atualizacao.nova+' disponível.':' · você está com a versão mais nova.'):'Nenhuma verificação ainda.';ex=a.extras.map(e=>({...e}));linhasEx()}
 $('#addEx').onclick=()=>{if(ex.length<5){ex.push({nome:'',host:''});linhasEx()}};
-$('#btnAjustes').onclick=async()=>{const r=await post('/api/ajustes',{int_ping:+$('#aPing').value,int_scan:+$('#aScan').value,lat_alta:+$('#aLat').value,vel_on:$('#aVelOn').checked,vel_min:+$('#aVelMin').value,alerta_novo:$('#aNovo').checked,alerta_queda:$('#aQueda').checked,bipe:$('#aBipe').checked,inicio_win:$('#aInicio').checked,notif_win:$('#aNotif').checked,segundo_plano:$('#aSegundo').checked,plano:+$('#aPlano').value||0,operadora:$('#aOper').value.trim(),url_versao:$('#aUrl').value.trim(),atualizar_auto:$('#aAuto').checked,extras:ex});
+$('#btnResumo').onclick=async()=>{const r=await post('/api/resumo-agora');aviso(r.ok?'Resumo enviado ao Telegram.':(r.erro||'Não consegui enviar.'))};
+$('#btnAjustes').onclick=async()=>{const r=await post('/api/ajustes',{int_ping:+$('#aPing').value,int_scan:+$('#aScan').value,lat_alta:+$('#aLat').value,vel_on:$('#aVelOn').checked,vel_min:+$('#aVelMin').value,alerta_novo:$('#aNovo').checked,alerta_queda:$('#aQueda').checked,resumo_on:$('#aResumo').checked,lento_on:$('#aLento').checked,lento_n:+$('#aLentoN').value||3,lento_pct:+$('#aLentoP').value||70,resumo_hora:+$('#aResHora').value||0,bipe:$('#aBipe').checked,inicio_win:$('#aInicio').checked,notif_win:$('#aNotif').checked,segundo_plano:$('#aSegundo').checked,plano:+$('#aPlano').value||0,operadora:$('#aOper').value.trim(),url_versao:$('#aUrl').value.trim(),atualizar_auto:$('#aAuto').checked,extras:ex});
 aviso(r.ok?'Configurações salvas.':(r.erro||'Confira os valores e tente de novo.'));if(r.ok){await ciclo();carregarAjustes()}};
 $('#btnSalvar').onclick=async()=>{const r=await post('/api/config',{token:$('#tok').value,chat:$('#chat').value});aviso(r.ok?'Salvo. Clique em Enviar teste.':(r.erro||'Não foi possível salvar.'));if(r.ok){$('#tok').value='';ciclo()}};
 $('#btnTeste').onclick=async()=>{aviso('Enviando…');const r=await post('/api/telegram-teste');aviso(r.ok?'Mensagem enviada. Confira o Telegram.':'Não consegui enviar. Confira o token e o chat id, e se você mandou uma mensagem para o seu bot.')};
@@ -6459,6 +6625,7 @@ if(r.ok){['#spAtual','#spNova','#spConf'].forEach(i=>$(i).value='');aviso('Senha
 
 let limpar=0;$('#btnLimpar').onclick=async()=>{const b=$('#btnLimpar');if(!limpar){limpar=setTimeout(()=>{limpar=0;b.textContent='Apagar histórico e registro'},4000);b.textContent='Clique de novo para confirmar';return}
 clearTimeout(limpar);limpar=0;b.textContent='Apagar histórico e registro';await post('/api/limpar');aviso('Histórico e registro apagados.');ciclo()};
+$('#vBtnTopo').onclick=()=>$('#vBtn').click();$('#vAjusta').onclick=()=>$('nav button[data-a=config]').click();
 $('#vBtn').onclick=()=>post('/api/velocidade').then(()=>{aviso('Teste de velocidade iniciado.');setTimeout(ciclo,300)});
 let hMax=8,guiaMac=null,emEdit=null,emIni=false;
 const emFora=s=>s.estado==='fora',emStatus=s=>emFora(s)?'Fora do ar'+(s.fora_desde?' há '+duracao(s.fora_desde):''):s.estado==='lento'?'Lento · '+s.ms+' ms':s.estado==='ok'?'No ar · '+s.ms+' ms':'Verificando…';
@@ -6565,6 +6732,8 @@ def main():
         abrir(f"http://127.0.0.1:{ja[0]}/?k={ja[1]}")
         return
     cfg.update(ler_json(ARQ_CFG, {}))
+    if not isinstance(cfg, dict) or sanear_cfg(cfg):
+        log("sistema", "Alguns valores do arquivo de configuração estavam inválidos e voltaram ao padrão.")
     if proteger_pasta_dados():
         log("seguranca", "Pasta da Sentinela protegida: só o dono da conta, administradores do Windows e o Sistema têm acesso.")
     migrar_senha_antiga()
@@ -6594,7 +6763,7 @@ def main():
         log("seguranca", "ATENÇÃO: os arquivos do programa não conferem com os do instalador.")
     if conf("inicio_win"):
         threading.Thread(target=aplicar_inicio, args=(True,), daemon=True).start()
-    for f in (loop_trafego, loop_seg, loop_canais, loop_atualizacao, loop_dns_auto, loop_rot_vigia, loop_servicos):
+    for f in (loop_trafego, loop_seg, loop_canais, loop_atualizacao, loop_dns_auto, loop_rot_vigia, loop_servicos, loop_resumo):
         threading.Thread(target=f, daemon=True).start()
     for f in (loop_ident, loop_scan, loop_rede):
         threading.Thread(target=f, daemon=True).start()
