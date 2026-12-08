@@ -16,7 +16,7 @@ try:
 except ImportError:
     winsound = None
 
-VERSAO = "8.5"
+VERSAO = "8.6"
 NOME = "Sentinela"
 INTERVALO_PING = 3      # segundos entre medições
 INTERVALO_SCAN = 60     # segundos entre varreduras de aparelhos
@@ -3138,12 +3138,25 @@ def instalar_atualizacao():
     reiniciar()
 
 
+_ult_checagem = [0.0]
+SERVIDOR_ATIVO = [False]   # só o programa de verdade se atualiza sozinho; os testes não
+
+
+def checar_ao_entrar():
+    """Quando alguém entra no painel, confere se há versão nova (no máximo a cada 10 minutos)."""
+    if not SERVIDOR_ATIVO[0] or time.time() - _ult_checagem[0] < 600 or not conf("atualizar_auto"):
+        return
+    _ult_checagem[0] = time.time()
+    em_fundo("atualizacao", checar_atualizacao)
+
+
 @resiliente
 def loop_atualizacao():
-    time.sleep(60)
+    time.sleep(8)  # logo depois de abrir
     while True:
+        _ult_checagem[0] = time.time()
         em_fundo("atualizacao", checar_atualizacao)
-        time.sleep(6 * 3600)
+        time.sleep(3 * 3600)
 
 
 # ---- relatório ------------------------------------------------------------------
@@ -5310,6 +5323,7 @@ def entrar_painel(nome, senha, codigo=None):
         marcar_ultimo(us["nome"])
         log("sistema", f"Entrada no painel: {us['nome']} ({PAPEIS[us['papel']]}).")
         registrar_acesso("entrou", us["nome"])
+        checar_ao_entrar()
         return {"ok": True, "trocar": us["trocar"]}, criar_sessao(us["nome"], us["papel"], us["trocar"])
     registrar_acesso("bloqueado" if espera else "falhou", str(nome or "")[:40])
     if espera:
@@ -5730,7 +5744,7 @@ class H(BaseHTTPRequestHandler):
 
 
 LOGIN = r"""<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>Sentinela</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>Sentinela</title><link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 30 30'%3E%3Crect width='30' height='30' rx='8' fill='%2310a07c'/%3E%3Crect x='6' y='17' width='4' height='7' rx='1.5' fill='%23fff'/%3E%3Crect x='13' y='12' width='4' height='12' rx='1.5' fill='%23fff'/%3E%3Crect x='20' y='6' width='4' height='18' rx='1.5' fill='%23fff'/%3E%3C/svg%3E">
 <style>
 :root{--bg:#edf3f1;--panel:#fff;--soft:#f3f7f6;--ink:#0f2a2e;--mut:#5b7176;--line:#d6e2df;--ac:#10a07c;--bad:#d64545;--btn:#0d3740;--btnink:#fff}
 @media(prefers-color-scheme:dark){:root{--bg:#0a181b;--panel:#10252a;--soft:#0d1f23;--ink:#e3efed;--mut:#8ca9a9;--line:#1e3a3f;--ac:#2fd3a7;--bad:#ff6b6b;--btn:#2fd3a7;--btnink:#06221d}}
@@ -5811,7 +5825,7 @@ const vivo=()=>fetch('/api/vivo').catch(()=>{});vivo();setInterval(vivo,30000);
 """
 
 ADMIN = r"""<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>Sentinela · Administração</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>Sentinela · Administração</title><link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 30 30'%3E%3Crect width='30' height='30' rx='8' fill='%2310a07c'/%3E%3Crect x='6' y='17' width='4' height='7' rx='1.5' fill='%23fff'/%3E%3Crect x='13' y='12' width='4' height='12' rx='1.5' fill='%23fff'/%3E%3Crect x='20' y='6' width='4' height='18' rx='1.5' fill='%23fff'/%3E%3C/svg%3E">
 <style>
 :root{--bg:#edf3f1;--panel:#fff;--soft:#f3f7f6;--ink:#0f2a2e;--mut:#5b7176;--line:#d6e2df;--ac:#10a07c;--bad:#d64545;--warn:#b57e00;--btn:#0d3740;--btnink:#fff;--sec:#e2ecea}
 @media(prefers-color-scheme:dark){:root{--bg:#0a181b;--panel:#10252a;--soft:#0d1f23;--ink:#e3efed;--mut:#8ca9a9;--line:#1e3a3f;--ac:#2fd3a7;--bad:#ff6b6b;--warn:#f0b72f;--btn:#2fd3a7;--btnink:#06221d;--sec:#193338}}
@@ -5916,7 +5930,7 @@ fetch('/api/vivo').catch(()=>{});setInterval(()=>fetch('/api/vivo').catch(()=>{}
 """
 
 PAGINA = r"""<!doctype html><html lang="pt-BR" data-t="light"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>Sentinela</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>Sentinela</title><link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 30 30'%3E%3Crect width='30' height='30' rx='8' fill='%2310a07c'/%3E%3Crect x='6' y='17' width='4' height='7' rx='1.5' fill='%23fff'/%3E%3Crect x='13' y='12' width='4' height='12' rx='1.5' fill='%23fff'/%3E%3Crect x='20' y='6' width='4' height='18' rx='1.5' fill='%23fff'/%3E%3C/svg%3E">
 <style>
 :root{color-scheme:light;--bg:#edf3f1;--panel:#fff;--soft:#f3f7f6;--ink:#0f2a2e;--mut:#5b7176;--line:#d6e2df;--side:#0d3740;--sideink:#b7d1cd;--ac:#10a07c;--acs:rgba(16,160,124,.18);--warn:#d99a00;--bad:#d64545;--info:#2b6fd9;--btn:#0d3740;--btnink:#fff;--sec:#e2ecea}
 html[data-t=dark]{color-scheme:dark;--bg:#0a181b;--panel:#10252a;--soft:#0d1f23;--ink:#e3efed;--mut:#8ca9a9;--line:#1e3a3f;--side:#06141a;--sideink:#8fb3b0;--ac:#2fd3a7;--acs:rgba(47,211,167,.2);--warn:#f0b72f;--bad:#ff6b6b;--info:#6ea8ff;--btn:#2fd3a7;--btnink:#06221d;--sec:#193338}
@@ -6299,7 +6313,11 @@ c.font='22px "Segoe UI Variable Text","Segoe UI",sans-serif';c.lineWidth=2;
 [0,.5,1].forEach(f=>{const y=h-pad-f*(h-pad-36);c.strokeStyle=css('--line');c.beginPath();c.moveTo(0,y);c.lineTo(w,y);c.stroke();c.fillStyle=css('--mut');c.fillText(Math.round(mx*f),6,y-6)});
 [['down',css('--ac')],['up',css('--info')]].forEach(([k,cor])=>{c.strokeStyle=cor;c.fillStyle=cor;c.lineWidth=4;c.lineJoin='round';c.beginPath();let on=false;const pts=[];
 L.forEach((r,i)=>{if(r[k]==null){on=false;return}const x=L.length===1?w/2:i/n*(w-24)+12,y=h-pad-(r[k]/mx)*(h-pad-36);on?c.lineTo(x,y):c.moveTo(x,y);on=true;pts.push([x,y])});c.stroke();pts.forEach(([x,y])=>{c.beginPath();c.arc(x,y,6,0,7);c.fill()})})}
-function favicon(cor){if(cor===favAtual)return;favAtual=cor;const cv=document.createElement('canvas');cv.width=cv.height=32;const x=cv.getContext('2d');x.fillStyle=cor;x.beginPath();x.arc(16,16,13,0,7);x.fill();let l=$('link[rel=icon]');if(!l){l=document.createElement('link');l.rel='icon';document.head.append(l)}l.href=cv.toDataURL()}
+function favicon(cor){if(cor===favAtual)return;favAtual=cor;const cv=document.createElement('canvas');cv.width=cv.height=64;const x=cv.getContext('2d');
+x.fillStyle='#10a07c';x.beginPath();if(x.roundRect)x.roundRect(2,2,60,60,15);else x.rect(2,2,60,60);x.fill();x.fillStyle='#fff';
+[[13,36,8,15],[28,26,8,25],[43,13,8,38]].forEach(b=>{x.beginPath();if(x.roundRect)x.roundRect(b[0],b[1],b[2],b[3],3);else x.rect(b[0],b[1],b[2],b[3]);x.fill()});
+x.beginPath();x.arc(48,48,15,0,7);x.fillStyle='#fff';x.fill();x.beginPath();x.arc(48,48,11,0,7);x.fillStyle=cor;x.fill();
+let l=$('link[rel=icon]');if(!l){l=document.createElement('link');l.rel='icon';document.head.append(l)}l.href=cv.toDataURL()}
 function veredito(a){const r=a.find(x=>x.nome==='Roteador'),ext=a.filter(x=>x.nome!=='Roteador'&&!x.extra);
 if(!a.length||a.every(x=>!x.pontos.length))return[3,'Medindo a conexão…',''];
 if(r&&r.perda>=20)return[2,'O Wi-Fi ou o roteador está falhando','Perda de pacotes até o roteador: '+r.perda+'%. Chegue mais perto do roteador ou reinicie-o.'];
@@ -6674,7 +6692,7 @@ it.slice(0,hMax).forEach(i=>{const r=el('div','hi '+i.nivel);r.append(el('i'));c
 if(!it.length)L.append(el('div','mut','Nada para mostrar ainda. Quedas, lentidão e outros fatos aparecem aqui, com a causa provável.'));
 $('#hRes').textContent=it.length>hMax?'Mostrando '+hMax+' de '+it.length:'';$('#hMais').hidden=it.length<=hMax}
 function render(){if(!D)return;cabecalho();badgeEmp();if(aba==='geral'){geral();historiaUI();cartaoEmpresa()}else if(aba==='empresa')empresa();else if(aba==='diag')diagnostico();else if(aba==='aparelhos'){if(!editando)aparelhos()}else if(aba==='seguranca')seguranca();else if(aba==='otimizacao'){otimizacao();pcInicio();reparoUI()}else if(aba==='limpeza'){limpeza();lixo()}else if(aba==='roteador'){roteador();vigiaUI()}else if(aba==='historico'){historico();dadosUso()}else if(aba==='registro')registro()}
-let ultTxt='',ultRen=0,oc=0;async function ciclo(){try{const rs=await fetch('/api/estado');if(rs.status===401){location.reload();return}const tx=await rs.text();D=JSON.parse(tx);if(D.token)TK=D.token;quem();LAT=D.ajustes.lat_alta;if(!temaOk){temaOk=true;tema=D.ajustes.tema||'auto';aplicarTema();ultTxt=tx;ultRen=Date.now()}else if(tx!==ultTxt||Date.now()-ultRen>10000){ultTxt=tx;ultRen=Date.now();render()}}catch(e){ultTxt='';$('#ver').textContent='Painel parado';$('#sub').textContent='Abra a Sentinela de novo pelo atalho.'}}
+let ultTxt='',ultRen=0,oc=0;async function ciclo(){try{const rs=await fetch('/api/estado');if(rs.status===401){location.reload();return}const tx=await rs.text();D=JSON.parse(tx);if(D.token)TK=D.token;quem();LAT=D.ajustes.lat_alta;if(!temaOk){temaOk=true;tema=D.ajustes.tema||'auto';aplicarTema();ultTxt=tx;ultRen=Date.now()}else if(tx!==ultTxt||Date.now()-ultRen>10000){ultTxt=tx;ultRen=Date.now();render()}}catch(e){ultTxt='';$('#ver').textContent='Painel parado ou atualizando';$('#sub').textContent='Se uma janela nova abriu, use ela e feche esta. Se não, abra a Sentinela de novo pelo atalho.'}}
 ciclo();setInterval(()=>{if(!document.hidden||++oc%5===0)ciclo()},2000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)ciclo()});addEventListener('resize',render);
 </script></body></html>
 """
@@ -6767,6 +6785,7 @@ def main():
         threading.Thread(target=f, daemon=True).start()
     for f in (loop_ident, loop_scan, loop_rede):
         threading.Thread(target=f, daemon=True).start()
+    SERVIDOR_ATIVO[0] = True
     srv = None
     for porta in range(8080, 8095):
         try:

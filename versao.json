@@ -1,18 +1,18 @@
 {
-  "versao": "8.5",
-  "notas": "8.5: visual novo, aba Velocidade, resumo do dia no Telegram, alerta de internet lenta, proteção contra configuração inválida.",
+  "versao": "8.6",
+  "notas": "8.6: atualiza ao abrir e ao entrar, novo ícone da janela com estado, aviso na janela durante a atualização.",
   "arquivos": [
     {
       "nome": "painel_rede.py",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/painel_rede.py",
-      "sha256": "1f471828fa6feb7ea8fd0739bd27eb29dc21d8127560fda60ef3a2711f16529a",
-      "assinatura": "5b0122a9f9f76f64e64da6f3e4d10c573df3637b22bd12c73b47ead4e27851a1564ebf22d4e90a1d589ebcd2b2242b610883c5ce1aa49759f0645dec4ceb2b0f"
+      "sha256": "41722e97a74ab1d1ef1ba868c67122c2fb82c027760c58ef8e839708479c44d7",
+      "assinatura": "a4a9e3155c8615af988fe47ffd9bcb0be42499dddae4b74e5379dcc2ac145abbdd023b9d155a8866bb1cc0d5aee037116d8730c6b7c526ae40e9fcc4b3c34c0b"
     },
     {
       "nome": "fabricantes.bin",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/fabricantes.bin",
       "sha256": "acc8b9048c7ed14e4b44dee5fe1a704598c6b55607eda7ea8fead4ba3d363b9d",
-      "assinatura": "4ef46ae93eed12087ae623de4d4b21257ad02de4b9ff8df3e536b46015af4bd799c1f4a398fe53d818ae34a4da19a2f12620661217483718ddd4b64d9db65208"
+      "assinatura": "3a41ed573ce9cc0537ff0fdeaef66b7a525d1be2fda25592c50291b9fea55057a104ac2c54bd4e1c83de108e816ba21b7ec3cbf82702df8da361cb036cceab0a"
     }
   ]
 }
