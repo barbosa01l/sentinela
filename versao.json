@@ -1,18 +1,18 @@
 {
-  "versao": "7.7",
-  "notas": "Aparelhos em lista ou cartoes, painel bem mais leve (menos processos ping) e teste do roteador mais claro.",
+  "versao": "7.8",
+  "notas": "Identificacao de aparelhos: reconhece celular que troca de endereco, mostra a certeza do tipo e aprende com suas correcoes.",
   "arquivos": [
     {
       "nome": "painel_rede.py",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/painel_rede.py",
-      "sha256": "f14d5e8920b9277085dd1e6d9873fdda66ce2c684829a21469a20267898416b6",
-      "assinatura": "8ddfe64e1386ed0532753ce529340e28a0a7e405f08695ab9bd3bada1ce3770dba42281d8bbc08b4d640c4e9ab32b400d9cc74dde7ba3ce565a42f312ecfd201"
+      "sha256": "766a3dd21983401b80295a38cb1b42df2f67ae62c53ae0918169622807894ca6",
+      "assinatura": "1bfb39396c3a8142a3630aac264aaf949f19f6cc996926135b01b83da4e752e9badc008f2ec160d59c0b619322811a06f961b26dd3feac70a764c938e6e2ae06"
     },
     {
       "nome": "fabricantes.bin",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/fabricantes.bin",
       "sha256": "acc8b9048c7ed14e4b44dee5fe1a704598c6b55607eda7ea8fead4ba3d363b9d",
-      "assinatura": "8600b8506c5bd84494d915410bc6fd7b0dbbf3530b60368201d5dae39311f10c2471562ecc2ee43e4e39ffec18fa5b59fc506b76262ea5154ae619cc01ad040e"
+      "assinatura": "a503f5833705804fed211c7a280334fba0cfd1283594ebbec43849a23091dc3aab4f21f4c2ec413d336a400f113fe835e08056262f6f0ca315ee31578a515b0c"
     }
   ]
 }

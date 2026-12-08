@@ -16,7 +16,7 @@ try:
 except ImportError:
     winsound = None
 
-VERSAO = "7.7"
+VERSAO = "7.8"
 NOME = "Sentinela"
 INTERVALO_PING = 3      # segundos entre medições
 INTERVALO_SCAN = 60     # segundos entre varreduras de aparelhos
@@ -55,7 +55,7 @@ SID = secrets.token_urlsafe(24)   # cookie de sessão (HttpOnly, SameSite=Strict
 BASE_ALVOS = ["Roteador", "Google DNS (8.8.8.8)", "Cloudflare (1.1.1.1)", "Site (google.com)"]
 PADRAO = {"int_ping": 3, "int_scan": 60, "lat_alta": 150, "vel_on": True, "vel_min": 180,
           "alerta_novo": True, "alerta_queda": True, "bipe": True, "inicio_win": False, "extras": [], "tema": "auto",
-          "notif_win": True, "segundo_plano": False, "plano": 0, "url_versao": "", "atualizar_auto": True, "dns_auto": False, "operadora": "", "servicos": []}
+          "notif_win": True, "segundo_plano": False, "plano": 0, "url_versao": "", "atualizar_auto": True, "dns_auto": False, "operadora": "", "servicos": [], "aprendido": []}
 eventos, ev_lock = [], threading.Lock()
 hist, alvos, disp = {}, {}, {}
 info = {"pc": {}, "gateway": None, "ip": None, "rede": None, "scan": None, "escaneando": False}
@@ -703,14 +703,20 @@ def acao(caminho, d):
         if not MAC.match(mac) or (t and t not in TIPOS_PT):
             return {"erro": "dados inválidos"}
         with lock:
+            mudou = 0
             if mac in disp:
                 if t:
                     disp[mac]["tipo_manual"] = t
                 else:
                     disp[mac].pop("tipo_manual", None)
-                disp[mac]["tipo"], disp[mac]["tipo_motivo"] = classificar(disp[mac], disp[mac]["ip"] == info["gateway"])
+                if aprender_tipo(disp[mac], t):
+                    salvar_json(ARQ_CFG, cfg, True)
+                antes = {m: x.get("tipo") for m, x in disp.items()}
+                for m, x in disp.items():
+                    x["tipo"], x["tipo_motivo"] = classificar(x, x.get("ip") == info["gateway"])
+                mudou = sum(1 for m, x in disp.items() if m != mac and antes.get(m) != x["tipo"])
                 salvar_disp()
-        return {"ok": True}
+        return {"ok": True, "mudou": mudou}
     if caminho == "/api/reidentificar":
         with lock:
             for dd in disp.values():
@@ -1145,10 +1151,29 @@ def loop_scan():
             if susp:
                 log("seguranca", "ATENÇÃO: " + motivo)
                 avisar("Atenção: possível ataque na sua rede. " + motivo, "seguranca")
+        irmaos = {}
+        with lock:
+            cand_priv = {m: dict(d) for m, d in disp.items() if privado(m) and m != "este-pc" and m not in achados}
+            novos_priv = [(m, ip) for m, ip in achados.items() if m not in disp and privado(m) and ip != info["gateway"]][:6]
+        if cand_priv and novos_priv:
+            try:  # um celular com endereço privado pode ter trocado de endereço: confere o nome de rede antes de chamar de "novo"
+                with ThreadPoolExecutor(max_workers=4) as ex:
+                    nomes_n = list(ex.map(lambda x: [nome_host(x[1]), sonda_mdns(x[1]), sonda_nbstat(x[1])], novos_priv))
+                usados = set()
+                for (m, _), nm in zip(novos_priv, nomes_n):
+                    o = casar_privado(nm, {k: v for k, v in cand_priv.items() if k not in usados})
+                    if o:
+                        irmaos[m] = o
+                        usados.add(o)
+            except Exception:
+                irmaos = {}
         with lock:
             for mac, ip in achados.items():
                 rot = ip == info["gateway"]
-                if mac not in disp:
+                if mac not in disp and irmaos.get(mac) in disp:
+                    r_ = fundir_privado(disp, mac, ip, irmaos[mac], agora())
+                    log("aparelho", f"{r_.get('nome') or ip} voltou com outro endereço Wi-Fi privado. Não é um aparelho novo.")
+                elif mac not in disp:
                     disp[mac] = {"ip": ip, "nome": "Roteador" if rot else "", "primeira": agora(),
                                  "novo": not primeira and not rot}
                     if not primeira and not rot:
@@ -1542,6 +1567,9 @@ def classificar(d, gateway=False):
         return "computador", "este computador"
     if gateway:
         return "roteador", "é o gateway"
+    ap = tipo_aprendido(d)
+    if ap in TIPOS_PT:
+        return ap, "aprendido com sua correção"
     fab = (d.get("fab") or d.get("upnp_fab") or "").lower()
     nome = " ".join([d.get("nome") or "", d.get("host") or "", d.get("nb") or "", d.get("mdns") or "",
                      d.get("upnp_nome") or "", d.get("modelo") or ""]).lower()
@@ -1581,6 +1609,99 @@ def classificar(d, gateway=False):
     if privado(d.get("mac_real") or ""):
         return "celular", "endereço Wi-Fi privado (provável)"
     return "outro", "sem informações suficientes"
+
+
+NOMES_GENERICOS = {"iphone", "ipad", "android", "localhost", "unknown", "host", "device", "phone", "galaxy", "wifi", "espressif", "tablet", "admin", "guest"}
+
+
+def confianca_tipo(motivo):
+    """Quanto dá para confiar no tipo escolhido: alta, media ou baixa. Função pura."""
+    m = motivo or ""
+    if m in ("definido por você", "este computador", "é o gateway", "aprendido com sua correção", "pelo nome"):
+        return "alta"
+    if m.startswith(("portas", "porta de", "sincronização", "compartilhamento", "Apple com")):
+        return "media"
+    return "baixa"
+
+
+def chave_nome(d):
+    """Só as letras do nome de rede do aparelho (sem números), para reconhecer 'parecidos'. Vazio se for curto ou genérico."""
+    for k in ("mdns", "nb", "host", "upnp_nome"):
+        n = re.sub(r"[^a-z]+", "", (d.get(k) or "").lower().split(".")[0])
+        if len(n) >= 5 and n not in NOMES_GENERICOS:
+            return n
+    return ""
+
+
+def assinatura(d):
+    return {"fab": (d.get("fab") or d.get("upnp_fab") or "").lower()[:60],
+            "portas": sorted({p for p in (d.get("portas") or []) if isinstance(p, int)})[:20], "nome": chave_nome(d)}
+
+
+def casa_assinatura(a, b):
+    if a.get("nome") and a.get("nome") == b.get("nome"):
+        return True
+    return bool(a.get("fab") and a.get("portas") and a.get("fab") == b.get("fab") and a.get("portas") == b.get("portas"))
+
+
+def limpar_aprendido(lst):
+    out = []
+    for r in lst if isinstance(lst, list) else []:
+        if not isinstance(r, dict) or r.get("tipo") not in TIPOS_PT:
+            continue
+        portas = [p for p in (r.get("portas") or []) if isinstance(p, int) and not isinstance(p, bool)][:20] if isinstance(r.get("portas"), list) else []
+        out.append({"tipo": r["tipo"], "fab": str(r.get("fab") or "")[:60], "portas": portas, "nome": str(r.get("nome") or "")[:40]})
+    return out[-60:]
+
+
+def tipo_aprendido(d):
+    a = assinatura(d)
+    if not (a["nome"] or (a["fab"] and a["portas"])):
+        return None
+    for r in limpar_aprendido(cfg.get("aprendido")):
+        if casa_assinatura(a, r):
+            return r["tipo"]
+    return None
+
+
+def aprender_tipo(d, tipo):
+    """Guarda (ou, com tipo vazio, esquece) a correção do usuário para reconhecer aparelhos parecidos. True se mudou algo."""
+    a = assinatura(d)
+    if not (a["nome"] or (a["fab"] and a["portas"])):
+        return False
+    antes = limpar_aprendido(cfg.get("aprendido"))
+    novo = [r for r in antes if not casa_assinatura(a, r)]
+    if tipo in TIPOS_PT:
+        novo.append(dict(a, tipo=tipo))
+    cfg["aprendido"] = novo[-60:]
+    return cfg["aprendido"] != antes
+
+
+def _norm_nome(n):
+    n = (n or "").lower().strip().split(".")[0]
+    return n if len(n) >= 4 and n not in NOMES_GENERICOS else ""
+
+
+def casar_privado(nomes, cands):
+    """Descobre se um aparelho 'novo' com endereço privado é um conhecido que trocou de endereço.
+    nomes: nomes de rede do aparelho novo; cands: {mac: dados} de privados que sumiram. Só vale se houver exatamente um candidato."""
+    ns = {x for x in (_norm_nome(n) for n in nomes) if x}
+    if not ns:
+        return None
+    achou = [m for m, d in cands.items() if ns & {x for x in (_norm_nome(d.get(k)) for k in ("mdns", "nb", "host", "upnp_nome")) if x}]
+    return achou[0] if len(achou) == 1 else None
+
+
+def fundir_privado(disp_, novo, ip, antigo, quando):
+    """Passa o histórico do endereço antigo para o novo e remove o antigo. Mexe em disp_; chamar com o lock."""
+    velho = disp_.pop(antigo)
+    r = {"ip": ip, "primeira": velho.get("primeira", quando), "novo": bool(velho.get("novo")), "nome": velho.get("nome", ""),
+         "macs_antigos": (list(velho.get("macs_antigos") or []) + [antigo])[-5:]}
+    for k in ("tipo_manual", "intruso", "host", "nb", "mdns", "upnp_nome"):
+        if velho.get(k):
+            r[k] = velho[k]
+    disp_[novo] = r
+    return r
 
 
 def identificar(mac, ip, ssdp):
@@ -4011,7 +4132,7 @@ def estado():
                         "media": round(sum(v) / len(v)) if v else None,
                         "max": max(v) if v else None,
                         "perda": round(100 * (len(h) - len(v)) / len(h)) if h else 0})
-        return {"info": dict(info), "alvos": alv, "disp": {m: dict(d) for m, d in disp.items()},
+        return {"info": dict(info), "alvos": alv, "disp": {m: dict(d, tipo_conf=confianca_tipo(d.get("tipo_motivo"))) for m, d in disp.items()},
                 "quedas": [dict(q) for q in quedas[-50:]][::-1],
                 "vel": {"analise": ana_vel, "link": _link["v"], "lista": list(vel)[::-1], "rodando": vel_estado["rodando"], "erro": vel_estado["erro"]},
                 "tg": bool(cfg.get("tg_token") and cfg.get("tg_chat")),
@@ -4417,6 +4538,7 @@ h3{font-size:15px;margin:20px 0 4px}
 .vmodo{display:inline-flex;gap:4px}.vmodo button[aria-pressed=true]{background:var(--ac);color:#fff}
 #lista.lm{display:flex;flex-direction:column;gap:8px}
 #lista.lm .dev{display:grid;grid-template-columns:minmax(190px,1.2fr) minmax(0,2fr) minmax(250px,1fr) 80px 140px;align-items:center;gap:6px 14px;padding:10px 14px}
+#lista.lm .dev>select{grid-column:1/-1;justify-self:start}
 #lista.lm .dev .det{grid-column:1/-1;border-top:1px solid var(--bd,rgba(128,128,128,.25));padding-top:8px}
 @media(max-width:900px){#lista.lm .dev{grid-template-columns:1fr}}
 .top{display:flex;gap:10px;align-items:center}
@@ -4761,7 +4883,7 @@ d.dias.forEach(x=>{const b=el('div');b.style.cssText='flex:1;border-radius:3px 3
 const e=el('div','axis');[d.dias[0],d.dias[6],d.dias[13]].forEach(x=>e.append(el('span','',x.dia.slice(8)+'/'+x.dia.slice(5,7))));G.append(e);$('#duTxt').textContent='Últimos 14 dias (barras = baixado por dia).'}
 let rcMsg='',verMais=false,modoAp='lista';try{modoAp=localStorage.getItem('ap_modo')==='cartoes'?'cartoes':'lista'}catch(e){}
 function aparelhos(){const i=D.info,ds=Object.entries(D.disp),nov=ds.filter(([k,v])=>v.novo).length,av=$('#aviso');av.hidden=!nov;av.textContent=nov?(nov===1?'Um aparelho novo entrou na sua rede. Se não for seu, troque a senha do Wi-Fi.':nov+' aparelhos novos entraram na sua rede. Se algum não for seu, troque a senha do Wi-Fi.'):'';
-$('#dinfo').textContent=ds.filter(([k,v])=>v.online).length+' online agora'+(i.escaneando?' · procurando…':i.scan?' · última busca '+i.scan.slice(11,16):'')+(i.rede?'':' · busca desativada (rede não privada)');
+$('#dinfo').textContent=ds.filter(([k,v])=>v.online).length+' online agora'+((n=>n?' · '+n+' para confirmar o tipo':'')(ds.filter(([k,v])=>!v.meu&&k!=='este-pc'&&!v.tipo_manual&&v.tipo_conf==='baixa').length))+(i.escaneando?' · procurando…':i.scan?' · última busca '+i.scan.slice(11,16):'')+(i.rede?'':' · busca desativada (rede não privada)');
 const busca=$('#dBusca').value.trim().toLowerCase(),fil=$('#dFiltro').value;
 const L=$('#lista');L.textContent='';L.className=modoAp==='lista'?'grid lm':'grid';$('#vmLista').setAttribute('aria-pressed',String(modoAp==='lista'));$('#vmCards').setAttribute('aria-pressed',String(modoAp!=='lista'));if(!ds.length)L.append(el('div','vazio',D.rede.varrer?'Procurando aparelhos… leva cerca de 20 segundos.':'A busca de aparelhos está desligada nesta rede. Autorize pelo aviso no topo se a rede for sua.'));
 const vis=ds.filter(([m,v])=>{if(fil==='online'&&!v.online)return false;if(fil==='novo'&&!v.novo)return false;if(!busca)return true;
@@ -4772,18 +4894,20 @@ const c=el('div','card dev'+(v.novo?' novo':'')),top=el('div','top'),a=icone(tip
 inp.value=v.nome;inp.placeholder=v.nb||v.mdns||v.upnp_nome||v.host||'Dar um nome';inp.setAttribute('aria-label','Nome do aparelho '+v.ip);inp.onfocus=()=>editando=true;
 inp.onblur=async()=>{editando=false;await post('/api/nome',{mac,nome:inp.value});aviso('Nome salvo.')};inp.onkeydown=e=>{if(e.key==='Enter')inp.blur()};top.append(a,inp);c.append(top);
 const tg=el('div','tags'),tt=el('span','tag'+(v.meu?' me':''),v.meu?'Este computador':nomeTipo(v,i));if(v.tipo_motivo)tt.title='Como descobri: '+v.tipo_motivo;tg.append(tt);
-const fab=v.fab||v.upnp_fab;if(fab)tg.append(el('span','tag',fab));if(v.modelo)tg.append(el('span','tag',v.modelo));
+const fab=v.fab||v.upnp_fab;if(fab)tg.append(el('span','tag',fab));
+if(v.macs_antigos&&v.macs_antigos.length){const r=el('span','tag','Reconhecido');r.title='Este aparelho usa endereço Wi-Fi privado e trocou de endereço. Reconheci pelo nome de rede e mantive o histórico.';tg.append(r)}
+const dub=!v.meu&&mac!=='este-pc'&&!v.tipo_manual&&v.tipo_conf==='baixa';if(dub){const q=el('span','tag','Confirme o tipo');q.style.cssText='background:#fff3d6;color:#7a4b00';q.title='Não tenho certeza do que é este aparelho ('+(v.tipo_motivo||'sem dados')+'). Escolha o tipo na lista abaixo.';tg.append(q)}if(v.modelo)tg.append(el('span','tag',v.modelo));
 if(privado(mac)){const p=el('span','tag','Endereço privado');p.title='Este aparelho usa um endereço Wi-Fi privado, que pode mudar. Por isso ele pode aparecer como novo mais de uma vez, e o fabricante não dá para saber.';tg.append(p)}
 c.append(tg);
 const ch=el('div','chip'),dt=el('i');dt.style.background=v.online?css('--ac'):css('--mut');ch.append(dt,el('span','',v.online?'Online':'Offline'));
 c.append(el('div','mut',v.ip+(mac==='este-pc'?'':' · '+mac)),ch);
-const det=el('div','det'),nomes=[...new Set([v.host,v.nb,v.mdns,v.upnp_nome].filter(Boolean))];if(nomes.length)det.append(el('div','mut','Nome na rede: '+nomes.join(' · ')));
+const det=el('div','det'),nomes=[...new Set([v.host,v.nb,v.mdns,v.upnp_nome].filter(Boolean))];det.append(el('div','mut','Certeza da identificação: '+({alta:'alta',media:'média',baixa:'baixa'})[v.tipo_conf||'baixa']+(v.tipo_motivo?' ('+v.tipo_motivo+')':'')));if(nomes.length)det.append(el('div','mut','Nome na rede: '+nomes.join(' · ')));
 if(v.web)det.append(el('div','mut','Página web do aparelho: '+v.web));
 if(v.portas&&v.portas.length){const pt=el('div','tags');v.portas.forEach(p=>pt.append(el('span','tag'+([23,21,5900,5555].includes(p)?' risco':''),((D.portas||{})[p]||'Porta')+' '+p)));det.append(pt)}
 det.append(el('div','mut','Primeira vez: '+v.primeira.slice(5,16)));
 const ac=el('div','acts'),ac2=el('div','acts');
-if(!v.meu&&mac!=='este-pc'){const sel=el('select');sel.setAttribute('aria-label','Tipo do aparelho');sel.append(new Option('Tipo: automático',''));Object.entries(D.tipos).forEach(([k,n])=>sel.append(new Option(n,k)));sel.value=v.tipo_manual||'';
-sel.onfocus=()=>editando=true;sel.onblur=()=>editando=false;sel.onchange=async()=>{await post('/api/tipo',{mac,tipo:sel.value});editando=false;aviso('Tipo salvo.');ciclo()};det.append(sel);
+if(!v.meu&&mac!=='este-pc'){const sel=el('select');sel.setAttribute('aria-label','Tipo do aparelho');sel.append(new Option(dub?'Qual é este aparelho?':'Tipo: automático',''));Object.entries(D.tipos).forEach(([k,n])=>sel.append(new Option(n,k)));sel.value=v.tipo_manual||'';
+sel.onfocus=()=>editando=true;sel.onblur=()=>editando=false;sel.onchange=async()=>{const r=await post('/api/tipo',{mac,tipo:sel.value});editando=false;aviso(r&&r.mudou?'Tipo salvo. Reconheci mais '+r.mudou+' aparelho(s) parecido(s).':'Tipo salvo.');ciclo()};(dub?c:det).append(sel);
 const cp=el('button','btn sec','Copiar endereço');cp.onclick=()=>navigator.clipboard.writeText(mac).then(()=>aviso('Endereço copiado.'),()=>aviso('Não consegui copiar.'));ac2.append(cp)}
 if(!v.meu&&mac!=='este-pc'){const bl=el('button','btn sec',v.intruso?'Parar de vigiar':'Bloquear este aparelho');bl.onclick=async()=>{if(v.intruso){await post('/api/intruso',{mac,marcado:false});aviso('Deixei de vigiar.');ciclo()}else{guiaMac=mac;aparelhos()}};ac2.append(bl)}
 if(v.intruso)tg.append(el('span','tag risco',v.online?'Intruso: ainda conectado!':'Intruso: bloqueado, vigiando'));
