@@ -16,7 +16,7 @@ try:
 except ImportError:
     winsound = None
 
-VERSAO = "7.6"
+VERSAO = "7.7"
 NOME = "Sentinela"
 INTERVALO_PING = 3      # segundos entre medições
 INTERVALO_SCAN = 60     # segundos entre varreduras de aparelhos
@@ -232,10 +232,50 @@ def salvar_disp():
     salvar_json(arq_disp(), disp)
 
 
+CICLOS_CHEIA = 5  # varredura completa a cada N buscas; nas outras, só os aparelhos já conhecidos
+_varr = {"rede": None, "n": 0}
+
+
+def cutucar(ips):
+    """Manda um pacote UDP vazio a cada endereço: o Windows pergunta quem é o dono (ARP) sem abrir nenhum programa. Falhas são ignoradas."""
+    try:
+        so = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    except OSError:
+        return
+    try:
+        so.setblocking(False)
+        for ip in ips:
+            try:
+                so.sendto(b"", (ip, 9))
+            except OSError:
+                pass
+    finally:
+        so.close()
+
+
+def alvos_varredura(rede, completa):
+    """Quais endereços receberão ping nesta busca. Função pura (sem rede)."""
+    todos = [str(i) for i in rede.hosts()]
+    if completa:
+        return todos
+    with lock:
+        conh = {d.get("ip") for m, d in disp.items() if m != "este-pc"}
+    return [i for i in todos if i in conh]
+
+
 def varrer(rede):
-    ips = [str(i) for i in rede.hosts()]
-    with ThreadPoolExecutor(max_workers=64) as ex:
-        list(ex.map(lambda i: ping(i, 300), ips))
+    chave = str(rede)
+    if _varr["rede"] != chave:
+        _varr.update(rede=chave, n=0)
+    completa = _varr["n"] % CICLOS_CHEIA == 0
+    _varr["n"] += 1
+    todos = [str(i) for i in rede.hosts()]
+    if not completa:
+        cutucar(todos)
+    ips = alvos_varredura(rede, completa)
+    if ips:
+        with ThreadPoolExecutor(max_workers=64) as ex:
+            list(ex.map(lambda i: ping(i, 300), ips))
     texto = rodar(["arp", "-a"])
     arp_pares[:] = ler_arp_pares(texto, rede)
     return ler_arp(texto, rede)
@@ -4374,6 +4414,11 @@ h3{font-size:15px;margin:20px 0 4px}
 .av svg{width:21px;height:21px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 .dev{display:flex;flex-direction:column;gap:8px}.dev.novo{border-color:var(--bad);box-shadow:0 0 0 1px var(--bad)}
 .det:not([hidden]){display:flex;flex-direction:column;gap:8px}
+.vmodo{display:inline-flex;gap:4px}.vmodo button[aria-pressed=true]{background:var(--ac);color:#fff}
+#lista.lm{display:flex;flex-direction:column;gap:8px}
+#lista.lm .dev{display:grid;grid-template-columns:minmax(190px,1.2fr) minmax(0,2fr) minmax(250px,1fr) 80px 140px;align-items:center;gap:6px 14px;padding:10px 14px}
+#lista.lm .dev .det{grid-column:1/-1;border-top:1px solid var(--bd,rgba(128,128,128,.25));padding-top:8px}
+@media(max-width:900px){#lista.lm .dev{grid-template-columns:1fr}}
 .top{display:flex;gap:10px;align-items:center}
 input,select{font:inherit;color:var(--ink);padding:6px 9px;border:1px solid var(--line);border-radius:8px;background:var(--soft);min-width:0}
 input[type=text],input[type=password],input:not([type]){width:100%}
@@ -4470,7 +4515,7 @@ ol{padding-left:20px;margin:12px 0;max-width:64ch;color:var(--mut)}
 <div id="auLista" style="margin-top:12px;display:grid;gap:6px"></div><div class="mut" id="auTxt" style="margin-top:8px;font-weight:600"></div>
 <div class="acts" style="margin-top:12px"><button class="btn" id="auBtn">Verificar tudo</button></div></div></section>
 <section id="aparelhos" hidden><div class="aviso" id="aviso" hidden></div><h2 style="margin-top:0">Aparelhos conectados</h2><div class="mut" id="dinfo" style="margin-bottom:12px"></div>
-<div class="row" style="margin-bottom:14px"><input id="dBusca" type="search" autocomplete="off" placeholder="Buscar por nome, IP, fabricante ou tipo" aria-label="Buscar aparelho"><select id="dFiltro" aria-label="Filtrar aparelhos"><option value="">Todos</option><option value="online">Só online</option><option value="novo">Só novos</option></select><button class="btn sec" id="btnVerTudo" aria-expanded="false">Ver mais</button><button class="btn sec" id="btnReid">Identificar de novo</button><button class="btn sec" id="btnRot">Abrir painel do roteador</button></div><div class="grid" id="lista"></div></section>
+<div class="row" style="margin-bottom:14px"><input id="dBusca" type="search" autocomplete="off" placeholder="Buscar por nome, IP, fabricante ou tipo" aria-label="Buscar aparelho"><select id="dFiltro" aria-label="Filtrar aparelhos"><option value="">Todos</option><option value="online">Só online</option><option value="novo">Só novos</option></select><div class="vmodo" role="group" aria-label="Como mostrar os aparelhos"><button class="btn sec" id="vmLista" type="button" aria-pressed="true">Lista</button><button class="btn sec" id="vmCards" type="button" aria-pressed="false">Cartões</button></div><button class="btn sec" id="btnVerTudo" aria-expanded="false">Ver mais</button><button class="btn sec" id="btnReid">Identificar de novo</button><button class="btn sec" id="btnRot">Abrir painel do roteador</button></div><div class="grid" id="lista"></div></section>
 <section id="seguranca" hidden><h2 style="margin-top:0">Segurança da rede</h2>
 <div class="card" style="display:flex;gap:24px;align-items:center;flex-wrap:wrap"><div><div class="v" id="sgNota" style="font-size:48px;margin:0">-</div><div class="mut" id="sgTxt"></div></div>
 <div style="flex:1;min-width:220px"><div class="prog"><i id="sgBar"></i></div><div class="mut" id="sgQuando" style="margin-top:8px"></div></div>
@@ -4714,11 +4759,11 @@ function dadosUso(){const d=D.manut.dados;$('#duH').textContent=fmtB(d.hoje[0])+
 const G=$('#duGraf');G.textContent='';const mx=Math.max(1,...d.dias.map(x=>x.baixou));const w=el('div');w.style.cssText='display:flex;align-items:flex-end;gap:5px;height:90px';
 d.dias.forEach(x=>{const b=el('div');b.style.cssText='flex:1;border-radius:3px 3px 0 0;background:'+css('--info')+';height:'+Math.max(3,Math.round(86*x.baixou/mx))+'px';b.title=x.dia.slice(5)+': '+fmtB(x.baixou)+' baixados, '+fmtB(x.enviou)+' enviados';w.append(b)});G.append(w);
 const e=el('div','axis');[d.dias[0],d.dias[6],d.dias[13]].forEach(x=>e.append(el('span','',x.dia.slice(8)+'/'+x.dia.slice(5,7))));G.append(e);$('#duTxt').textContent='Últimos 14 dias (barras = baixado por dia).'}
-let verMais=false;
+let rcMsg='',verMais=false,modoAp='lista';try{modoAp=localStorage.getItem('ap_modo')==='cartoes'?'cartoes':'lista'}catch(e){}
 function aparelhos(){const i=D.info,ds=Object.entries(D.disp),nov=ds.filter(([k,v])=>v.novo).length,av=$('#aviso');av.hidden=!nov;av.textContent=nov?(nov===1?'Um aparelho novo entrou na sua rede. Se não for seu, troque a senha do Wi-Fi.':nov+' aparelhos novos entraram na sua rede. Se algum não for seu, troque a senha do Wi-Fi.'):'';
 $('#dinfo').textContent=ds.filter(([k,v])=>v.online).length+' online agora'+(i.escaneando?' · procurando…':i.scan?' · última busca '+i.scan.slice(11,16):'')+(i.rede?'':' · busca desativada (rede não privada)');
 const busca=$('#dBusca').value.trim().toLowerCase(),fil=$('#dFiltro').value;
-const L=$('#lista');L.textContent='';if(!ds.length)L.append(el('div','vazio',D.rede.varrer?'Procurando aparelhos… leva cerca de 20 segundos.':'A busca de aparelhos está desligada nesta rede. Autorize pelo aviso no topo se a rede for sua.'));
+const L=$('#lista');L.textContent='';L.className=modoAp==='lista'?'grid lm':'grid';$('#vmLista').setAttribute('aria-pressed',String(modoAp==='lista'));$('#vmCards').setAttribute('aria-pressed',String(modoAp!=='lista'));if(!ds.length)L.append(el('div','vazio',D.rede.varrer?'Procurando aparelhos… leva cerca de 20 segundos.':'A busca de aparelhos está desligada nesta rede. Autorize pelo aviso no topo se a rede for sua.'));
 const vis=ds.filter(([m,v])=>{if(fil==='online'&&!v.online)return false;if(fil==='novo'&&!v.novo)return false;if(!busca)return true;
 return [v.nome,v.host,v.nb,v.mdns,v.upnp_nome,v.modelo,v.fab,v.upnp_fab,v.ip,m,nomeTipo(v,i)].join(' ').toLowerCase().includes(busca)});
 if(ds.length&&!vis.length)L.append(el('div','vazio','Nenhum aparelho encontrado com esse filtro.'));
@@ -4745,6 +4790,8 @@ if(v.intruso)tg.append(el('span','tag risco',v.online?'Intruso: ainda conectado!
 if(v.novo){const b=el('button','btn','É meu aparelho');b.onclick=async()=>{await post('/api/nome',{mac,nome:v.nome});aviso('Aparelho confirmado.');ciclo()};ac.append(b)}
 if(ac.children.length)c.append(ac);if(ac2.children.length)det.append(ac2);det.hidden=!(verMais||guiaMac===mac);c.append(det);if(guiaMac===mac){c.style.gridColumn='1/-1';c.append(guia(mac,v))}L.append(c)})}
 $('#dBusca').oninput=$('#dFiltro').onchange=()=>D&&aparelhos();
+$('#vmLista').onclick=()=>{modoAp='lista';try{localStorage.setItem('ap_modo','lista')}catch(e){}D&&aparelhos()};
+$('#vmCards').onclick=()=>{modoAp='cartoes';try{localStorage.setItem('ap_modo','cartoes')}catch(e){}D&&aparelhos()};
 $('#btnVerTudo').onclick=()=>{verMais=!verMais;if(!verMais)guiaMac=null;$('#btnVerTudo').textContent=verMais?'Ver menos':'Ver mais';$('#btnVerTudo').setAttribute('aria-expanded',String(verMais));D&&aparelhos()};
 $('#btnReid').onclick=()=>post('/api/reidentificar').then(()=>aviso('Identificando de novo… leva alguns segundos.'));
 $('#btnRot').onclick=()=>post('/api/abrir-roteador').then(r=>aviso(r.ok?'Abrindo o painel do roteador no navegador.':(r.erro||'Não consegui abrir.')));
@@ -4802,7 +4849,7 @@ const rodar_post=(rota,o,msg)=>post(rota,o).then(r=>{aviso(r.erro||(r.ok===false
 $('#lpTudo').onclick=()=>rodar_post('/api/limpeza',{acao:'tudo'},'Limpando…');
 $('#lpRot').onclick=()=>post('/api/abrir-roteador').then(r=>aviso(r.ok?'Abrindo o painel do roteador no navegador.':(r.erro||'Não consegui abrir.')));
 function rotCarga(){const o=D.otim,b=$('#rcBox'),c=o.rot_carga,r=rodando('rotcarga');b.textContent='';botao($('#rcBtn'),'rotcarga','Testar o roteador agora','Testando… (uns 12 segundos)');
-if(!c){b.append(el('div','mut',r?'Testando… a internet vai ficar ocupada por alguns segundos.':'Ainda não testado.'));return}
+if(rcMsg)b.append(el('div','mut',rcMsg));if(!c){b.append(el('div','mut',r?'Testando… a internet vai ficar ocupada por alguns segundos.':'Ainda não testado.'));return}
 if(c.erro){b.append(el('div','mut',c.erro));return}
 const t=el('div','',c.titulo);t.style.cssText='font-weight:700;font-size:1.15em;color:'+css(NIV[c.nivel]||'--mut');b.append(t,el('div','mut',c.texto));
 const f=ms=>ms==null?'sem resposta':ms+' ms';b.append(el('div','mut','Roteador ('+c.gw+'): '+f(c.parado)+' parado, '+f(c.carregado)+' ocupado (pior resposta '+f(c.pior)+'), perda de pacotes '+c.perda+'%. Internet: '+f(c.net_parado)+' parada, '+f(c.net_carregado)+' ocupada. Carga do teste: '+c.mbps+' Mbps. Teste de '+c.quando.slice(5,16)+'.'));
@@ -4855,7 +4902,7 @@ $('#btnDnsVoltar').onclick=()=>post('/api/dns-voltar').then(r=>aviso(r.ok?'Volta
 $('#dnsAuto').onchange=e=>post('/api/dns-auto',{ligado:e.target.checked}).then(()=>aviso(e.target.checked?'Troca automática ligada.':'Troca automática desligada.'));
 $('#btnDns').onclick=()=>rodar_('/api/dns-teste','Testando o DNS…');
 $('#btnCarga').onclick=()=>rodar_('/api/carga-teste','Teste iniciado.');
-$('#rcBtn').onclick=()=>rodar_('/api/rot-carga-teste','Teste iniciado: a internet vai ficar ocupada por alguns segundos.');
+$('#rcBtn').onclick=()=>post('/api/rot-carga-teste').then(r=>{rcMsg=r.erro||(r.ok===false?'Já está testando.':'');aviso(rcMsg||'Teste iniciado: a internet vai ficar ocupada por alguns segundos.');rotCarga();setTimeout(ciclo,300);setTimeout(ciclo,2500)});
 $('#btnAtual').onclick=()=>rodar_('/api/atualizacao','Procurando…');
 $('#updBtn').onclick=()=>post('/api/atualizar-agora').then(r=>aviso(r.ok?'Instalando… a Sentinela vai reiniciar sozinha.':(r.erro||'Não consegui.')));
 let sair=0;$('#btnSair').onclick=async()=>{const b=$('#btnSair');if(!sair){sair=setTimeout(()=>{sair=0;b.textContent='Fechar o programa por completo'},4000);b.textContent='Clique de novo para confirmar';return}

@@ -1,18 +1,18 @@
 {
-  "versao": "7.6",
-  "notas": "Aparelhos com Ver mais/Ver menos e teste de quanto o roteador aguenta sob carga.",
+  "versao": "7.7",
+  "notas": "Aparelhos em lista ou cartoes, painel bem mais leve (menos processos ping) e teste do roteador mais claro.",
   "arquivos": [
     {
       "nome": "painel_rede.py",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/painel_rede.py",
-      "sha256": "6f0eb2337fda7e89840fc6b9e090628ccab590568a878468e7374437d96a6979",
-      "assinatura": "fd00135a098e6817183674ce145858ac70111476cd1c53645d97c3d6b225c03ef9d66c28d47ff589531240e5a79d9a8741acdbb55c464767200af88b34d95d0a"
+      "sha256": "f14d5e8920b9277085dd1e6d9873fdda66ce2c684829a21469a20267898416b6",
+      "assinatura": "8ddfe64e1386ed0532753ce529340e28a0a7e405f08695ab9bd3bada1ce3770dba42281d8bbc08b4d640c4e9ab32b400d9cc74dde7ba3ce565a42f312ecfd201"
     },
     {
       "nome": "fabricantes.bin",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/fabricantes.bin",
       "sha256": "acc8b9048c7ed14e4b44dee5fe1a704598c6b55607eda7ea8fead4ba3d363b9d",
-      "assinatura": "0badbd062c7158d5aafc2533f7efde20f238a51621f5be6c5957be395d6c18add390b8ec290bf25517bb47bd9ff5f22ab811647802a04b577d71da535bf7c909"
+      "assinatura": "8600b8506c5bd84494d915410bc6fd7b0dbbf3530b60368201d5dae39311f10c2471562ecc2ee43e4e39ffec18fa5b59fc506b76262ea5154ae619cc01ad040e"
     }
   ]
 }
