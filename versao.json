@@ -1,18 +1,18 @@
 {
-  "versao": "8.3",
-  "notas": "Copiar contas entre computadores (exportar e importar em Administração e na tela de entrada de uma Sentinela nova).",
+  "versao": "8.4",
+  "notas": "8.4: checklist de aparelhos (conferidos), menu organizado por grupos, registro Quem está usando com aviso no Telegram, leitura de acentos no Windows e porta exclusiva.",
   "arquivos": [
     {
       "nome": "painel_rede.py",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/painel_rede.py",
-      "sha256": "5ccca348e270a2b32a8e5f791b31beeea02b65497493ffd747baa048345d839d",
-      "assinatura": "77b1e90c552a9eab934ae65741ffdabb858c2a8f900c1b3f3897440fb79fd401a036acad96e04347417eebeb24142378c3540da511bf5787ba7d7333ad0e4604"
+      "sha256": "5f6274275c9425a4b54eb7072fd815c3e151df3590e768ab7f09a804116d99ee",
+      "assinatura": "bf123b86568630057809381898b646329bd979817d3aed75873b9e980bba962b688d55640e228df7114d854ef08cf92950f68cfd1992c91790005555dc305e0b"
     },
     {
       "nome": "fabricantes.bin",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/fabricantes.bin",
       "sha256": "acc8b9048c7ed14e4b44dee5fe1a704598c6b55607eda7ea8fead4ba3d363b9d",
-      "assinatura": "d47fa7eb8e4849da860d6ea077109b776900b1147e4bc33deb64f6de1435278476bb0e2b20c8908e812d09092c6cd6d9270b4adb7bb2e572602992b1f2acc302"
+      "assinatura": "d2fbca656322a9f47568e352e85a3f81c117b75b852f58422b1586b93c2591e8cfa337ae602a46a5677db73049e3dda73e3d57121184b9e80ba4f922b8c8620b"
     }
   ]
 }

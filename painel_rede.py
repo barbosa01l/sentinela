@@ -16,7 +16,7 @@ try:
 except ImportError:
     winsound = None
 
-VERSAO = "8.3"
+VERSAO = "8.4"
 NOME = "Sentinela"
 INTERVALO_PING = 3      # segundos entre medições
 INTERVALO_SCAN = 60     # segundos entre varreduras de aparelhos
@@ -55,7 +55,7 @@ SID = secrets.token_urlsafe(24)   # cookie de sessão (HttpOnly, SameSite=Strict
 BASE_ALVOS = ["Roteador", "Google DNS (8.8.8.8)", "Cloudflare (1.1.1.1)", "Site (google.com)"]
 PADRAO = {"int_ping": 3, "int_scan": 60, "lat_alta": 150, "vel_on": True, "vel_min": 180,
           "alerta_novo": True, "alerta_queda": True, "bipe": True, "inicio_win": False, "extras": [], "tema": "auto",
-          "notif_win": True, "segundo_plano": False, "plano": 0, "url_versao": "", "atualizar_auto": True, "dns_auto": False, "operadora": "", "servicos": [], "aprendido": []}
+          "notif_win": True, "segundo_plano": False, "plano": 0, "url_versao": "", "atualizar_auto": True, "dns_auto": False, "operadora": "", "servicos": [], "aprendido": [], "aviso_login": True}
 eventos, ev_lock = [], threading.Lock()
 hist, alvos, disp = {}, {}, {}
 info = {"pc": {}, "gateway": None, "ip": None, "rede": None, "scan": None, "escaneando": False}
@@ -79,15 +79,23 @@ def _codepage():
 CP = _codepage()
 
 
+def decodificar(b):
+    """Alguns Windows respondem em UTF-8 e outros na página de código do console: tenta UTF-8 certinho e, se não der, usa a página do console."""
+    try:
+        return b.decode("utf-8")
+    except UnicodeDecodeError:
+        try:
+            return b.decode(CP, "ignore")
+        except LookupError:
+            return b.decode("utf-8", "ignore")
+
+
 def rodar(cmd, t=10):
     try:
         b = subprocess.run(cmd, capture_output=True, timeout=t, creationflags=SEM_JANELA).stdout
     except (subprocess.TimeoutExpired, OSError):
         return ""
-    try:
-        return b.decode(CP, "ignore")
-    except LookupError:
-        return b.decode("utf-8", "ignore")
+    return decodificar(b)
 
 
 def ping(host, ms=1000):
@@ -1429,7 +1437,7 @@ def pasta_protegida():
     if not WIN:
         return None
     try:
-        out = subprocess.run(["icacls", BASE], capture_output=True, timeout=15, creationflags=SEM_JANELA).stdout.decode("cp850", "ignore")
+        out = decodificar(subprocess.run(["icacls", BASE], capture_output=True, timeout=15, creationflags=SEM_JANELA).stdout)
     except (subprocess.TimeoutExpired, OSError):
         return None
     return None if not out.strip() else not acl_aberta(out)
@@ -1841,7 +1849,7 @@ def parse_proc_net_dev(txt):
 def ler_contadores():
     try:
         if WIN:
-            out = subprocess.run(["netstat", "-e"], capture_output=True, timeout=8, creationflags=SEM_JANELA).stdout.decode("cp850", "ignore")
+            out = decodificar(subprocess.run(["netstat", "-e"], capture_output=True, timeout=8, creationflags=SEM_JANELA).stdout)
             return parse_netstat(out)
         with open("/proc/net/dev", encoding="utf-8", errors="ignore") as f:
             return parse_proc_net_dev(f.read())
@@ -3152,10 +3160,7 @@ def rodar_rc(cmd, t=25):
         r = subprocess.run(cmd, capture_output=True, timeout=t, creationflags=SEM_JANELA)
     except (subprocess.TimeoutExpired, OSError):
         return None, ""
-    try:
-        return r.returncode, (r.stdout + r.stderr).decode(CP, "ignore")
-    except LookupError:
-        return r.returncode, (r.stdout + r.stderr).decode("utf-8", "ignore")
+    return r.returncode, decodificar(r.stdout + r.stderr)
 
 
 def interpretar_limpeza(rc, texto):
@@ -4682,12 +4687,41 @@ NOME_USU = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,31}$")
 PAPEIS = {"admin": "Administrador", "leitura": "Só visualizar"}
 SO_LEITURA_OK = {"/api/sair", "/api/painel-trocar", "/api/tema", "/api/atividade", "/api/totp-iniciar", "/api/totp-ativar", "/api/totp-desativar"}
 ROTAS_USU = {"/api/usuario-criar", "/api/usuario-remover", "/api/usuario-papel", "/api/usuario-senha", "/api/recuperacao-nova",
-              "/api/sessoes-encerrar", "/api/bloqueio-liberar", "/api/usuario-totp-zerar", "/api/ocioso", "/api/contas-exportar", "/api/contas-importar"}
+              "/api/sessoes-encerrar", "/api/bloqueio-liberar", "/api/usuario-totp-zerar", "/api/ocioso", "/api/aviso-login", "/api/contas-exportar", "/api/contas-importar"}
 ALFA_CHAVE = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 sessoes = {}                 # token -> {"ini", "usuario", "papel", "trocar"}; só na memória
 sen_lock = threading.Lock()
 bloq_est = {"u": {}, "g": {"falhas": 0, "ate": 0.0}}
 ARQ_BLOQ = os.path.join(BASE, "bloqueio.json")
+ARQ_ACESSO = os.path.join(BASE, "acessos.json")
+acessos, ac_lock = [], threading.Lock()
+_ult_aviso_falha = [0.0]
+TIPOS_ACESSO = {"entrou": "Entrou", "saiu": "Saiu", "falhou": "Tentativa errada", "bloqueado": "Bloqueado por erros", "recuperou": "Recuperou o acesso", "criou": "Primeiro acesso"}
+
+
+def registrar_acesso(tipo, usuario, aviso=True):
+    """Anota quem entrou, saiu ou errou a senha, e em qual computador. Opcionalmente avisa pelo Telegram."""
+    usuario = limpar_nome_log(str(usuario or "?"))[:40]
+    pc = socket.gethostname()[:40]
+    with ac_lock:
+        acessos.append({"quando": agora(), "tipo": tipo, "usuario": usuario, "pc": pc})
+        del acessos[:-300]
+        try:
+            salvar_json(ARQ_ACESSO, acessos)
+        except OSError:
+            pass
+    if not aviso or not cfg.get("aviso_login", True) or not (cfg.get("tg_token") and cfg.get("tg_chat")):
+        return
+    if tipo == "falhou":
+        if time.time() - _ult_aviso_falha[0] < 300:
+            return
+        _ult_aviso_falha[0] = time.time()
+    txt = {"entrou": f"{usuario} entrou na Sentinela", "saiu": f"{usuario} saiu da Sentinela", "falhou": f"Alguém errou a senha do usuário '{usuario}' na Sentinela",
+           "bloqueado": f"Muitas tentativas erradas no usuário '{usuario}'", "recuperou": f"{usuario} recuperou o acesso com a chave", "criou": f"{usuario} criou o primeiro acesso"}.get(tipo)
+    if txt:
+        pendentes.append(f"{txt} (computador {pc}, {agora()[11:16]}).")
+        del pendentes[:-20]
+
 SENHAS_FRACAS = {"12345678", "123456789", "1234567890", "87654321", "11111111", "00000000", "password", "senha123",
                  "senha1234", "12341234", "qwertyui", "qwerty123", "abc12345", "sentinela", "sentinela1", "sentinela123",
                  "admin123", "administrador", "mudar123", "brasil123", "internet", "roteador", "a1b2c3d4"}
@@ -5156,7 +5190,9 @@ def entrar_painel(nome, senha, codigo=None):
     if ok:
         marcar_ultimo(us["nome"])
         log("sistema", f"Entrada no painel: {us['nome']} ({PAPEIS[us['papel']]}).")
+        registrar_acesso("entrou", us["nome"])
         return {"ok": True, "trocar": us["trocar"]}, criar_sessao(us["nome"], us["papel"], us["trocar"])
+    registrar_acesso("bloqueado" if espera else "falhou", str(nome or "")[:40])
     if espera:
         return {"erro": "Muitas tentativas seguidas: aguarde.", "espera": espera}, None
     return {"erro": "Usuário ou senha incorretos."}, None
@@ -5174,6 +5210,7 @@ def criar_primeiro_admin(nome, senha, confirma):
         chave, rec = nova_chave()
         gravar_usuarios([novo_usuario(nome, senha, "admin", "instalação")], rec)
     log("seguranca", f"Primeiro administrador criado: {nome}.")
+    registrar_acesso("criou", nome)
     return {"ok": True, "chave": chave}, criar_sessao(nome, "admin")
 
 
@@ -5236,6 +5273,7 @@ def recuperar_acesso(chave, nome, nova, confirma):
         registrar_sucesso(nl)
     encerrar_sessoes(usuario=nome_ok)
     log("seguranca", f"Acesso recuperado com a chave de recuperação: {nome_ok}.")
+    registrar_acesso("recuperou", nome_ok, False)
     avisar(f"A senha do usuário '{nome_ok}' foi redefinida com a chave de recuperação do painel.", "seguranca")
     return {"ok": True, "chave": chave_nova}, criar_sessao(nome_ok, papel)
 
@@ -5260,6 +5298,11 @@ def gerir_usuarios(caminho, d, sess):
         return {"ok": True, "arquivo": arq}
     if caminho == "/api/contas-importar":
         return importar_contas(d.get("arquivo"))
+    if caminho == "/api/aviso-login":
+        cfg["aviso_login"] = bool(d.get("on"))
+        salvar_json(ARQ_CFG, cfg, True)
+        log("seguranca", f"{adm} " + ("ligou" if cfg["aviso_login"] else "desligou") + " o aviso de cada entrada pelo Telegram.")
+        return {"ok": True}
     if caminho == "/api/ocioso":
         try:
             m = int(d.get("minutos", 0))
@@ -5352,7 +5395,10 @@ def dados_admin():
         bl = [{"nome": k, "falhas": v["falhas"], "seg": int(v["ate"] - t)} for k, v in bloq_est["u"].items() if v["ate"] > t]
     with ev_lock:
         aud = [e for e in eventos if e["tipo"] == "seguranca" or e["texto"].startswith(("Entrada no painel", "Saída do painel"))][-120:][::-1]
-    return {"ocioso": cfg.get("ocioso_min", 0), "usuarios": usuarios_publico(), "sessoes": ses, "bloqueios": bl, "auditoria": aud, "recup": bool(ler_recup()),
+    with ac_lock:
+        acc = [dict(a, nome=TIPOS_ACESSO.get(a["tipo"], a["tipo"])) for a in acessos[-100:]][::-1]
+    return {"acessos": acc, "aviso_login": bool(cfg.get("aviso_login", True)), "tg": bool(cfg.get("tg_token") and cfg.get("tg_chat")),
+            "ocioso": cfg.get("ocioso_min", 0), "usuarios": usuarios_publico(), "sessoes": ses, "bloqueios": bl, "auditoria": aud, "recup": bool(ler_recup()),
             "papeis": PAPEIS, "regras": {"min": PAINEL_SENHA_MIN}}
 
 
@@ -5364,7 +5410,13 @@ def usuarios_publico():
 class Servidor(ThreadingHTTPServer):
     """Servidor local com teto de conexões ao mesmo tempo: um programa mal-comportado não consegue esgotar o computador."""
     daemon_threads = True
+    allow_reuse_address = os.name != "nt"   # no Windows, SO_REUSEADDR deixa outro programa abrir a MESMA porta e atender no nosso lugar
     _vagas = threading.BoundedSemaphore(48)
+
+    def server_bind(self):
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)  # só nós ficamos com a porta
+        super().server_bind()
 
     def process_request(self, request, client_address):
         if not self._vagas.acquire(blocking=False):
@@ -5539,6 +5591,8 @@ class H(BaseHTTPRequestHandler):
                 with sen_lock:
                     sessoes.pop(encerrar_sessoes_do_cookie, None)
                 log("sistema", "Saída do painel" + (f": {sess['usuario']}." if sess else "."))
+                if sess:
+                    registrar_acesso("saiu", sess["usuario"])
                 return self.enviar(b'{"ok":true}', "application/json", 200,
                                    [("Set-Cookie", "auth=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")])
             if caminho == "/api/painel-trocar":
@@ -5678,6 +5732,10 @@ button.s,a.b.s{background:var(--sec);color:var(--ink)}button.r{background:var(--
 <section><h2>Copiar contas para outro computador</h2>
 <p class="mut">Cada computador tem as suas próprias contas. Para ter as mesmas em outro computador, baixe o arquivo aqui e importe lá (na tela de entrada de uma Sentinela nova, ou aqui mesmo em outra já usada). A senha de cada pessoa vai embaralhada: ninguém consegue ler. A verificação em dois passos não é copiada, cada um liga de novo. Mudanças feitas depois não se copiam sozinhas: baixe de novo. Apague o arquivo depois de usar e não o envie por e-mail ou mensagem.</p>
 <div class="row"><button id="ctExp" type="button">Baixar arquivo de contas</button><button id="ctImpBt" class="s" type="button">Importar arquivo de contas</button><input id="ctImp" type="file" accept=".sentinela,.json,application/json" hidden></div></section>
+<section><h2>Quem está usando</h2>
+<p class="mut">Toda entrada, saída e senha errada fica anotada aqui, com o computador onde aconteceu. Cada computador tem o seu registro; para ver de qualquer lugar, ligue o aviso pelo Telegram: cada entrada chega no seu celular.</p>
+<label class="chk"><input type="checkbox" id="avL"> Avisar pelo Telegram a cada entrada, saída e senha errada</label><p class="mut" id="avLt"></p>
+<div class="cx"><table><thead><tr><th>Quando</th><th>Quem</th><th>O que</th><th>Computador</th></tr></thead><tbody id="ac"></tbody></table></div></section>
 <section><h2>Saída automática por inatividade</h2>
 <p class="mut">Hoje fica desligada: o painel só bloqueia quando a pessoa sai. Se ligar, quem ficar parado pelo tempo escolhido precisa entrar de novo. 0 = desligada.</p>
 <div class="row"><input id="oc" type="number" min="0" max="480" style="width:110px" aria-label="Minutos de inatividade"><span class="mut">minutos</span><button id="ocSalvar" class="s" type="button">Salvar</button></div></section>
@@ -5703,6 +5761,7 @@ $('#ctImpBt').onclick=()=>{if(!$('#adm').value){msg('Digite a sua senha no campo
 $('#ctImp').onchange=async e=>{const f=e.target.files[0];e.target.value='';if(!f)return;if(f.size>60000){msg('Arquivo grande demais para ser um arquivo de contas.');return}
 let o;try{o=JSON.parse(await f.text())}catch(x){msg('Este arquivo não é válido.');return}
 const r=await post('/api/contas-importar',{arquivo:o,senha_admin:$('#adm').value});if(r.ok){msg(r.novos+' conta(s) nova(s) importada(s)'+(r.ja_existiam?' ('+r.ja_existiam+' já existia(m) aqui e não foi(ram) alterada(s))':'')+'.',1);await carregar()}else msg(r.erro||'Não consegui importar.')};
+$('#avL').onchange=()=>agir('/api/aviso-login',{on:$('#avL').checked},'Salvo.').then(r=>{if(!r||!r.ok)carregar()});
 $('#ocSalvar').onclick=()=>agir('/api/ocioso',{minutos:parseInt($('#oc').value||'0',10)},'Salvo.');
 $('#rcNova').onclick=async()=>{const r=await agir('/api/recuperacao-nova',{},'Nova chave gerada.');if(r&&r.chave){$('#chaveTxt').textContent=r.chave;$('#chaveBox').style.display='block'}};
 function btn(t,c,f){const b=el('button',c,t);b.type='button';b.onclick=f;return b}
@@ -5722,6 +5781,9 @@ for(const x of D.sessoes){const tr=el('tr');tr.append(el('td','',x.usuario),el('
 if(x.usuario.toLowerCase()!==EU.toLowerCase())t.append(btn('Encerrar','s',()=>agir('/api/sessoes-encerrar',{nome:x.usuario},'Sessões encerradas.')));else t.append(el('span','mut','você'));tr.append(t);se.append(tr)}
 const bl=$('#bl');bl.replaceChildren();
 for(const b of D.bloqueios){const r=el('div','row');r.append(el('span','tag w2','bloqueado'),el('span','',b.nome+': '+b.falhas+' erros seguidos, espera de '+b.seg+' s'),btn('Liberar','s',()=>agir('/api/bloqueio-liberar',{nome:b.nome},'Bloqueio liberado.')));bl.append(r)}
+const ac=$('#ac');ac.replaceChildren();for(const a of D.acessos){const tr=el('tr');tr.append(el('td','mut',a.quando.slice(5,16)),el('td','',a.usuario),el('td','',a.nome),el('td','mut',a.pc));ac.append(tr)}
+if(!D.acessos.length){const tr=el('tr');tr.append(el('td','mut','Nenhum acesso registrado ainda.'));ac.append(tr)}
+$('#avL').checked=!!D.aviso_login;$('#avLt').textContent=D.tg?'Telegram configurado neste computador.':'O Telegram ainda não está configurado neste computador (Configurações → Alertas). Sem ele, o aviso não é enviado.';
 const au=$('#au');au.replaceChildren();
 for(const e of D.auditoria){const tr=el('tr');tr.append(el('td','mut',e.quando),el('td','',e.texto));au.append(tr)}
 if(!D.auditoria.length){const tr=el('tr');tr.append(el('td','mut','Nenhum registro ainda.'));au.append(tr)}}
@@ -5741,9 +5803,12 @@ PAGINA = r"""<!doctype html><html lang="pt-BR" data-t="light"><head><meta charse
 html[data-t=dark]{color-scheme:dark;--bg:#0a181b;--panel:#10252a;--soft:#0d1f23;--ink:#e3efed;--mut:#8ca9a9;--line:#1e3a3f;--side:#06141a;--sideink:#8fb3b0;--ac:#2fd3a7;--acs:rgba(47,211,167,.2);--warn:#f0b72f;--bad:#ff6b6b;--info:#6ea8ff;--btn:#2fd3a7;--btnink:#06221d;--sec:#193338}
 *{box-sizing:border-box;margin:0}
 body{background:var(--bg);color:var(--ink);font:15px/1.5 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;display:grid;grid-template-columns:240px 1fr;min-height:100vh;font-variant-numeric:tabular-nums}
-aside{background:var(--side);color:var(--sideink);padding:22px 14px 16px;display:flex;flex-direction:column;gap:4px;position:sticky;top:0;height:100vh}
+aside{background:var(--side);color:var(--sideink);padding:22px 14px 16px;overflow-y:auto;display:flex;flex-direction:column;gap:4px;position:sticky;top:0;height:100vh}
 .logo{display:flex;align-items:center;gap:10px;color:#fff;font:650 18px "Segoe UI Variable Display","Segoe UI",sans-serif;margin:0 8px 24px}
-nav{display:flex;flex-direction:column;gap:2px}
+nav{display:flex;flex-direction:column;gap:2px;flex:0 1 auto;min-height:60px;overflow-y:auto}
+@media(max-height:1000px){nav button{padding:6px 12px}nav .gn{padding:7px 12px 1px!important}aside{padding-top:14px;padding-bottom:10px;gap:2px}.foot{gap:8px}}
+.cfm{display:flex;align-items:center;cursor:pointer;flex:none}.cfm input{width:20px;height:20px;cursor:pointer;accent-color:var(--ac)}
+nav .gn{font-size:10.5px;letter-spacing:.08em;text-transform:uppercase;opacity:.55;padding:12px 12px 3px}nav .gn:first-child{padding-top:2px}
 nav button{all:unset;box-sizing:border-box;cursor:pointer;display:flex;align-items:center;gap:11px;padding:10px 12px;border-radius:10px}
 nav button svg{flex:none;width:19px;height:19px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 nav button span:first-of-type{flex:1}
@@ -5751,7 +5816,7 @@ nav button:hover{background:rgba(255,255,255,.07)}
 nav button[aria-current=true]{background:rgba(255,255,255,.14);color:#fff}
 nav button:focus-visible,.seg button:focus-visible{outline:2px solid #fff;outline-offset:1px}
 .badge{background:var(--bad);color:#fff;border-radius:99px;font-size:12px;padding:0 8px;line-height:20px}
-.foot{margin-top:auto;display:grid;gap:12px;padding:0 4px}
+.foot{margin-top:auto;flex:none;display:grid;gap:12px;padding:0 4px}
 .pill{display:flex;align-items:center;gap:9px;font-size:13px;color:#d6e8e5}
 .pill i{width:10px;height:10px;border-radius:50%;background:#7d9996}
 .seg{display:grid;grid-template-columns:repeat(3,1fr);background:rgba(255,255,255,.08);border-radius:9px;padding:3px}
@@ -5826,22 +5891,27 @@ ol{padding-left:20px;margin:12px 0;max-width:64ch;color:var(--mut)}
 .ck{display:flex;gap:10px;align-items:flex-start;padding:8px 0;border-bottom:1px solid var(--line)}.ck:last-child{border:0}.ck input{margin:4px 0 0}
 .rede{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:10px 0;border-bottom:1px solid var(--line)}.rede:last-child{border:0}.rede input[type=text]{flex:1;min-width:160px}
 @media(prefers-reduced-motion:reduce){#toast{transition:none}.prog i{transition:none}}
-@media(max-width:780px){body{grid-template-columns:1fr}aside{position:static;height:auto;flex-direction:row;flex-wrap:wrap;align-items:center}nav{flex-direction:row;flex-wrap:wrap}.logo{margin:0 12px 0 0}.foot{display:none}main{padding:18px 14px}h1{font-size:28px}}
+@media(max-width:780px){body{grid-template-columns:1fr}aside{position:static;height:auto;flex-direction:row;flex-wrap:wrap;align-items:center}nav{flex-direction:row;flex-wrap:wrap;overflow:visible}nav .gn{display:none}.logo{margin:0 12px 0 0}.foot{display:none}main{padding:18px 14px}h1{font-size:28px}}
 #invPrint{display:none}
 @media print{body.imprimindo>*:not(#invPrint){display:none!important}body.imprimindo{display:block;background:#fff;color:#000}body.imprimindo #invPrint{display:block}
 #invPrint table{width:100%;border-collapse:collapse;font-size:11px}#invPrint th,#invPrint td{border:1px solid #999;padding:3px 5px;text-align:left}#invPrint h2{margin:0 0 6px;font-size:16px}}
 </style></head><body>
 <aside><div class="logo"><svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true"><rect width="30" height="30" rx="8" fill="#10a07c"/><rect x="6" y="17" width="4" height="7" rx="1.5" fill="#fff"/><rect x="13" y="12" width="4" height="12" rx="1.5" fill="#fff"/><rect x="20" y="6" width="4" height="18" rx="1.5" fill="#fff"/></svg><span>Sentinela<small id="verMarca" style="display:block;font-size:11px;font-weight:400;opacity:.7"></small></span></div>
 <nav id="nav">
+<div class="gn" aria-hidden="true">Início</div>
 <button data-a="geral" aria-current="true"><svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="3 12 7 12 10 4 14 20 17 12 21 12"/></svg><span>Visão geral</span></button>
 <button data-a="diag"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span>Diagnóstico</span></button>
+<div class="gn" aria-hidden="true">Minha rede</div>
 <button data-a="aparelhos"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg><span>Aparelhos</span><span class="badge" id="nNovo" hidden></span></button>
-<button data-a="empresa"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 21V5l8-2v18M12 8h8v13M8 8h.01M8 12h.01M8 16h.01M16 12h.01M16 16h.01M3 21h18"/></svg><span>Empresa</span><span class="badge" id="nEmp" hidden></span></button>
-<button data-a="seguranca"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/><path d="M9 12l2 2 4-4"/></svg><span>Segurança</span><span class="badge" id="nSeg" hidden></span></button>
-<button data-a="otimizacao"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2L4 14h7l-1 8 9-12h-7z"/></svg><span>Otimização</span></button>
-<button data-a="limpeza"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/></svg><span>Limpeza</span></button>
 <button data-a="roteador"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="14" width="18" height="6" rx="2"/><path d="M7 17h.01M12 14V9M8.5 6.5a5 5 0 0 1 7 0"/></svg><span>Roteador</span></button>
 <button data-a="historico"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 17a8 8 0 1 1 16 0"/><path d="M12 17l4-6"/></svg><span>Histórico</span></button>
+<div class="gn" aria-hidden="true">Proteção</div>
+<button data-a="seguranca"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/><path d="M9 12l2 2 4-4"/></svg><span>Segurança</span><span class="badge" id="nSeg" hidden></span></button>
+<button data-a="empresa"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 21V5l8-2v18M12 8h8v13M8 8h.01M8 12h.01M8 16h.01M16 12h.01M16 16h.01M3 21h18"/></svg><span>Empresa</span><span class="badge" id="nEmp" hidden></span></button>
+<div class="gn" aria-hidden="true">Manutenção</div>
+<button data-a="otimizacao"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2L4 14h7l-1 8 9-12h-7z"/></svg><span>Otimização</span></button>
+<button data-a="limpeza"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/></svg><span>Limpeza</span></button>
+<div class="gn" aria-hidden="true">Sistema</div>
 <button data-a="registro"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg><span>Registro</span></button>
 <button data-a="alertas"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 16v-5a6 6 0 0 1 12 0v5l2 2H4z"/><path d="M10 21h4"/></svg><span>Alertas</span></button>
 <button data-a="config"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg><span>Configurações</span></button>
@@ -5892,7 +5962,8 @@ ol{padding-left:20px;margin:12px 0;max-width:64ch;color:var(--mut)}
 <div id="auLista" style="margin-top:12px;display:grid;gap:6px"></div><div class="mut" id="auTxt" style="margin-top:8px;font-weight:600"></div>
 <div class="acts" style="margin-top:12px"><button class="btn" id="auBtn">Verificar tudo</button></div></div></section>
 <section id="aparelhos" hidden><div class="aviso" id="aviso" hidden></div><h2 style="margin-top:0">Aparelhos conectados</h2><div class="mut" id="dinfo" style="margin-bottom:12px"></div>
-<div class="row" style="margin-bottom:14px"><input id="dBusca" type="search" autocomplete="off" placeholder="Buscar por nome, IP, fabricante ou tipo" aria-label="Buscar aparelho"><select id="dFiltro" aria-label="Filtrar aparelhos"><option value="">Todos</option><option value="online">Só online</option><option value="novo">Só novos</option><option value="desc">Só desconhecidos</option><option value="conf">Só confiáveis</option><option value="vig">Só vigiados</option></select><select id="dGrupo" aria-label="Filtrar por grupo" hidden></select><div class="vmodo" role="group" aria-label="Como mostrar os aparelhos"><button class="btn sec" id="vmLista" type="button" aria-pressed="true">Lista</button><button class="btn sec" id="vmCards" type="button" aria-pressed="false">Cartões</button></div><button class="btn sec" id="btnVerTudo" aria-expanded="false">Ver mais</button><button class="btn sec" id="btnReid">Identificar de novo</button><button class="btn sec" id="btnRot">Abrir painel do roteador</button></div><div class="card" id="usoPc" hidden style="margin-bottom:14px"></div>
+<div class="row" style="margin-bottom:14px"><input id="dBusca" type="search" autocomplete="off" placeholder="Buscar por nome, IP, fabricante ou tipo" aria-label="Buscar aparelho"><select id="dFiltro" aria-label="Filtrar aparelhos"><option value="">Todos</option><option value="online">Só online</option><option value="novo">Só novos</option><option value="desc">Só desconhecidos</option><option value="falta">Faltam conferir</option><option value="conf">Só conferidos</option><option value="vig">Só vigiados</option></select><select id="dGrupo" aria-label="Filtrar por grupo" hidden></select><div class="vmodo" role="group" aria-label="Como mostrar os aparelhos"><button class="btn sec" id="vmLista" type="button" aria-pressed="true">Lista</button><button class="btn sec" id="vmCards" type="button" aria-pressed="false">Cartões</button></div><button class="btn sec" id="btnVerTudo" aria-expanded="false">Ver mais</button><button class="btn sec" id="btnReid">Identificar de novo</button><button class="btn sec" id="btnRot">Abrir painel do roteador</button></div><div class="card" id="usoPc" hidden style="margin-bottom:14px"></div>
+<div class="card" id="chkBox" style="margin-bottom:14px" hidden><div class="row" style="justify-content:space-between;flex-wrap:wrap"><b id="chkT"></b><span class="row"><button class="btn sec" id="chkFalta" type="button">Ver só os que faltam</button></span></div><div id="chkBarra" role="progressbar" aria-valuemin="0" aria-valuemax="100" style="height:10px;border-radius:6px;background:var(--line);overflow:hidden;margin:8px 0 4px"><div id="chkFill" style="height:100%;width:0;background:var(--ac)"></div></div><div class="mut" id="chkD">Marque a caixa de cada aparelho que você reconhece como seu.</div></div>
 <div class="row" id="invBar" style="margin-bottom:8px;flex-wrap:wrap"><button class="btn sec" id="invModo" type="button" aria-pressed="false">Modo inventário: desligado</button><button class="btn sec" id="invTodos" type="button">Marcar todos como confiáveis</button><button class="btn sec" id="invCsv" type="button">Exportar inventário (CSV)</button><button class="btn sec" id="invImp" type="button">Imprimir inventário</button></div>
 <div class="mut" id="invAjuda" style="margin-bottom:12px;max-width:80ch"></div><datalist id="dlGrupos"></datalist>
 <div class="grid" id="lista"></div></section>
@@ -6159,14 +6230,20 @@ if(gsel.dataset.k!==gk){const gv=gsel.value;gsel.textContent='';gsel.append(new 
 const dl=$('#dlGrupos');dl.textContent='';gs.forEach(g=>{const o=document.createElement('option');o.value=g;dl.append(o)})}
 gsel.hidden=!gs.length;const gr=gsel.value;
 usoUI();invUI(ds);
+{const cs=ds.filter(([m,v])=>!v.meu&&m!=='este-pc'),ok=cs.filter(([m,v])=>v.conf).length,pc=cs.length?Math.round(100*ok/cs.length):0;$('#chkBox').hidden=!cs.length;
+$('#chkT').textContent=ok+' de '+cs.length+' aparelhos conferidos';$('#chkFill').style.width=pc+'%';$('#chkBarra').setAttribute('aria-valuenow',pc);
+$('#chkD').textContent=ok===cs.length?'Tudo conferido: se aparecer um aparelho novo, você será avisado.':'Faltam '+(cs.length-ok)+'. Marque a caixa dos que você reconhece; os outros merecem atenção.';$('#chkFalta').hidden=ok===cs.length}
 const L=$('#lista');L.textContent='';L.className=modoAp==='lista'?'grid lm':'grid';$('#vmLista').setAttribute('aria-pressed',String(modoAp==='lista'));$('#vmCards').setAttribute('aria-pressed',String(modoAp!=='lista'));if(!ds.length)L.append(el('div','vazio',D.rede.varrer?'Procurando aparelhos… leva cerca de 20 segundos.':'A busca de aparelhos está desligada nesta rede. Autorize pelo aviso no topo se a rede for sua.'));
-const vis=ds.filter(([m,v])=>{if(fil==='online'&&!v.online)return false;if(fil==='novo'&&!v.novo)return false;if(fil==='desc'&&(v.conf||v.meu||m==='este-pc'))return false;if(fil==='conf'&&!v.conf)return false;if(fil==='vig'&&!v.vigiar)return false;if(gr&&(gr==='__sem'?v.grupo:v.grupo!==gr))return false;if(!busca)return true;
+const vis=ds.filter(([m,v])=>{if(fil==='online'&&!v.online)return false;if(fil==='novo'&&!v.novo)return false;if((fil==='desc'||fil==='falta')&&(v.conf||v.meu||m==='este-pc'))return false;if(fil==='conf'&&!v.conf)return false;if(fil==='vig'&&!v.vigiar)return false;if(gr&&(gr==='__sem'?v.grupo:v.grupo!==gr))return false;if(!busca)return true;
 return [v.nome,v.host,v.nb,v.mdns,v.upnp_nome,v.modelo,v.fab,v.upnp_fab,v.ip,m,v.grupo,nomeTipo(v,i)].join(' ').toLowerCase().includes(busca)});
 if(ds.length&&!vis.length)L.append(el('div','vazio','Nenhum aparelho encontrado com esse filtro.'));
 vis.sort((a,b)=>(b[1].novo-a[1].novo)||((b[1].meu?1:0)-(a[1].meu?1:0))||((b[1].online?1:0)-(a[1].online?1:0))||a[1].ip.localeCompare(b[1].ip,undefined,{numeric:true})).forEach(([mac,v])=>{
 const c=el('div','card dev'+(v.novo?' novo':'')),top=el('div','top'),a=icone(tipo(v,i)),inp=el('input');a.style.background=matiz(mac);
 inp.value=v.nome;inp.placeholder=v.nb||v.mdns||v.upnp_nome||v.host||'Dar um nome';inp.setAttribute('aria-label','Nome do aparelho '+v.ip);inp.onfocus=()=>editando=true;
-inp.onblur=async()=>{editando=false;await post('/api/nome',{mac,nome:inp.value});aviso('Nome salvo.')};inp.onkeydown=e=>{if(e.key==='Enter')inp.blur()};top.append(a,inp);c.append(top);
+inp.onblur=async()=>{editando=false;await post('/api/nome',{mac,nome:inp.value});aviso('Nome salvo.')};inp.onkeydown=e=>{if(e.key==='Enter')inp.blur()};top.append(a,inp);
+if(!v.meu&&mac!=='este-pc'){const kl=el('label','cfm'),kc=document.createElement('input');kc.type='checkbox';kc.checked=!!v.conf;kc.setAttribute('aria-label','Conferido: reconheço este aparelho ('+(v.nome||v.ip)+')');kl.title='Marque se você reconhece este aparelho como seu';
+kc.onchange=async()=>{await post('/api/conf',{mac,conf:kc.checked});aviso(kc.checked?'Conferido.':'Desmarcado.');ciclo()};kl.append(kc);top.prepend(kl)}
+c.append(top);
 const tg=el('div','tags'),tt=el('span','tag'+(v.meu?' me':''),v.meu?'Este computador':nomeTipo(v,i));if(v.tipo_motivo)tt.title='Como descobri: '+v.tipo_motivo;tg.append(tt);
 const fab=v.fab||v.upnp_fab;if(fab)tg.append(el('span','tag',fab));
 if(v.conf){const q=el('span','tag','Confiável');q.style.cssText='background:#d9f3ea;color:#0b5a43';tg.append(q)}else if(D.inv&&!v.meu&&mac!=='este-pc'){const q=el('span','tag','Desconhecido');q.style.cssText='background:#fff3d6;color:#7a4b00';q.title='Você ainda não marcou este aparelho como confiável.';tg.append(q)}
@@ -6198,6 +6275,7 @@ if(!v.meu&&mac!=='este-pc'){const bl=el('button','btn sec',v.intruso?'Parar de v
 if(v.intruso)tg.append(el('span','tag risco',v.online?'Intruso: ainda conectado!':'Intruso: bloqueado, vigiando'));
 if(v.novo){const b=el('button','btn','É meu aparelho');b.onclick=async()=>{await post('/api/nome',{mac,nome:v.nome});aviso('Aparelho confirmado.');ciclo()};ac.append(b)}
 if(ac.children.length)c.append(ac);if(ac2.children.length)det.append(ac2);det.hidden=!(verMais||guiaMac===mac);c.append(det);if(guiaMac===mac){c.style.gridColumn='1/-1';c.append(guia(mac,v))}L.append(c)})}
+$('#chkFalta').onclick=()=>{$('#dFiltro').value='falta';D&&aparelhos()};
 $('#dBusca').oninput=$('#dFiltro').onchange=$('#dGrupo').onchange=()=>D&&aparelhos();
 $('#dGrupo').onfocus=()=>{editando=true};$('#dGrupo').onblur=()=>{editando=false};
 function invUI(ds){const b=$('#invModo');b.textContent='Modo inventário: '+(D.inv?'ligado':'desligado');b.setAttribute('aria-pressed',String(!!D.inv));
@@ -6496,6 +6574,7 @@ def main():
         avisar("O arquivo de usuários da Sentinela sumiu. O painel só abre com a chave de recuperação do administrador.", "seguranca")
     redes_conh.update(ler_json(ARQ_REDES, {}))
     eventos.extend(ler_json(ARQ_E, []))
+    acessos.extend([a for a in ler_json(ARQ_ACESSO, []) if isinstance(a, dict)][-300:])
     quedas.extend(ler_json(ARQ_Q, []))
     fechar_quedas_orfas()
     serv_hist.update(ler_json(ARQ_SERV, {}))
