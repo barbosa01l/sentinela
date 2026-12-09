@@ -16,7 +16,7 @@ try:
 except ImportError:
     winsound = None
 
-VERSAO = "9.1"
+VERSAO = "9.2"
 NOME = "Sentinela"
 INTERVALO_PING = 3      # segundos entre medições
 INTERVALO_SCAN = 60     # segundos entre varreduras de aparelhos
@@ -936,6 +936,9 @@ def acao(caminho, d, eu=None):
             return {"ok": em_fundo("conex", coletar_conexoes)}
         if caminho == "/api/ferr-rede":
             return {"ok": em_fundo("cfgrede", coletar_cfg_rede)}
+        if caminho == "/api/ferr-wifi":
+            log("seguranca", f"{eu} procurou redes Wi-Fi por perto.")
+            return {"ok": em_fundo("canais", escanear_canais)}
         if caminho == "/api/ferr-nat":
             return {"ok": em_fundo("nat", rodar_nat)}
         if caminho == "/api/ferr-porta":
@@ -2565,13 +2568,55 @@ def analisar_canais(redes, meu_canal, meu_bssid=None):
     return r
 
 
+def classe_seguranca(auth):
+    a = str(auth or "").lower()
+    if re.search(r"abert|open|nenhum|none", a) or not a:
+        return "aberta"
+    if "wep" in a or (re.search(r"wpa(?!2|3)", a) and "enterprise" not in a and "empres" not in a):
+        return "fraca"
+    if "enterprise" in a or "empres" in a:
+        return "empresa"
+    return "ok"
+
+
+def resumir_vizinhas(redes, meu_ssid, meu_bssid):
+    """Agrupa os pontos de acesso por nome e segurança e marca o que merece cuidado. Só lê o que o Windows já listou. Função pura."""
+    grupos = {}
+    for r in redes:
+        nome = r.get("ssid") or ""
+        cl = classe_seguranca(r.get("auth"))
+        g = grupos.setdefault((nome, cl), {"nome": nome or "(rede oculta)", "oculta": not nome, "seg": cl, "auth": str(r.get("auth") or "")[:30], "sinal": 0,
+                                           "canais": set(), "pontos": 0, "minha": False})
+        g["sinal"] = max(g["sinal"], r.get("sinal") or 0)
+        g["canais"].add(r["canal"])
+        g["pontos"] += 1
+        if meu_bssid and r.get("bssid") == meu_bssid:
+            g["minha"] = True
+    lista = []
+    for g in grupos.values():
+        g["canais"] = sorted(g["canais"])
+        g["banda"] = "/".join(b for b, ok_ in (("2,4 GHz", any(c <= 14 for c in g["canais"])), ("5 GHz", any(c > 14 for c in g["canais"]))) if ok_)
+        g["gemea"] = bool(meu_ssid and g["nome"] == meu_ssid and not g["minha"] and g["seg"] in ("aberta", "fraca"))
+        lista.append(g)
+    lista.sort(key=lambda g: (not g["minha"], -g["sinal"], g["nome"]))
+    return {"lista": lista[:40], "total": len(lista), "abertas": sum(1 for g in lista if g["seg"] == "aberta" and not g["minha"]),
+            "fracas": sum(1 for g in lista if g["seg"] == "fraca" and not g["minha"]), "gemea": any(g["gemea"] for g in lista),
+            "erro": "", "quando": agora()}
+
+
 def escanear_canais():
     if not WIN:
+        ferr["wifi"] = {"erro": "A busca de redes Wi-Fi só funciona no Windows.", "lista": [], "quando": agora()}
         return
     meu = rodar(["netsh", "wlan", "show", "interfaces"], 6)
     auth, cif, canal, radio = ler_wifi_seg(meu)
     mb = re.search(r"^\s*BSSID\s*:\s*([0-9a-fA-F:-]{17})", meu, re.M)
     redes = ler_redes_wifi(rodar(["netsh", "wlan", "show", "networks", "mode=bssid"], 15))
+    _mb = mb.group(1).lower().replace(":", "-") if mb else None
+    if redes:
+        ferr["wifi"] = resumir_vizinhas(redes, ler_wifi(meu)[0], _mb)
+    else:
+        ferr["wifi"] = {"erro": "Não encontrei redes Wi-Fi. Confira se o computador tem Wi-Fi ligado e a Localização ativa (Configurações > Privacidade e segurança > Localização).", "lista": [], "quando": agora()}
     if not canal:
         otim["canais"] = {"erro": "Você não está conectado por Wi-Fi (ou o Windows não informou o canal)."}
     elif not redes:
@@ -3192,7 +3237,7 @@ def instalar_atualizacao():
 
 
 # ---- ferramentas técnicas (aba Ferramentas): só leem informações -----------------------
-ferr = {"trace": None, "conex": None, "rede": None, "nat": None, "porta": None, "cert": None, "wol": None}
+ferr = {"trace": None, "conex": None, "rede": None, "nat": None, "porta": None, "cert": None, "wol": None, "wifi": None}
 ARQ_IPPUB = os.path.join(BASE, "ippub.json")
 ippub = {"ip": "", "pais": "", "colo": "", "quando": "", "hist": [], "erro": ""}
 HOST_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,79}\Z")
@@ -3502,7 +3547,7 @@ def mac_roteador_mudou(atual, novo):
 
 
 _mac_avisado = set()
-ROTAS_FERR = {"/api/ferr-trace", "/api/ferr-conex", "/api/ferr-rede", "/api/ferr-ippub", "/api/ferr-nat", "/api/ferr-porta", "/api/ferr-cert", "/api/ferr-wol"}
+ROTAS_FERR = {"/api/ferr-trace", "/api/ferr-conex", "/api/ferr-rede", "/api/ferr-ippub", "/api/ferr-nat", "/api/ferr-porta", "/api/ferr-cert", "/api/ferr-wol", "/api/ferr-wifi"}
 
 
 def papel_de(nome):
@@ -5262,7 +5307,7 @@ def estado(sess=None):
                 "usuarios": usuarios_publico() if sess and sess.get("papel") == "admin" else [], "recup": bool(ler_recup()), "ajustes": {k: conf(k) for k in PADRAO},
                 "versao": VERSAO, "atualizacao": dict(atualiz), "seguranca": dict(seg), "otim": resumo_otim(),
                 "tipos": TIPOS_PT, "portas": PORTAS, "rede": {"id": perfil["id"], "nome": redes_conh.get(perfil["id"], {}).get("nome", ""), "varrer": varrer_liberado(), "privada": bool(info["rede"])},
-                "ferr": ({"trace": ferr["trace"], "conex": ferr["conex"], "rede": ferr["rede"], "nat": ferr["nat"], "porta": ferr["porta"], "cert": ferr["cert"], "wol": ferr["wol"], "ippub": dict(ippub)} if sess and sess.get("papel") == "admin" else None), "diag": dg, "ocorr": oc, "manut": {"lixo": manut["lixo"], "pc": manut["pc"], "inicio": manut["inicio"], "dados": dados_res}, "redes": resumo_redes(), "roteador": resumo_roteador(), "limpeza": {"itens": list(limp["itens"]), "descricoes": {k: [v[0], v[2]] for k, v in LIMPEZAS.items()}, "rodando": "limpeza" in otim["rodando"]}}
+                "ferr": ({"trace": ferr["trace"], "conex": ferr["conex"], "rede": ferr["rede"], "wifi": ferr["wifi"], "nat": ferr["nat"], "porta": ferr["porta"], "cert": ferr["cert"], "wol": ferr["wol"], "ippub": dict(ippub)} if sess and sess.get("papel") == "admin" else None), "diag": dg, "ocorr": oc, "manut": {"lixo": manut["lixo"], "pc": manut["pc"], "inicio": manut["inicio"], "dados": dados_res}, "redes": resumo_redes(), "roteador": resumo_roteador(), "limpeza": {"itens": list(limp["itens"]), "descricoes": {k: [v[0], v[2]] for k, v in LIMPEZAS.items()}, "rodando": "limpeza" in otim["rodando"]}}
 
 
 bloq = {"total": 0, "log_t": 0, "pend": 0}
@@ -6902,6 +6947,7 @@ h1{font-size:32px}
 <div id="ftTraceRes" style="margin-top:12px"></div></div>
 <div class="card" style="margin-top:14px"><div class="spread"><div class="n">Conexões ativas deste computador</div><button class="btn sec" id="ftConexBt" type="button">Atualizar</button></div><div class="mut">Quem está falando com a internet agora: o programa, o endereço e a porta. Serve para achar programas que você não reconhece.</div>
 <div id="ftConexRes" style="margin-top:10px"></div></div>
+<div class="card" style="margin-top:14px"><div class="spread"><div class="n">Redes Wi-Fi por perto</div><button class="btn sec" id="ftWifiBt" type="button">Procurar agora</button></div><div class="mut">Mostra as redes que o computador enxerga, com sinal, canal e tipo de proteção. Só lê o que o Windows já lista: não tenta entrar em nenhuma. Avisa de redes sem senha e de redes falsas com o nome da sua.</div><div id="ftWifiRes" style="margin-top:10px"></div></div>
 <div class="card" style="margin-top:14px"><div class="spread"><div class="n">Operadora: CGNAT e roteador duplo</div><button class="btn sec" id="ftNatBt" type="button">Verificar</button></div><div class="mut">Descobre se a operadora compartilha o seu IP (CGNAT) ou se há dois roteadores em sequência. Explica por que câmeras, jogos e acesso de fora de casa não funcionam.</div><div id="ftNatRes" style="margin-top:10px"></div></div>
 <div class="grid" style="margin-top:14px"><div class="card"><div class="n">Teste de porta</div><div class="mut">Tenta conectar a uma porta de um aparelho ou site, a partir deste computador.</div><div class="row" style="margin-top:8px"><input id="ftPtHost" type="text" value="192.168.0.1" maxlength="80" autocomplete="off" aria-label="Endereço" style="max-width:190px"><input id="ftPtPorta" type="text" value="80" maxlength="5" inputmode="numeric" autocomplete="off" aria-label="Porta" style="max-width:80px"><button class="btn" id="ftPtBt" type="button">Testar</button></div><div id="ftPtRes" style="margin-top:8px"></div></div>
 <div class="card"><div class="n">Certificado de um site</div><div class="mut">Confere se o certificado HTTPS está válido e quando vence. Útil para o site ou o sistema da empresa.</div><div class="row" style="margin-top:8px"><input id="ftCtHost" type="text" value="www.google.com" maxlength="80" autocomplete="off" aria-label="Site" style="max-width:220px"><button class="btn" id="ftCtBt" type="button">Verificar</button></div><div id="ftCtRes" style="margin-top:8px"></div></div></div>
@@ -6994,7 +7040,7 @@ $$('.seg button').forEach(b=>b.onclick=async()=>{tema=b.dataset.t;aplicarTema();
 document.documentElement.dataset.t=mq.matches?'dark':'light';
 function aviso(t){const e=$('#toast');e.textContent=t;e.classList.add('on');clearTimeout(aviso.h);aviso.h=setTimeout(()=>e.classList.remove('on'),2800)}
 $$('#nav button').forEach(b=>b.onclick=()=>{aba=b.dataset.a;mostrar()});
-function mostrar(){$$('#nav button').forEach(b=>b.setAttribute('aria-current',b.dataset.a===aba));['geral','ocorr','diag','aparelhos','empresa','seguranca','otimizacao','limpeza','roteador','historico','registro','alertas','config','ferramentas'].forEach(i=>$('#'+i).hidden=aba!==i);if(D&&aba==='ferramentas'){const F=D.ferr||{};if(!F.rede&&!rodando('cfgrede'))post('/api/ferr-rede');if(!F.conex&&!rodando('conex'))post('/api/ferr-conex');if(!(F.ippub&&F.ippub.ip)&&!rodando('ippub'))post('/api/ferr-ippub')}if(aba==='config'&&D){carregarAjustes();redesConfig()}if(aba==='diag'&&D)abrirDiag();if(D&&aba==='otimizacao'){if(!D.manut.pc&&!rodando('pcsaude'))post('/api/pc-saude');if(!D.manut.inicio&&!rodando('inicio'))post('/api/inicio-listar')}if(D&&aba==='limpeza'&&!D.manut.lixo&&!rodando('lixo'))post('/api/lixo-analisar');render()}
+function mostrar(){$$('#nav button').forEach(b=>b.setAttribute('aria-current',b.dataset.a===aba));['geral','ocorr','diag','aparelhos','empresa','seguranca','otimizacao','limpeza','roteador','historico','registro','alertas','config','ferramentas'].forEach(i=>$('#'+i).hidden=aba!==i);if(D&&aba==='ferramentas'){const F=D.ferr||{};if(!F.rede&&!rodando('cfgrede'))post('/api/ferr-rede');if(!F.wifi&&!rodando('canais'))post('/api/ferr-wifi');if(!F.conex&&!rodando('conex'))post('/api/ferr-conex');if(!(F.ippub&&F.ippub.ip)&&!rodando('ippub'))post('/api/ferr-ippub')}if(aba==='config'&&D){carregarAjustes();redesConfig()}if(aba==='diag'&&D)abrirDiag();if(D&&aba==='otimizacao'){if(!D.manut.pc&&!rodando('pcsaude'))post('/api/pc-saude');if(!D.manut.inicio&&!rodando('inicio'))post('/api/inicio-listar')}if(D&&aba==='limpeza'&&!D.manut.lixo&&!rodando('lixo'))post('/api/lixo-analisar');render()}
 const corMs=m=>m===null?css('--bad'):m<LAT*.4?css('--ac'):m<LAT?css('--warn'):css('--bad');
 function tela(cv){const w=cv.width=cv.clientWidth*2,h=cv.height=cv.clientHeight*2;return w?[cv.getContext('2d'),w,h]:null}
 function trace(cv,p){const t=tela(cv);if(!t)return;const[c,w,h]=t,v=p.filter(x=>x!==null),mx=Math.max(20,...v)*1.25,n=Math.max(p.length-1,1),pad=26,X=i=>i/n*w,Y=m=>h-pad-(m/mx)*(h-pad-36);
@@ -7333,6 +7379,12 @@ if(!rod||T){R.textContent='';if(T){if(T.erro){R.append(el('div','mut',T.erro))}e
 const C=F.conex,CR=$('#ftConexRes');$('#ftConexBt').disabled=rodando('conex');CR.textContent='';
 if(!C)CR.append(el('div','mut',rodando('conex')?'Lendo as conexões…':'Clique em Atualizar.'));else if(C.erro)CR.append(el('div','mut',C.erro));else{CR.append(el('div','mut',C.total+' conexões abertas, de '+C.programas.length+' programa(s) · '+C.quando.slice(11,16)));
 CR.append(ftTabela(['Programa','Conexões','Destinos','Portas',''],C.programas.map(x=>{const f=el('span');if(x.risco)f.append(el('span','tag risco','porta de risco'));if(x.externo&&!x.risco)f.append(el('span','tag','internet'));return[x.programa,String(x.n),x.destinos.join(', ')+(x.n>x.destinos.length?'…':''),x.portas.join(', '),f]})))}
+const WF=F.wifi,WFR=$('#ftWifiRes');$('#ftWifiBt').disabled=rodando('canais');WFR.textContent='';
+if(!WF)WFR.append(el('div','mut',rodando('canais')?'Procurando…':'Clique em Procurar agora.'));else if(WF.erro)WFR.append(el('div','mut',WF.erro));else{
+const resumo=WF.total+' rede(s) por perto'+(WF.abertas?' · '+WF.abertas+' sem senha':'')+(WF.fracas?' · '+WF.fracas+' com proteção antiga':'');
+WFR.append(el('div','n ft-'+(WF.gemea?'ruim':WF.abertas||WF.fracas?'atencao':'ok'),WF.gemea?'Atenção: há uma rede falsa com o nome da sua. Não conecte nela.':resumo));if(WF.gemea)WFR.append(el('div','mut',resumo));
+const SEGT={aberta:['risco','Sem senha'],fraca:['risco','Proteção antiga'],empresa:['','Empresarial'],ok:['','Protegida']};
+WFR.append(ftTabela(['Rede','Sinal','Canal','Proteção',''],WF.lista.map(g=>{const b=el('div','ft-bar'),i=el('i');i.style.width=g.sinal+'%';b.append(i);const st=SEGT[g.seg]||['',''],f=el('span');f.append(el('span','tag '+st[0],st[1]));if(g.minha)f.append(el('span','tag','sua rede'));if(g.gemea)f.append(el('span','tag risco','nome igual ao seu'));return[g.nome,b,g.canais.join(', ')+' ('+g.banda+')',f,g.sinal+'%']})),el('div','mut','Atualizado às '+WF.quando.slice(11,16)))}
 const NT=F.nat,NTR=$('#ftNatRes');$('#ftNatBt').disabled=rodando('nat');NTR.textContent='';if(!NT)NTR.append(el('div','mut',rodando('nat')?'Verificando…':'Clique em Verificar.'));else if(NT.erro)NTR.append(el('div','mut',NT.erro));else{NTR.append(el('div','n ft-'+NT.nivel,NT.texto),el('div','mut',(NT.ips&&NT.ips.length?'Endereços vistos: '+NT.ips.join(', ')+' · ':'')+NT.quando.slice(5,16)))}
 const PT=F.porta,PR=$('#ftPtRes');$('#ftPtBt').disabled=rodando('porta');PR.textContent='';if(PT){if(PT.erro)PR.append(el('div','mut',PT.erro));else PR.append(el('div','n ft-'+(PT.estado==='aberta'?'ok':PT.estado==='fechada'?'atencao':'ruim'),PT.host+':'+PT.porta+' · '+PT.estado),el('div','mut',PT.texto+' ('+PT.ms+' ms)'))}
 const CT=F.cert,CTR=$('#ftCtRes');$('#ftCtBt').disabled=rodando('cert');CTR.textContent='';if(CT){if(CT.erro)CTR.append(el('div','mut',CT.erro));else{CTR.append(el('div','n ft-'+(CT.valido?(CT.dias<=14?'atencao':'ok'):'ruim'),CT.texto));if(CT.emissor)CTR.append(el('div','mut','Emitido por: '+CT.emissor+' · para: '+CT.para+' · vence em '+CT.ate+' · '+CT.tls)) }}
@@ -7345,6 +7397,7 @@ if(!N)NR.append(el('div','mut',rodando('cfgrede')?'Lendo…':'Clique em Ler de n
 const ftSubUI=()=>{const r=calcSub($('#ftSub').value),B=$('#ftSubRes');B.textContent='';if(!r){B.append(el('div','mut','Formato não reconhecido. Exemplo: 192.168.1.0/24'));return}r.forEach(([a,b])=>{const l=el('div','spread');l.append(el('span','mut',a),el('b','',b));B.append(l)})};
 $('#ftSub').oninput=ftSubUI;ftSubUI();
 $('#ftTrace').onclick=async()=>{const r=await post('/api/ferr-trace',{destino:$('#ftDest').value});if(r.erro)aviso(r.erro);else setTimeout(ciclo,300)};
+$('#ftWifiBt').onclick=()=>post('/api/ferr-wifi').then(()=>setTimeout(ciclo,300));
 $('#ftNatBt').onclick=()=>post('/api/ferr-nat').then(()=>setTimeout(ciclo,300));
 $('#ftPtBt').onclick=async()=>{const r=await post('/api/ferr-porta',{host:$('#ftPtHost').value,porta:$('#ftPtPorta').value});if(r.erro)aviso(r.erro);else setTimeout(ciclo,300)};
 $('#ftCtBt').onclick=async()=>{const r=await post('/api/ferr-cert',{host:$('#ftCtHost').value});if(r.erro)aviso(r.erro);else setTimeout(ciclo,300)};

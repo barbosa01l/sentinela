@@ -1,18 +1,18 @@
 {
-  "versao": "9.1",
-  "notas": "Novo visual: tema escuro, painel da Visão geral com indicadores, mapa vivo da rede, saúde da rede, faixa das últimas 24 horas e avisos do que precisa de atenção.",
+  "versao": "9.2",
+  "notas": "Redes Wi-Fi por perto: lista com sinal, canal e proteção, avisa de redes sem senha e de redes falsas com o nome da sua.",
   "arquivos": [
     {
       "nome": "painel_rede.py",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/painel_rede.py",
-      "sha256": "f306737fc42864696584ccb6d3d2bf9060f5b113a6c7f1533e1f8f7d15c83e4c",
-      "assinatura": "22fc970381be75e2f052378151d4b17c22dbf7376ebbe3b4f8ef51a81e872d2fb368b6ca72403913748bc1491896ba66065886fc2840a52e1426ba0288eccb0e"
+      "sha256": "39c5f5bc9eac034484ae30c0a89b8ef8ed29b39a9e1202b87edc8914310d934c",
+      "assinatura": "3caa8219d28b101721b97d0517de6babf329b2cf548b0b96600848f4aa20f7d1ffef4e0279057dd6c68eafb35e106699e4fcae98f190cf3b3d837533804f5f05"
     },
     {
       "nome": "fabricantes.bin",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/fabricantes.bin",
       "sha256": "acc8b9048c7ed14e4b44dee5fe1a704598c6b55607eda7ea8fead4ba3d363b9d",
-      "assinatura": "18afbd7a7cb79d868ac774e65a177e731fd6562ed9239177d823ff9f9f77ec46cf8909035b42c9de166a682fe31e973b17cfbc14bba5f3710016debb132ff40e"
+      "assinatura": "f399d133b9b75948cce785f69b1c698d5dc2fc2a82273bd0d2280b30dd634341db1b02031e4bad8ccf320792ff17cdf3c049342e33fab5e2d4499aca2575d408"
     }
   ]
 }
