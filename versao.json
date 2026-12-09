@@ -1,18 +1,18 @@
 {
-  "versao": "9.7",
-  "notas": "Visual novo no Diagnóstico e na Velocidade.",
+  "versao": "9.8",
+  "notas": "Confiabilidade: ferramentas que falham mostram o motivo; teste de velocidade não trava mais a tela.",
   "arquivos": [
     {
       "nome": "painel_rede.py",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/painel_rede.py",
-      "sha256": "fd4842bb183bb76a54de2cc1095a97831f417d1339fe85750a0016e7ab988cf9",
-      "assinatura": "44f353d4cdaf5b874d571415200215002306bfd78ad3f9b9fd73f07d09b77edc7ac7a41cb42cef35c3fcf6a440bf39ee9fbe78d7281125c895da944384039004"
+      "sha256": "70cf20c9214b3b42ff3886ea0da88caf7767b34461d9670f40151d8400578e3f",
+      "assinatura": "e4329fccbe499cbb3137b8f1ff5d7b973656edaea00fdbbf45ba58a90056acc18a5fe67b5a794bcd63990537c35ef860d3572a5ebe0335eb23ad67ff1c0ad10b"
     },
     {
       "nome": "fabricantes.bin",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/fabricantes.bin",
       "sha256": "acc8b9048c7ed14e4b44dee5fe1a704598c6b55607eda7ea8fead4ba3d363b9d",
-      "assinatura": "7cb4c2b1d34d54a8ea076e7b42d83f9879766eb39278d721fa088082d9d828607320cd02e278912bce97c7f93f22d223c33d1618b00dd890ef1a41d4ddbe2702"
+      "assinatura": "114af6b5b3bd1ce2e33dd091a4a352bec0363e858435313b95da1585d6643674296f2c50b129426420c4933c8c09e985b1290f4e738051e43e8453bcd3819b05"
     }
   ]
 }

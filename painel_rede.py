@@ -16,7 +16,7 @@ try:
 except ImportError:
     winsound = None
 
-VERSAO = "9.7"
+VERSAO = "9.8"
 NOME = "Sentinela"
 INTERVALO_PING = 3      # segundos entre medições
 INTERVALO_SCAN = 60     # segundos entre varreduras de aparelhos
@@ -125,6 +125,8 @@ def resiliente(f):
                 return f(*a)
             except Exception as e:
                 log("sistema", f"Erro interno em {f.__name__}: {str(e)[:80]}. Tentando de novo.")
+                if f.__name__ == "loop_scan":
+                    info["escaneando"] = False
                 time.sleep(10)
     corpo.__name__ = f.__name__
     return corpo
@@ -711,7 +713,11 @@ def loop_vel():
             log("velocidade", "Teste de velocidade adiado: a conexão está fora do ar agora.")
         if (conf("vel_on") or manual) and not fora:
             vel_estado["rodando"] = True
-            r = teste_velocidade()
+            try:
+                r = teste_velocidade()
+            except Exception as e:  # nunca deixa a tela presa em "Testando…"
+                log("sistema", f"Erro no teste de velocidade: {str(e)[:80]}")
+                r = {"down": None, "up": None, "erro": "O teste falhou por um erro inesperado. Tente de novo."}
             vel_estado["rodando"], vel_estado["erro"] = False, r["erro"]
             if r["down"] is not None or r["up"] is not None:
                 with lock:
@@ -1543,6 +1549,10 @@ ssdp_cache = {"t": 0, "dados": {}}
 net_ant = [None]
 
 
+FERR_DE = {"trace": "trace", "conex": "conex", "cfgrede": "rede", "dnsq": "dns", "mtu": "mtu", "nat": "nat",
+           "porta": "porta", "cert": "cert", "wol": "wol", "canais": "wifi"}
+
+
 def em_fundo(chave, f, *a):
     """Roda f(*a) numa thread, no máximo uma de cada tipo por vez. Devolve False se já estava rodando."""
     with ocupado_lock:
@@ -1556,6 +1566,10 @@ def em_fundo(chave, f, *a):
             f(*a)
         except Exception as e:
             log("sistema", f"Erro em {chave}: {str(e)[:80]}")
+            k = FERR_DE.get(chave)
+            if k:
+                # nunca deixa a tela com o resultado antigo (ou vazia) quando a ferramenta quebra: mostra o motivo
+                ferr[k] = {"erro": "Esta ferramenta falhou por um erro inesperado. O erro ficou anotado no Registro. Tente de novo; se repetir, use \"Gerar relatório de diagnóstico\" nas Configurações.", "quando": agora()}
         finally:
             with ocupado_lock:
                 ocupado.discard(chave)
