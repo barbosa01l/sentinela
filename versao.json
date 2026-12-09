@@ -1,18 +1,18 @@
 {
-  "versao": "9.5",
-  "notas": "Redes Wi-Fi por perto: avisa claramente quando o computador não tem Wi-Fi.",
+  "versao": "9.6",
+  "notas": "Roteador com 4 indicadores (endereço, vigia, carga, senha do Wi-Fi) e nova ferramenta de MTU.",
   "arquivos": [
     {
       "nome": "painel_rede.py",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/painel_rede.py",
-      "sha256": "8dc13dd76b907bca0419a7588a9112aa8d3ed7807d06ac77723c14a8819da300",
-      "assinatura": "61595e4fdc9ccfcf3292983cd260c4d65e8f21f74030dae0944cc4c24190cc84c8422fd47555e12f35f0afecaa294186fb1ce1bce33754def405c4b94cfb200b"
+      "sha256": "5666bafc4f479ee7eccabc5f553b911e1e179a9e3f55c8c2545e90c57557c26f",
+      "assinatura": "e45d6451f9ffccfdbcf33b4b19fd875f3b9b85e245cefe4356a520b5a1b29f36c46e4356ad9f5468ab8f468dbab2e791da099593cd54027f965766af915e5006"
     },
     {
       "nome": "fabricantes.bin",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/fabricantes.bin",
       "sha256": "acc8b9048c7ed14e4b44dee5fe1a704598c6b55607eda7ea8fead4ba3d363b9d",
-      "assinatura": "0be8f0106dd98bdf39df05c3cbcd109fb101affcd9fd92295db9c428c28af8c14a6525a83b6201025a5ee58a1af4f90e1d6e516d7671358f65ba9838384ac402"
+      "assinatura": "5d83fa0f735692d4262b62902d78dd42ce2812e047bd519f66fc38238e709ed7120144235fab149d5ac7a853dc77d03573e7b90f5bb0d93d04b50ed04d52f602"
     }
   ]
 }

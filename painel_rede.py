@@ -16,7 +16,7 @@ try:
 except ImportError:
     winsound = None
 
-VERSAO = "9.5"
+VERSAO = "9.6"
 NOME = "Sentinela"
 INTERVALO_PING = 3      # segundos entre medições
 INTERVALO_SCAN = 60     # segundos entre varreduras de aparelhos
@@ -947,6 +947,8 @@ def acao(caminho, d, eu=None):
             if not nm_ or len(nm_) > 253:
                 return {"erro": "Digite um nome (exemplo.com.br)."}
             return {"ok": em_fundo("dnsq", consultar_dns, nm_, tp_, srv_)}
+        if caminho == "/api/ferr-mtu":
+            return {"ok": em_fundo("mtu", testar_mtu)}
         if caminho == "/api/ferr-nat":
             return {"ok": em_fundo("nat", rodar_nat)}
         if caminho == "/api/ferr-porta":
@@ -3346,7 +3348,7 @@ def instalar_atualizacao():
 
 
 # ---- ferramentas técnicas (aba Ferramentas): só leem informações -----------------------
-ferr = {"trace": None, "conex": None, "rede": None, "nat": None, "porta": None, "cert": None, "wol": None, "wifi": None, "dns": None}
+ferr = {"trace": None, "conex": None, "rede": None, "nat": None, "porta": None, "cert": None, "wol": None, "wifi": None, "dns": None, "mtu": None}
 ARQ_IPPUB = os.path.join(BASE, "ippub.json")
 ippub = {"ip": "", "pais": "", "colo": "", "quando": "", "hist": [], "erro": ""}
 HOST_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,79}\Z")
@@ -3432,6 +3434,50 @@ def rodar_trace(destino):
     texto, nivel = analisar_trace(saltos, info.get("gateway"))
     ferr["trace"] = {"destino": d, "quando": agora(), "saltos": saltos, "texto": texto, "nivel": nivel, "erro": ""}
     log("sistema", f"Rota até {d}: {len(saltos)} saltos.")
+
+
+def achar_mtu(testa, baixo=500, alto=1472):
+    """Busca binária do maior tamanho de dados que passa sem fragmentar. testa(tam) -> True/False/None. None se nem o menor passa. Função pura."""
+    if testa(baixo) is not True:
+        return None
+    if testa(alto) is True:
+        return alto
+    lo, hi = baixo, alto
+    while hi - lo > 1:
+        meio = (lo + hi) // 2
+        if testa(meio) is True:
+            lo = meio
+        else:
+            hi = meio
+    return lo
+
+
+def texto_mtu(mtu):
+    if mtu >= 1500:
+        return "ok", "MTU normal (1500). Nada a ajustar."
+    if mtu >= 1492:
+        return "ok", f"MTU {mtu}: é o valor típico de conexões PPPoE (muitas operadoras de fibra e ADSL). Está normal."
+    if mtu >= 1400:
+        return "atencao", f"MTU {mtu}: menor que o comum. Pode haver VPN, túnel ou ajuste da operadora no caminho. Se algum site abre pela metade ou trava, é por aqui."
+    return "ruim", f"MTU {mtu}: muito baixo. Isso deixa a internet lenta e faz sites e e-mails travarem. Peça à operadora ou confira o ajuste de MTU do roteador."
+
+
+def testar_mtu():
+    host = "1.1.1.1"
+
+    def testa(tam):
+        cmd = ["ping", "-n", "1", "-f", "-l", str(tam), "-w", "1500", host] if WIN else ["ping", "-c", "1", "-M", "do", "-s", str(tam), "-W", "2", host]
+        out = rodar(cmd, 6)
+        if re.search(r"fragment|frag needed|too long|message too long", out, re.I):
+            return False
+        return True if ler_ping(out) is not None else None
+    dados = achar_mtu(testa)
+    if dados is None:
+        ferr["mtu"] = {"erro": "Sem resposta da internet para este teste. Confira a conexão e tente de novo.", "quando": agora()}
+        return
+    nivel, txt = texto_mtu(dados + 28)
+    ferr["mtu"] = {"erro": "", "mtu": dados + 28, "nivel": nivel, "texto": txt, "host": host, "quando": agora()}
+    log("sistema", f"MTU do caminho até a internet: {dados + 28}.")
 
 
 def classificar_nat(saltos, gw):
@@ -3656,7 +3702,7 @@ def mac_roteador_mudou(atual, novo):
 
 
 _mac_avisado = set()
-ROTAS_FERR = {"/api/ferr-trace", "/api/ferr-conex", "/api/ferr-rede", "/api/ferr-ippub", "/api/ferr-nat", "/api/ferr-porta", "/api/ferr-cert", "/api/ferr-wol", "/api/ferr-wifi", "/api/ferr-dns"}
+ROTAS_FERR = {"/api/ferr-trace", "/api/ferr-conex", "/api/ferr-rede", "/api/ferr-ippub", "/api/ferr-nat", "/api/ferr-porta", "/api/ferr-cert", "/api/ferr-wol", "/api/ferr-wifi", "/api/ferr-dns", "/api/ferr-mtu"}
 
 
 def papel_de(nome):
@@ -5462,7 +5508,7 @@ def estado(sess=None):
                 "usuarios": usuarios_publico() if sess and sess.get("papel") == "admin" else [], "recup": bool(ler_recup()), "ajustes": {k: conf(k) for k in PADRAO},
                 "versao": VERSAO, "atualizacao": dict(atualiz), "seguranca": dict(seg), "otim": resumo_otim(),
                 "tipos": TIPOS_PT, "portas": PORTAS, "rede": {"id": perfil["id"], "nome": redes_conh.get(perfil["id"], {}).get("nome", ""), "varrer": varrer_liberado(), "privada": bool(info["rede"])},
-                "ferr": ({"trace": ferr["trace"], "conex": ferr["conex"], "rede": ferr["rede"], "wifi": ferr["wifi"], "dns": ferr["dns"], "nat": ferr["nat"], "porta": ferr["porta"], "cert": ferr["cert"], "wol": ferr["wol"], "ippub": dict(ippub)} if sess and sess.get("papel") == "admin" else None), "diag": dg, "ocorr": oc, "manut": {"lixo": manut["lixo"], "pc": manut["pc"], "inicio": manut["inicio"], "dados": dados_res}, "redes": resumo_redes(), "roteador": resumo_roteador(), "limpeza": {"itens": list(limp["itens"]), "descricoes": {k: [v[0], v[2]] for k, v in LIMPEZAS.items()}, "rodando": "limpeza" in otim["rodando"]}}
+                "ferr": ({"trace": ferr["trace"], "conex": ferr["conex"], "rede": ferr["rede"], "wifi": ferr["wifi"], "dns": ferr["dns"], "mtu": ferr["mtu"], "nat": ferr["nat"], "porta": ferr["porta"], "cert": ferr["cert"], "wol": ferr["wol"], "ippub": dict(ippub)} if sess and sess.get("papel") == "admin" else None), "diag": dg, "ocorr": oc, "manut": {"lixo": manut["lixo"], "pc": manut["pc"], "inicio": manut["inicio"], "dados": dados_res}, "redes": resumo_redes(), "roteador": resumo_roteador(), "limpeza": {"itens": list(limp["itens"]), "descricoes": {k: [v[0], v[2]] for k, v in LIMPEZAS.items()}, "rodando": "limpeza" in otim["rodando"]}}
 
 
 bloq = {"total": 0, "log_t": 0, "pend": 0}
@@ -7093,6 +7139,7 @@ h1{font-size:32px}
 <div class="mut" style="max-width:72ch">Dica: muitos roteadores têm "Reinício automático" ou "Agendamento" no painel. Programe para a madrugada, uma vez por semana.</div>
 <div class="acts" style="margin-top:12px"><button class="btn sec" id="lpRot">Abrir painel do roteador</button></div></div></section>
 <section id="roteador" hidden><h2 style="margin-top:0">Roteador e senhas</h2>
+<div class="tiles" id="rtTiles"></div>
 <h3>Vigia do roteador</h3><div class="card"><div class="mut" style="max-width:72ch">A Sentinela grava como o seu roteador está hoje (endereço físico, DNS que ele entrega, portas abertas e identificação da página) e avisa se algo mudar. É assim que se descobre um roteador alterado por golpistas ou um recurso remoto ligado sem você saber.</div>
 <div id="rvTxt" style="margin-top:10px;font-weight:600"></div><div id="rvLista"></div>
 <div class="acts" style="margin-top:12px"><button class="btn" id="rvAgora" type="button">Verificar agora</button><button class="btn sec" id="rvAceitar" type="button" hidden>Aceitar como normal</button></div><div class="mut" id="rvQuando" style="margin-top:8px"></div></div>
@@ -7123,6 +7170,7 @@ h1{font-size:32px}
 <div class="card" style="margin-top:14px"><div class="n">Consulta DNS</div><div class="mut" style="max-width:76ch">Pergunta diretamente a um servidor DNS qual é o endereço (A), o e-mail (MX), os servidores do domínio (NS), textos (TXT), serviços (SRV, usado pelo domínio do Windows) ou o nome de um IP (PTR). Compara o que cada servidor responde.</div>
 <div class="row" style="margin-top:8px"><input id="ftDnN" type="text" value="google.com" maxlength="100" autocomplete="off" aria-label="Nome a consultar" style="max-width:240px"><select id="ftDnT" aria-label="Tipo de registro"><option>A</option><option>AAAA</option><option>MX</option><option>NS</option><option>TXT</option><option>CNAME</option><option>SRV</option><option>PTR</option></select><select id="ftDnS" aria-label="Servidor DNS"><option value="1.1.1.1">Cloudflare (1.1.1.1)</option><option value="8.8.8.8">Google (8.8.8.8)</option><option value="9.9.9.9">Quad9 (9.9.9.9)</option><option value="roteador">Roteador</option><option value="outro">Outro…</option></select><input id="ftDnO" type="text" placeholder="IP do servidor" maxlength="15" autocomplete="off" aria-label="IP do servidor DNS" style="max-width:150px" hidden><button class="btn" id="ftDnBt" type="button">Consultar</button></div>
 <div id="ftDnRes" style="margin-top:10px"></div></div>
+<div class="card" style="margin-top:14px"><div class="spread"><div class="n">Tamanho máximo de pacote (MTU)</div><button class="btn sec" id="ftMtuBt" type="button">Medir</button></div><div class="mut" style="max-width:76ch">Descobre o maior pacote que passa pela sua internet sem ser cortado. Um valor baixo demais faz alguns sites abrirem pela metade, e a VPN ou a operadora podem baixá-lo. Leva uns 15 segundos.</div><div id="ftMtuRes" style="margin-top:10px"></div></div>
 <div class="card" style="margin-top:14px"><div class="n">Ligar um aparelho pela rede (Wake-on-LAN)</div><div class="mut">Envia o sinal para ligar um computador desligado. Só funciona se o aparelho estiver ligado por cabo e com o recurso ativado na BIOS e na placa de rede.</div><div class="row" style="margin-top:8px"><select id="ftWolSel" aria-label="Aparelho"></select><button class="btn" id="ftWolBt" type="button">Enviar sinal</button></div><div id="ftWolRes" class="mut" style="margin-top:8px"></div></div>
 <div class="grid" style="margin-top:14px"><div class="card"><div class="spread"><div class="n">IP público</div><button class="btn sec" id="ftIpBt" type="button">Atualizar</button></div><div class="v" id="ftIp">-</div><div class="mut" id="ftIpT"></div><div id="ftIpH" class="mut" style="margin-top:6px"></div><div class="mut" style="margin-top:6px">Consulta feita ao www.cloudflare.com, a cada 30 minutos.</div></div>
 <div class="card"><div class="n">Calculadora de sub-rede</div><div class="mut">Digite um endereço com prefixo (192.168.1.0/24) ou com máscara (192.168.1.10 255.255.255.0).</div><input id="ftSub" type="text" value="192.168.1.0/24" maxlength="40" autocomplete="off" aria-label="Endereço e máscara" style="margin-top:8px"><div id="ftSubRes" style="margin-top:8px;display:grid;gap:3px"></div></div></div>
@@ -7558,6 +7606,7 @@ WFR.append(el('div','n ft-'+(WF.gemea?'ruim':WF.abertas||WF.fracas?'atencao':'ok
 const SEGT={aberta:['risco','Sem senha'],fraca:['risco','Proteção antiga'],empresa:['','Empresarial'],ok:['','Protegida']};
 WFR.append(ftTabela(['Rede','Sinal','Canal','Proteção',''],WF.lista.map(g=>{const b=el('div','ft-bar'),i=el('i');i.style.width=g.sinal+'%';b.append(i);const st=SEGT[g.seg]||['',''],f=el('span');f.append(el('span','tag '+st[0],st[1]));if(g.minha)f.append(el('span','tag','sua rede'));if(g.gemea)f.append(el('span','tag risco','nome igual ao seu'));return[g.nome,b,g.canais.join(', ')+' ('+g.banda+')',f,g.sinal+'%']})),el('div','mut','Atualizado às '+WF.quando.slice(11,16)))}
 const DN=F.dns,DR=$('#ftDnRes');$('#ftDnBt').disabled=rodando('dnsq');DR.textContent='';if(DN){if(DN.erro)DR.append(el('div','mut',DN.erro));else{DR.append(el('div','n ft-'+(DN.ok?(DN.respostas.length?'ok':'atencao'):'ruim'),DN.rcode+(DN.ok&&!DN.respostas.length?' (sem registros desse tipo)':'')),el('div','mut',DN.tipo+' de '+DN.nome+' em '+DN.servidor+' · '+DN.ms+' ms'+(DN.truncada?' · resposta cortada (muito longa)':'')));if(DN.respostas.length)DR.append(ftTabela(['Tipo','Valor','Validade'],DN.respostas.map(x=>[x.tipo,x.texto,x.ttl+' s'])))}}
+const MT=F.mtu,MR=$('#ftMtuRes');$('#ftMtuBt').disabled=rodando('mtu');MR.textContent='';if(!MT)MR.append(el('div','mut',rodando('mtu')?'Medindo…':'Clique em Medir.'));else if(MT.erro)MR.append(el('div','mut',MT.erro));else MR.append(el('div','n ft-'+MT.nivel,MT.mtu+' bytes'),el('div','mut',MT.texto+' ('+MT.quando.slice(5,16)+')'));
 const NT=F.nat,NTR=$('#ftNatRes');$('#ftNatBt').disabled=rodando('nat');NTR.textContent='';if(!NT)NTR.append(el('div','mut',rodando('nat')?'Verificando…':'Clique em Verificar.'));else if(NT.erro)NTR.append(el('div','mut',NT.erro));else{NTR.append(el('div','n ft-'+NT.nivel,NT.texto),el('div','mut',(NT.ips&&NT.ips.length?'Endereços vistos: '+NT.ips.join(', ')+' · ':'')+NT.quando.slice(5,16)))}
 const PT=F.porta,PR=$('#ftPtRes');$('#ftPtBt').disabled=rodando('porta');PR.textContent='';if(PT){if(PT.erro)PR.append(el('div','mut',PT.erro));else PR.append(el('div','n ft-'+(PT.estado==='aberta'?'ok':PT.estado==='fechada'?'atencao':'ruim'),PT.host+':'+PT.porta+' · '+PT.estado),el('div','mut',PT.texto+' ('+PT.ms+' ms)'))}
 const CT=F.cert,CTR=$('#ftCtRes');$('#ftCtBt').disabled=rodando('cert');CTR.textContent='';if(CT){if(CT.erro)CTR.append(el('div','mut',CT.erro));else{CTR.append(el('div','n ft-'+(CT.valido?(CT.dias<=14?'atencao':'ok'):'ruim'),CT.texto));if(CT.emissor)CTR.append(el('div','mut','Emitido por: '+CT.emissor+' · para: '+CT.para+' · vence em '+CT.ate+' · '+CT.tls)) }}
@@ -7573,6 +7622,7 @@ $('#ftTrace').onclick=async()=>{const r=await post('/api/ferr-trace',{destino:$(
 $('#ftWifiBt').onclick=()=>post('/api/ferr-wifi').then(()=>setTimeout(ciclo,300));
 $('#ftDnS').onchange=()=>{$('#ftDnO').hidden=$('#ftDnS').value!=='outro'};
 $('#ftDnBt').onclick=async()=>{let sv=$('#ftDnS').value;if(sv==='roteador')sv=(D.info&&D.info.gateway)||'';if(sv==='outro')sv=$('#ftDnO').value.trim();const r=await post('/api/ferr-dns',{nome:$('#ftDnN').value,tipo:$('#ftDnT').value,servidor:sv});if(r.erro)aviso(r.erro);else setTimeout(ciclo,300)};
+$('#ftMtuBt').onclick=()=>post('/api/ferr-mtu').then(()=>setTimeout(ciclo,300));
 $('#ftNatBt').onclick=()=>post('/api/ferr-nat').then(()=>setTimeout(ciclo,300));
 $('#ftPtBt').onclick=async()=>{const r=await post('/api/ferr-porta',{host:$('#ftPtHost').value,porta:$('#ftPtPorta').value});if(r.erro)aviso(r.erro);else setTimeout(ciclo,300)};
 $('#ftCtBt').onclick=async()=>{const r=await post('/api/ferr-cert',{host:$('#ftCtHost').value});if(r.erro)aviso(r.erro);else setTimeout(ciclo,300)};
@@ -7601,7 +7651,14 @@ if(c.erro){b.append(el('div','mut',c.erro));return}
 const t=el('div','',c.titulo);t.style.cssText='font-weight:700;font-size:1.15em;color:'+css(NIV[c.nivel]||'--mut');b.append(t,el('div','mut',c.texto));
 const f=ms=>ms==null?'sem resposta':ms+' ms';b.append(el('div','mut','Roteador ('+c.gw+'): '+f(c.parado)+' parado, '+f(c.carregado)+' ocupado (pior resposta '+f(c.pior)+'), perda de pacotes '+c.perda+'%. Internet: '+f(c.net_parado)+' parada, '+f(c.net_carregado)+' ocupada. Carga do teste: '+c.mbps+' Mbps. Teste de '+c.quando.slice(5,16)+'.'));
 if(c.wifi)b.append(el('div','mut','Este computador está no Wi-Fi: parte da lentidão pode ser do sinal, e não do roteador. Para ter certeza, repita o teste com o computador ligado por cabo.'))}
-function roteador(){rotCarga();const R=D.roteador,w=R.wifi||{};$('#rtTitulo').textContent='Seu roteador'+(R.fab?' ('+R.fab+')':'');
+function rtTiles(){const R=D.roteador,V=R.vigia||{},alt=V.alt||[],c=D.otim&&D.otim.rot_carga,T=$('#rtTiles');T.textContent='';
+const mk=(nome,val,sub,nv,fn)=>{const b=el('button','tile '+nv);b.type='button';b.append(el('div','tn',nome),el('div','tv'+(String(val).length>6?' tvs':''),val),el('div','ts',sub));b.setAttribute('aria-label',nome+': '+val+'. '+sub);b.onclick=fn;return b};
+const ir=id=>()=>{const e=document.getElementById(id);if(e)e.scrollIntoView({behavior:REDUZ?'auto':'smooth',block:'center'})};
+T.append(mk('Endereço',R.ip||'-',R.fab?R.fab+(R.modelo?' '+R.modelo:''):'Roteador ainda não identificado',R.ip?'ok':'',ir('rtTitulo')));
+T.append(mk('Vigia',!V.base?'Não gravado':alt.length?alt.length+' mudança(s)':'Normal',!V.base?'Clique para gravar o estado normal':alt.length?'Veja o que mudou':'Nada mudou no roteador',!V.base?'warn':alt.length?'bad':'ok',ir('rvTxt')));
+T.append(mk('Aguenta carga',c&&!c.erro?c.titulo:'Não testado',c&&!c.erro?(c.parado==null?'':c.parado+' ms parado · '+(c.carregado==null?'sem resposta':c.carregado+' ms ocupado')):'Clique para testar',c&&!c.erro?(c.nivel==='ok'?'ok':c.nivel==='ruim'?'bad':'warn'):'',ir('rcBox')));
+T.append(mk('Senha do Wi-Fi',R.senha_trocada?R.senha_trocada.split('-').reverse().join('/'):'Sem registro',R.senha_trocada?'Última troca registrada':'Troca não registrada',R.senha_trocada?'ok':'warn',ir('rtQuando')))}
+function roteador(){rtTiles();rotCarga();const R=D.roteador,w=R.wifi||{};$('#rtTitulo').textContent='Seu roteador'+(R.fab?' ('+R.fab+')':'');
 const ln=[];if(R.ip)ln.push('Endereço '+R.ip);if(R.modelo)ln.push('Modelo '+R.modelo);if(R.web)ln.push('Página: '+R.web);if(w.auth)ln.push('Segurança do Wi-Fi: '+w.auth);if(w.canal)ln.push('Canal '+w.canal);
 $('#rtInfo').textContent=ln.join(' · ')||'Roteador ainda não identificado.';$('#rtMarca').textContent=R.dica||'O nome dos menus muda de marca para marca; procure por Wi-Fi ou Sem fio e por Administração ou Sistema.';
 const m=R.marcados||[],L=$('#rtLista');L.textContent='';Object.entries(R.itens).forEach(([k,txt])=>{const d=el('label','ck'),c=document.createElement('input');c.type='checkbox';c.checked=m.includes(k);c.onchange=async()=>{await post('/api/rot-check',{item:k,marcado:c.checked});ciclo()};d.append(c,el('span','',txt));L.append(d)});
