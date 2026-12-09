@@ -1,18 +1,18 @@
 {
-  "versao": "9.11",
-  "notas": "Volta automática se uma atualização travar; alerta de certificado vencendo.",
+  "versao": "9.12",
+  "notas": "Novo: erros do Windows explicados em português, com aviso no Telegram.",
   "arquivos": [
     {
       "nome": "painel_rede.py",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/painel_rede.py",
-      "sha256": "20cb83a6dfcfa4680077df1af7f0cbea657e70f009ba772885b3381e48c6e710",
-      "assinatura": "3576b5359e7aa6a6a6fe308113b949c2bbf0bbe6db9e8afe88ad8c0e62a297b8f6d5334a8850456de252c5c229050b8696be02154392aee58c1add1decba600a"
+      "sha256": "be52913569733fe2edc57851aad8c25f379e0c683fb0677c377cf63c6bc526ef",
+      "assinatura": "aa5aff0d954e7fe22d39c9707643b4bbc582b92e4b3876a0e76eca178902bcaf6064e8e88f718da84911c68c43f0423a322a4fe7bad51914f8813d7e16734201"
     },
     {
       "nome": "fabricantes.bin",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/fabricantes.bin",
       "sha256": "acc8b9048c7ed14e4b44dee5fe1a704598c6b55607eda7ea8fead4ba3d363b9d",
-      "assinatura": "78d4e7a6b532b421a7c22fb9297ddb2a6441a80379e2f3ad753090cb7b5358aeef2337549d2b4b803c609afe252d1250363133dcfb6d6ccd65975bcf4fee8f0d"
+      "assinatura": "a7508a96a91d48edaf81708b67f5727f533a1d97e2f40502ba1da95714fb69e6998a5e2545f0813514148a7ac868ab11785001a99e2cd14dbf57d777a9cccc09"
     }
   ]
 }

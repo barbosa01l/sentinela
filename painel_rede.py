@@ -16,7 +16,7 @@ try:
 except ImportError:
     winsound = None
 
-VERSAO = "9.11"
+VERSAO = "9.12"
 NOME = "Sentinela"
 INTERVALO_PING = 3      # segundos entre medições
 INTERVALO_SCAN = 60     # segundos entre varreduras de aparelhos
@@ -971,6 +971,8 @@ def acao(caminho, d, eu=None):
                 return {"erro": "Aparelho desconhecido."}
             return {"ok": em_fundo("wol", acordar, m_)}
         return {"ok": em_fundo("ippub", atualizar_ippub)}
+    if caminho == "/api/eventos-win":
+        return {"ok": em_fundo("eventos", ler_eventos_win)}
     if caminho == "/api/pc-saude":
         return {"ok": em_fundo("pcsaude", ler_saude_pc)}
     if caminho == "/api/inicio-listar":
@@ -4235,7 +4237,7 @@ def resumo_otim():
 
 
 # ---- manutenção: arquivos desnecessários, saúde do PC, programas de inicialização, consumo de dados ----------
-manut = {"lixo": None, "pc": None, "inicio": None, "auto": None}
+manut = {"lixo": None, "pc": None, "inicio": None, "auto": None, "eventos": None}
 ARQ_DADOS = os.path.join(BASE, "dados_uso.json")
 uso_dados, dados_lock = {}, threading.Lock()
 
@@ -4431,6 +4433,121 @@ def ler_saude_pc():
     j["discos"] = [{"letra": re.sub(r"[^A-Za-z:]", "", str(x.get("letra")))[:3], "total": x.get("total") or 0, "livre": x.get("livre") or 0} for x in j["discos"]]
     manut["pc"] = {"quando": agora(), "ram_total": j.get("ram_total"), "ram_livre": j.get("ram_livre"), "cpu": j.get("cpu"), "dias_ligado": dias,
                    "discos": j["discos"], "top": j["top"], "achados": [{"nivel": n, "titulo": t, "texto": x} for n, t, x in avaliar_pc(j)]}
+
+
+# ---- erros do Windows (Visualizador de Eventos), explicados em português ----
+# chave: (componente em minúsculas, número do evento). O mesmo número significa coisas diferentes em componentes diferentes.
+# valor: (nível base, título, explicação, o que fazer, nº de ocorrências a partir do qual vira "ruim" ou None)
+EVENTOS_CAT = {
+    ("microsoft-windows-kernel-power", 41): ("aviso", "O computador reiniciou sem desligar direito", "Costuma ser queda de energia, travamento ou desligar no botão.", "Se repetir sem motivo, confira a tomada, a fonte de energia e a temperatura.", 3),
+    ("eventlog", 6008): ("aviso", "Desligamento inesperado", "O Windows registrou que o último desligamento não foi normal.", "Se acontecer de novo, confira energia e temperatura.", 3),
+    ("bugcheck", 1001): ("ruim", "Tela azul (o Windows travou e reiniciou)", "O Windows encontrou um erro grave e reiniciou para se proteger.", "Atualize os drivers e o Windows. Se repetir, pode ser memória ou disco com defeito.", 1),
+    ("disk", 7): ("ruim", "Disco com setor ruim", "O Windows encontrou um bloco defeituoso no disco.", "Faça backup agora e verifique o disco. Pode ser sinal de que ele vai falhar.", 1),
+    ("disk", 11): ("ruim", "Erro de comunicação com o disco", "O controlador do disco não respondeu direito.", "Confira os cabos do disco e faça backup.", 1),
+    ("disk", 15): ("aviso", "Disco não ficou pronto", "O disco demorou ou falhou ao responder.", "Se for um disco externo, troque o cabo ou a porta.", 3),
+    ("disk", 51): ("ruim", "Erro ao gravar ou ler no disco", "O Windows teve erro numa operação de disco.", "Faça backup agora e verifique o disco.", 1),
+    ("disk", 52): ("ruim", "O disco avisa que vai falhar", "O disco previu a própria falha (SMART).", "Troque o disco o quanto antes e faça backup agora.", 1),
+    ("ntfs", 55): ("ruim", "Erro no sistema de arquivos", "O Windows encontrou arquivos ou pastas corrompidos.", "Abra o Prompt como administrador e rode chkdsk, e faça backup.", 1),
+    ("ntfs", 137): ("ruim", "Falha ao gravar no disco", "O Windows não conseguiu gravar dados do sistema de arquivos.", "Faça backup e verifique o disco.", 1),
+    ("service control manager", 7031): ("aviso", "Um serviço do Windows parou de repente", "", "Se repetir, reinicie o serviço ou o computador; se continuar, reinstale o programa dono do serviço.", 10),
+    ("service control manager", 7034): ("aviso", "Um serviço do Windows parou de repente", "", "Se repetir, reinicie o serviço ou o computador; se continuar, reinstale o programa dono do serviço.", 10),
+    ("service control manager", 7023): ("aviso", "Um serviço terminou com erro", "", "Se o serviço não faz falta, pode ser ignorado; se repete muito, desative-o em Serviços.", 50),
+    ("service control manager", 7000): ("aviso", "Um serviço não conseguiu iniciar", "", "Reinicie o computador; se continuar, reinstale o programa dono do serviço.", 10),
+    ("service control manager", 7001): ("aviso", "Um serviço não iniciou porque depende de outro", "", "Reinicie o computador; se continuar, veja as dependências em Serviços.", 10),
+    ("application error", 1000): ("aviso", "Um programa travou", "", "Se for sempre o mesmo programa, atualize ou reinstale-o.", 10),
+    ("application hang", 1002): ("aviso", "Um programa parou de responder", "", "Se for sempre o mesmo programa, atualize ou reinstale-o.", 10),
+    ("microsoft-windows-windowsupdateclient", 20): ("aviso", "Falha ao instalar uma atualização do Windows", "", "Tente de novo em Configurações > Windows Update. Se persistir, anote o código do erro.", None),
+    ("microsoft-windows-security-spp", 8198): ("aviso", "O Windows não conseguiu ativar a licença", "O computador pode estar sem ativação válida do Windows.", "Confira em Configurações > Sistema > Ativação. Em empresa, fale com quem cuida das licenças.", None),
+    ("tcpip", 4199): ("ruim", "Dois aparelhos com o mesmo endereço IP", "Outro aparelho da rede está usando o mesmo IP deste computador, e isso derruba a conexão dos dois.", "Veja na aba Aparelhos quem está com o mesmo IP e fixe endereços diferentes para eles no roteador.", 1),
+    ("microsoft-windows-dhcp-client", 1002): ("aviso", "Não conseguiu endereço automático (DHCP)", "O computador não recebeu endereço IP do roteador ou do servidor da rede.", "Confira o cabo e se o roteador está ligado e distribuindo endereços.", 3),
+    ("microsoft-windows-dns-client", 1014): ("info", "Falha ao resolver um nome de site (DNS)", "", "Se a internet funciona, pode ser ignorado.", None),
+}
+EVENTOS_RUIDO = {("microsoft-windows-distributedcom", 10016), ("microsoft-windows-distributedcom", 10010), ("microsoft-windows-distributedcom", 10001),
+                 ("microsoft-windows-bitlocker-driver", 24641)}
+_ORD_NIVEL = {"ruim": 0, "aviso": 1, "info": 2}
+
+
+def _limpa_msg(t, n=160):
+    return re.sub(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]", " ", str(t or "")).strip()[:n]
+
+
+def analisar_eventos(grupos):
+    """grupos: [{'n': ocorrências, 'prov': componente, 'id': número, 'ultimo': 'AAAA-MM-DDTHH:MM:SS', 'msg': 1ª linha}]. Devolve (achados, outros, nivel_geral). Função pura."""
+    achados, outros, vistos = [], [], {(str(g.get("prov", "")).lower(), g.get("id")) for g in grupos if isinstance(g, dict)}
+    for g in grupos:
+        if not isinstance(g, dict):
+            continue
+        try:
+            n, i = max(1, int(g.get("n") or 1)), int(g.get("id"))
+        except (TypeError, ValueError, OverflowError):
+            continue
+        prov = _limpa_msg(g.get("prov"), 60)
+        chave = (prov.lower(), i)
+        if chave in EVENTOS_RUIDO:
+            continue
+        if chave == ("eventlog", 6008) and ("microsoft-windows-kernel-power", 41) in vistos:
+            continue  # é o mesmo episódio que o 41
+        msg, ult = _limpa_msg(g.get("msg")), str(g.get("ultimo") or "")[:19].replace("T", " ")
+        cat = EVENTOS_CAT.get(chave)
+        if cat:
+            nivel, titulo, expl, acao, lim = cat
+            if lim is not None and n >= lim and nivel != "ruim":
+                nivel = "ruim"
+            texto = (expl + " " if expl else "") + (f"Detalhe do Windows: {msg}. " if msg and not expl else "") + acao
+            achados.append({"nivel": nivel, "titulo": titulo, "texto": texto.strip(), "n": n, "ultimo": ult})
+        elif n >= 3:
+            outros.append({"nivel": "info", "titulo": f"{prov} (evento {i})", "texto": msg or "Sem descrição.", "n": n, "ultimo": ult})
+    achados.sort(key=lambda a: (_ORD_NIVEL.get(a["nivel"], 3), -a["n"]))
+    outros.sort(key=lambda a: -a["n"])
+    geral = "ok" if not achados else ("ruim" if any(a["nivel"] == "ruim" for a in achados) else "aviso" if any(a["nivel"] == "aviso" for a in achados) else "info")
+    return achados[:12], outros[:6], geral
+
+
+def ler_eventos_win():
+    if not WIN:
+        manut["eventos"] = {"quando": agora(), "erro": "A leitura dos eventos do Windows só funciona no Windows."}
+        return
+    grupos, total, falhou = [], 0, 0
+    for nome in ("System", "Application"):
+        out = ps("$ErrorActionPreference='SilentlyContinue';$d=(Get-Date).AddDays(-7);"
+                 f"$e=@(Get-WinEvent -FilterHashtable @{{LogName='{nome}';Level=1,2;StartTime=$d}} -MaxEvents 3000);"
+                 "$g=$e|Group-Object ProviderName,Id|Sort-Object Count -Descending|Select-Object -First 40;"
+                 "$r=@($g|%{$f=$_.Group[0];@{n=$_.Count;prov=$f.ProviderName;id=$f.Id;ultimo=$f.TimeCreated.ToString('s');msg=(($f.Message -split \"`n\")[0])}});"
+                 "@{total=$e.Count;grupos=$r}|ConvertTo-Json -Compress -Depth 5", 90)
+        try:
+            j = json.loads(out[out.index("{"):out.rindex("}") + 1])
+        except ValueError:
+            falhou += 1
+            continue
+        gs = j.get("grupos")
+        grupos += [gs] if isinstance(gs, dict) else [x for x in (gs or []) if isinstance(x, dict)]
+        total += int(j.get("total") or 0)
+    if falhou == 2:
+        manut["eventos"] = {"quando": agora(), "erro": "Não consegui ler o Visualizador de Eventos do Windows."}
+        return
+    achados, outros, geral = analisar_eventos(grupos)
+    manut["eventos"] = {"quando": agora(), "erro": "", "total": total, "achados": achados, "outros": outros, "nivel": geral,
+                        "parcial": bool(falhou)}
+
+
+@resiliente
+def loop_eventos():
+    """A cada 6 horas lê os erros do Windows e avisa só dos problemas graves que ainda não tinham sido avisados."""
+    time.sleep(300)
+    avisados = set()
+    while True:
+        try:
+            ler_eventos_win()
+            ev = manut.get("eventos") or {}
+            for a in ev.get("achados", []):
+                if a["nivel"] == "ruim" and a["titulo"] not in avisados:
+                    avisados.add(a["titulo"])
+                    txt = f"Windows deste computador: {a['titulo']} ({a['n']}x nos últimos 7 dias). {a['texto']}"
+                    log("seguranca", txt)
+                    avisar(txt, "seguranca")
+        except Exception as e:
+            log("sistema", f"A leitura dos eventos do Windows falhou: {str(e)[:80]}")
+        time.sleep(6 * 3600)
 
 
 RUN_KEYS = {"usuario": r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run", "sistema": r"HKLM:\Software\Microsoft\Windows\CurrentVersion\Run"}
@@ -5681,7 +5798,7 @@ def estado(sess=None):
                 "usuarios": usuarios_publico() if sess and sess.get("papel") == "admin" else [], "recup": bool(ler_recup()), "ajustes": {k: conf(k) for k in PADRAO},
                 "versao": VERSAO, "atualizacao": dict(atualiz), "seguranca": dict(seg), "otim": resumo_otim(),
                 "tipos": TIPOS_PT, "portas": PORTAS, "rede": {"id": perfil["id"], "nome": redes_conh.get(perfil["id"], {}).get("nome", ""), "varrer": varrer_liberado(), "privada": bool(info["rede"])},
-                "ferr": ({"trace": ferr["trace"], "conex": ferr["conex"], "rede": ferr["rede"], "wifi": ferr["wifi"], "dns": ferr["dns"], "mtu": ferr["mtu"], "nat": ferr["nat"], "porta": ferr["porta"], "cert": ferr["cert"], "wol": ferr["wol"], "ippub": dict(ippub)} if sess and sess.get("papel") == "admin" else None), "diag": dg, "ocorr": oc, "manut": {"lixo": manut["lixo"], "pc": manut["pc"], "inicio": manut["inicio"], "dados": dados_res}, "redes": resumo_redes(), "roteador": resumo_roteador(), "limpeza": {"itens": list(limp["itens"]), "descricoes": {k: [v[0], v[2]] for k, v in LIMPEZAS.items()}, "rodando": "limpeza" in otim["rodando"]}}
+                "ferr": ({"trace": ferr["trace"], "conex": ferr["conex"], "rede": ferr["rede"], "wifi": ferr["wifi"], "dns": ferr["dns"], "mtu": ferr["mtu"], "nat": ferr["nat"], "porta": ferr["porta"], "cert": ferr["cert"], "wol": ferr["wol"], "ippub": dict(ippub)} if sess and sess.get("papel") == "admin" else None), "diag": dg, "ocorr": oc, "manut": {"lixo": manut["lixo"], "pc": manut["pc"], "inicio": manut["inicio"], "eventos": manut["eventos"], "dados": dados_res}, "redes": resumo_redes(), "roteador": resumo_roteador(), "limpeza": {"itens": list(limp["itens"]), "descricoes": {k: [v[0], v[2]] for k, v in LIMPEZAS.items()}, "rodando": "limpeza" in otim["rodando"]}}
 
 
 bloq = {"total": 0, "log_t": 0, "pend": 0}
@@ -7301,6 +7418,9 @@ h1{font-size:32px}
 <div class="card"><div class="n">Uso agora neste computador</div><div class="v" id="otT">-</div><div class="mut">Mbps baixando e enviando</div></div>
 <div class="card"><div class="n">Plano contratado</div><div class="v" id="otPlano">-</div><div class="mut" id="otPlanoT"></div></div></div>
 <h2>Canal do Wi-Fi</h2><div class="card"><div id="otCanal"></div><div class="acts" style="margin-top:12px"><button class="btn sec" id="btnCanal">Analisar agora</button></div></div>
+<h2>Erros do Windows (7 dias)</h2><div class="card"><div class="mut" style="max-width:72ch">O Windows anota tudo o que dá errado: disco, desligamento inesperado, tela azul, programa que travou. Aqui eles aparecem explicados e com o que fazer. O Sentinela confere a cada 6 horas e avisa no Telegram só dos problemas graves.</div>
+<div id="evRes" style="margin-top:12px;display:grid;gap:8px"></div><details id="evOutrosD" hidden style="margin-top:10px"><summary>Outros erros que se repetiram</summary><div id="evOutros" style="margin-top:8px;display:grid;gap:6px"></div></details>
+<div class="acts" style="margin-top:12px"><button class="btn sec" id="evBtn" type="button">Ler agora</button></div></div>
 <h2>Saúde do computador</h2><div class="card"><div class="mut" style="max-width:72ch">Memória, disco e tempo ligado, para saber se a lentidão é do computador e não da rede.</div>
 <div id="pcRes" style="margin-top:12px;display:grid;gap:8px"></div><div class="tw" id="pcTopT" hidden style="margin-top:12px"><table><thead><tr><th>Programas que mais usam memória</th><th>Memória</th></tr></thead><tbody id="pcTop"></tbody></table></div>
 <div class="acts" style="margin-top:12px"><button class="btn sec" id="pcBtn">Verificar agora</button></div></div>
@@ -7617,6 +7737,13 @@ const t1=el('td');t1.append(c);const t2=el('td');t2.append(el('div','n',x.nome),
 const r=m.resultado;$('#lxTxt').textContent=r?'Última limpeza: '+fmtB(r.bytes)+' liberados'+(r.ignorados?' ('+r.ignorados+' arquivos em uso foram pulados)':'')+'.':'Selecionado: '+fmtB(tot)+'.';
 const b=$('#lxLimpar');b.hidden=false;b.disabled=!tot||rodando('lixo');b.textContent='Limpar selecionados ('+fmtB(tot)+')'}
 let lxConf=0;
+function eventosUI(){const E=D.manut.eventos,R=$('#evRes'),O=$('#evOutros');R.textContent='';O.textContent='';$('#evOutrosD').hidden=true;botao($('#evBtn'),'eventos','Ler agora','Lendo…');
+if(!E){R.append(el('div','mut',rodando('eventos')?'Lendo o Visualizador de Eventos…':'Ainda não lido. Clique em Ler agora.'));return}
+if(E.erro){R.append(el('div','mut',E.erro));return}
+if(!E.achados.length)R.append(el('div','mut','Nenhum problema importante nos últimos 7 dias ('+E.total+' erros comuns do Windows, sem relevância).'));
+E.achados.forEach(a=>{const d=el('div','card sg n-'+a.nivel),t=el('div','n',a.titulo+' · '+a.n+'x'),x=el('div','mut',a.texto+(a.ultimo?' (último: '+a.ultimo.slice(5,16)+')':''));d.append(t,x);R.append(d)});
+if(E.outros&&E.outros.length){$('#evOutrosD').hidden=false;E.outros.forEach(a=>O.append(el('div','mut',a.n+'x · '+a.titulo+': '+a.texto)))}
+R.append(el('div','mut','Lido em '+E.quando.slice(5,16)+(E.parcial?' (uma das listas não pôde ser lida)':'')+'.'))}
 function pcInicio(){const P=D.manut.pc,R=$('#pcRes');R.textContent='';botao($('#pcBtn'),'pcsaude','Verificar agora','Verificando…');
 if(!P){R.append(el('div','mut',rodando('pcsaude')?'Verificando…':'Ainda não verificado.'))}else if(P.erro){R.append(el('div','mut',P.erro))}else{
 const l=(t,v)=>{const d=el('div','spread');d.append(el('span','mut',t),el('b','',v));return d};
@@ -7879,6 +8006,7 @@ $('#btnCanal').onclick=()=>rodar_('/api/canais','Analisando o Wi-Fi…');
 $('#lxAnalisar').onclick=()=>post('/api/lixo-analisar').then(()=>setTimeout(ciclo,600));
 $('#lxLimpar').onclick=()=>{const b=$('#lxLimpar');if(!lxConf){lxConf=setTimeout(()=>{lxConf=0;lixo()},5000);b.textContent='Clique de novo para apagar';return}clearTimeout(lxConf);lxConf=0;
 post('/api/lixo-limpar',{ids:Object.keys(lxSel).filter(k=>lxSel[k])}).then(r=>{aviso(r.erro||(r.ok?'Limpando…':'Já está em andamento.'));setTimeout(ciclo,1000);setTimeout(ciclo,4000)})};
+$('#evBtn').onclick=()=>post('/api/eventos-win').then(()=>[400,3000,9000].forEach(t=>setTimeout(ciclo,t)));
 $('#pcBtn').onclick=()=>post('/api/pc-saude').then(()=>setTimeout(ciclo,1500));
 $('#inBtn').onclick=()=>post('/api/inicio-listar').then(()=>setTimeout(ciclo,1500));
 $('#pgAlvo').onchange=()=>{$('#pgHost').hidden=$('#pgAlvo').value!=='outro'};
@@ -7999,7 +8127,7 @@ function historiaUI(){const L=$('#hLista');let it=D.historia||[];if($('#hFiltro'
 it.slice(0,hMax).forEach(i=>{const r=el('div','hi '+i.nivel);r.append(el('i'));const t=el('div','t');t.append(el('span','q',quandoTxt(i.quando)));t.append(document.createTextNode(i.titulo));r.append(t);if(i.porque){const w=el('div','w','Por quê: '+i.porque);r.append(w)}L.append(r)});
 if(!it.length)L.append(el('div','mut','Nada para mostrar ainda. Quedas, lentidão e outros fatos aparecem aqui, com a causa provável.'));
 $('#hRes').textContent=it.length>hMax?'Mostrando '+hMax+' de '+it.length:'';$('#hMais').hidden=it.length<=hMax}
-function render(){if(!D)return;cabecalho();badgeEmp();if(aba==='geral'){geral();historiaUI();cartaoEmpresa()}else if(aba==='empresa')empresa();else if(aba==='diag')diagnostico();else if(aba==='ocorr')ocorrUI();else if(aba==='aparelhos'){if(!editando)aparelhos()}else if(aba==='seguranca')seguranca();else if(aba==='otimizacao'){otimizacao();pcInicio();reparoUI()}else if(aba==='limpeza'){limpeza();lixo()}else if(aba==='roteador'){roteador();vigiaUI()}else if(aba==='historico'){historico();dadosUso()}else if(aba==='registro')registro();else if(aba==='ferramentas')ferramentas()}
+function render(){if(!D)return;cabecalho();badgeEmp();if(aba==='geral'){geral();historiaUI();cartaoEmpresa()}else if(aba==='empresa')empresa();else if(aba==='diag')diagnostico();else if(aba==='ocorr')ocorrUI();else if(aba==='aparelhos'){if(!editando)aparelhos()}else if(aba==='seguranca')seguranca();else if(aba==='otimizacao'){otimizacao();pcInicio();eventosUI();reparoUI()}else if(aba==='limpeza'){limpeza();lixo()}else if(aba==='roteador'){roteador();vigiaUI()}else if(aba==='historico'){historico();dadosUso()}else if(aba==='registro')registro();else if(aba==='ferramentas')ferramentas()}
 let ultTxt='',ultRen=0,oc=0;async function ciclo(){try{const rs=await fetch('/api/estado');if(rs.status===401){location.reload();return}const tx=await rs.text();D=JSON.parse(tx);if(D.token)TK=D.token;quem();LAT=D.ajustes.lat_alta;if(!temaOk){temaOk=true;tema=D.ajustes.tema||'auto';aplicarTema();ultTxt=tx;ultRen=Date.now()}else if(tx!==ultTxt||Date.now()-ultRen>10000){ultTxt=tx;ultRen=Date.now();render()}}catch(e){ultTxt='';$('#ver').textContent='Painel parado ou atualizando';$('#sub').textContent='Se uma janela nova abriu, use ela e feche esta. Se não, abra a Sentinela de novo pelo atalho.'}}
 ciclo();setInterval(()=>{if(!document.hidden||++oc%5===0)ciclo()},2000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)ciclo()});addEventListener('resize',render);
 </script></body></html>
@@ -8156,7 +8284,7 @@ def main():
         log("seguranca", "ATENÇÃO: os arquivos do programa não conferem com os do instalador.")
     if conf("inicio_win"):
         threading.Thread(target=aplicar_inicio, args=(True,), daemon=True).start()
-    for f in (loop_trafego, loop_seg, loop_canais, loop_atualizacao, loop_dns_auto, loop_rot_vigia, loop_servicos, loop_resumo, loop_ippub, loop_autoteste, loop_certificados):
+    for f in (loop_trafego, loop_seg, loop_canais, loop_atualizacao, loop_dns_auto, loop_rot_vigia, loop_servicos, loop_resumo, loop_ippub, loop_autoteste, loop_certificados, loop_eventos):
         threading.Thread(target=f, daemon=True).start()
     for f in (loop_ident, loop_scan, loop_rede):
         threading.Thread(target=f, daemon=True).start()
