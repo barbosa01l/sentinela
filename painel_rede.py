@@ -16,7 +16,7 @@ try:
 except ImportError:
     winsound = None
 
-VERSAO = "9.8"
+VERSAO = "9.9"
 NOME = "Sentinela"
 INTERVALO_PING = 3      # segundos entre medições
 INTERVALO_SCAN = 60     # segundos entre varreduras de aparelhos
@@ -3495,7 +3495,7 @@ def testar_mtu():
 
 
 def classificar_nat(saltos, gw):
-    """Olha os primeiros saltos depois do roteador: 100.64.x.x = CGNAT da operadora; outro IP privado = segundo roteador (NAT duplo)."""
+    """Olha os primeiros saltos depois do roteador: 100.64.x.x = CGNAT da operadora; um IP privado = segundo roteador (NAT duplo); dois ou mais = rede interna da operadora."""
     privados, cgnat = [], []
     for sl in saltos:
         ip = sl.get("ip")
@@ -3513,6 +3513,8 @@ def classificar_nat(saltos, gw):
             break
     if cgnat:
         return {"nivel": "ruim", "tipo": "cgnat", "ips": cgnat[:3], "texto": "A sua operadora usa CGNAT: o seu IP é compartilhado com outros clientes. Abrir portas no roteador, acessar a câmera ou o computador de fora de casa não vai funcionar sem ajuda dela (peça um IP público)."}
+    if len(privados) >= 2:
+        return {"nivel": "atencao", "tipo": "operadora", "ips": privados[:3], "texto": f"Depois do seu roteador a conexão passa por {len(privados)} endereços privados antes de chegar à internet. Isso costuma ser a rede interna da operadora (comum em fibra), e não um aparelho seu. Se você tem outro modem ou roteador seu ligado antes da operadora, deixe-o em modo ponte (bridge). Se não tem, o que vale é isto: acessar o PC ou câmeras de fora de casa pode exigir pedir um IP público à operadora."}
     if privados:
         return {"nivel": "atencao", "tipo": "duplo", "ips": privados[:3], "texto": "Há um segundo roteador (ou modem com roteador) antes da internet: é o chamado NAT duplo. Pode atrapalhar jogos, câmeras e acesso remoto. Deixe o aparelho da operadora em modo ponte (bridge)."}
     return {"nivel": "ok", "tipo": "normal", "ips": [], "texto": "Nenhum sinal de CGNAT nem de roteador duplo. O seu roteador fala direto com a internet."}
@@ -4288,7 +4290,7 @@ def avaliar_pc(d):
 
 def ler_saude_pc():
     out = ps("$ErrorActionPreference='SilentlyContinue';$o=Get-CimInstance Win32_OperatingSystem;$r=@{ram_total=[int64]$o.TotalVisibleMemorySize*1024;ram_livre=[int64]$o.FreePhysicalMemory*1024;"
-             "boot=$o.LastBootUpTime.ToString('s');cpu=[int](Get-CimInstance Win32_Processor|measure LoadPercentage -Average).Average;"
+             "boot=$o.LastBootUpTime.ToString('s');cpu=[Nullable[int]](Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor|?{$_.Name -eq '_Total'}|select -First 1).PercentProcessorTime;"
              "discos=@(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3'|%{@{letra=$_.DeviceID;total=[int64]$_.Size;livre=[int64]$_.FreeSpace}});"
              "top=@(Get-Process|sort WorkingSet64 -Descending|select -First 6|%{@{n=$_.ProcessName;m=[int64]$_.WorkingSet64}})};$r|ConvertTo-Json -Compress -Depth 4", 30)
     try:
@@ -4657,6 +4659,15 @@ def autoteste():
         wifi, sinal = ler_wifi(rodar(["netsh", "wlan", "show", "interfaces"], 5))
         add("Dados do Wi-Fi", True if wifi else None, f"{wifi}, sinal {sinal}%" if wifi else "Conexão por cabo: não há Wi-Fi para ler (normal).")
         add("Firewall e antivírus consultados", "True" in ps("try{(Get-NetFirewallProfile|measure).Count -gt 0}catch{'x'}", 12) or "true" in ps("try{(Get-MpComputerStatus).AMServiceEnabled}catch{'x'}", 12).lower(), "Lidos na aba Segurança.")
+        ler_saude_pc()
+        sp_ = manut.get("pc") or {}
+        add("Saúde do PC lida (memória, discos, processador)", bool(sp_) and not sp_.get("erro") and bool(sp_.get("ram_total")),
+            ("Processador %s%%." % sp_["cpu"] if sp_.get("cpu") is not None else "Leitura do processador indisponível (não é mostrada, para não inventar um valor).") if sp_ and not sp_.get("erro") else "Não consegui ler os dados do computador.")
+        coletar_conexoes()
+        add("Lista de conexões lida", not (ferr.get("conex") or {}).get("erro"), f"{(ferr.get('conex') or {}).get('total', 0)} conexões." if not (ferr.get("conex") or {}).get("erro") else (ferr.get("conex") or {}).get("erro", "")[:70])
+        coletar_cfg_rede()
+        add("Configuração das placas de rede lida", bool((ferr.get("rede") or {}).get("placas")), "Ok." if (ferr.get("rede") or {}).get("placas") else "Não consegui ler as placas de rede.")
+        add("Comando de rota (tracert) disponível", bool(shutil.which("tracert")), "Usado na ferramenta de rota e na detecção de CGNAT.")
         try:
             adm = bool(ctypes.windll.shell32.IsUserAnAdmin())
         except Exception:
@@ -4676,6 +4687,33 @@ def autoteste():
     add("Servidor de atualizações alcançável", bool(man and man.get("versao")), f"Última versão publicada: {man['versao']}." if man and man.get("versao") else "Não consegui ler o endereço de atualizações (veja Configurações).")
     falhas = [x for x in it if x["ok"] is False]
     manut["auto"] = {"quando": agora(), "itens": it, "resumo": "Tudo funcionando." if not falhas else f"{len(falhas)} item(ns) com problema."}
+
+
+def rodada_autoteste(antes):
+    """Roda o autoteste e avisa só dos problemas novos. Devolve o conjunto atual de falhas."""
+    autoteste()
+    falhas = {x["nome"] for x in manut["auto"]["itens"] if x["ok"] is False}
+    novas = falhas - antes
+    if novas:
+        txt = "A verificação diária encontrou problema em: " + "; ".join(sorted(novas)) + ". Abra Diagnóstico > \"A Sentinela está medindo certo?\" para ver os detalhes."
+        log("sistema", txt)
+        avisar(txt, "vigia")
+    elif antes and not falhas:
+        log("sistema", "A verificação diária voltou a passar em tudo.")
+    return falhas
+
+
+@resiliente
+def loop_autoteste():
+    """Uma vez por dia confere se as leituras e ferramentas funcionam neste computador."""
+    time.sleep(180)
+    antes = set()
+    while True:
+        try:
+            antes = rodada_autoteste(antes)
+        except Exception as e:
+            log("sistema", f"A verificação diária falhou: {str(e)[:80]}")
+        time.sleep(24 * 3600)
 
 
 def montar_diag():
@@ -7991,7 +8029,7 @@ def main():
         log("seguranca", "ATENÇÃO: os arquivos do programa não conferem com os do instalador.")
     if conf("inicio_win"):
         threading.Thread(target=aplicar_inicio, args=(True,), daemon=True).start()
-    for f in (loop_trafego, loop_seg, loop_canais, loop_atualizacao, loop_dns_auto, loop_rot_vigia, loop_servicos, loop_resumo, loop_ippub):
+    for f in (loop_trafego, loop_seg, loop_canais, loop_atualizacao, loop_dns_auto, loop_rot_vigia, loop_servicos, loop_resumo, loop_ippub, loop_autoteste):
         threading.Thread(target=f, daemon=True).start()
     for f in (loop_ident, loop_scan, loop_rede):
         threading.Thread(target=f, daemon=True).start()

@@ -1,18 +1,18 @@
 {
-  "versao": "9.8",
-  "notas": "Confiabilidade: ferramentas que falham mostram o motivo; teste de velocidade não trava mais a tela.",
+  "versao": "9.9",
+  "notas": "Verificação diária das ferramentas com aviso no Telegram; CPU e NAT mais fiéis.",
   "arquivos": [
     {
       "nome": "painel_rede.py",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/painel_rede.py",
-      "sha256": "70cf20c9214b3b42ff3886ea0da88caf7767b34461d9670f40151d8400578e3f",
-      "assinatura": "e4329fccbe499cbb3137b8f1ff5d7b973656edaea00fdbbf45ba58a90056acc18a5fe67b5a794bcd63990537c35ef860d3572a5ebe0335eb23ad67ff1c0ad10b"
+      "sha256": "f370487b2f9690267cc67f7e5031737ff2f94b061115f15367bed41ba989e8e3",
+      "assinatura": "8ef91ff66858de2ec2c5fa06d3cd29e5664a451cc4879df25bb9192598bc95ca0075172ece8746ed9515057e030be4ed44c80d47b8f16ba52106d09203d5b20b"
     },
     {
       "nome": "fabricantes.bin",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/fabricantes.bin",
       "sha256": "acc8b9048c7ed14e4b44dee5fe1a704598c6b55607eda7ea8fead4ba3d363b9d",
-      "assinatura": "114af6b5b3bd1ce2e33dd091a4a352bec0363e858435313b95da1585d6643674296f2c50b129426420c4933c8c09e985b1290f4e738051e43e8453bcd3819b05"
+      "assinatura": "3667363d4373997465b9947d6ec351c8bf5a42c016e76dcb50ac4633fef88fc53651dcf6c0df25d3334144ec7cc4cb414a1318a535dc83f96d180e36b5226802"
     }
   ]
 }
