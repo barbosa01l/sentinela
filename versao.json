@@ -1,18 +1,18 @@
 {
-  "versao": "9.3",
-  "notas": "Botão Gerar diagnóstico (arquivo para a TI, sem senhas) e lista de aparelhos alinhada.",
+  "versao": "9.4",
+  "notas": "Nova ferramenta Consulta DNS e visual novo na aba Segurança.",
   "arquivos": [
     {
       "nome": "painel_rede.py",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/painel_rede.py",
-      "sha256": "01864a47a7f10312a4487383caadb6ac6ef78159c2a82902ef16089a2cecf5ed",
-      "assinatura": "20137efad2afb39e907d3887e682e7f3247ab91c3c01d37614b1664a7e25c577e4020454b4abe9af6b68de281c5f16b4eb4c5ba7d07a469c636bad1f8972d001"
+      "sha256": "a2d879fbe1bf633b3696f8c867a46b2c494a69fb817f3bf8dc266e43f990596e",
+      "assinatura": "fc1a251fbde16a8cd25ec0e8f9ad9e08d4603ca76ad9fb01d5aea9108eb64c30a8af306e9d7559486f0de15af3482f7594d9a77d88c937ca12ad9d503cae8e01"
     },
     {
       "nome": "fabricantes.bin",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/fabricantes.bin",
       "sha256": "acc8b9048c7ed14e4b44dee5fe1a704598c6b55607eda7ea8fead4ba3d363b9d",
-      "assinatura": "3290d8bc296107786ed29c1d088f1c2e55b4ca87b77dfb4b32da7f29f39d96500bd1cc36ba305d2065e40143156b53454e8b6a8a86d136db5c470a46d04e1d07"
+      "assinatura": "dd16f96452bb7339bd4f7e0b1e9d8feb6f21dca56e2f3dcf9978bc8303c83f5b32ec8a1c8bff705889e597c8775109f1597aa72d9e0092075761d54a0dc35206"
     }
   ]
 }

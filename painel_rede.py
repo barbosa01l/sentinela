@@ -16,7 +16,7 @@ try:
 except ImportError:
     winsound = None
 
-VERSAO = "9.3"
+VERSAO = "9.4"
 NOME = "Sentinela"
 INTERVALO_PING = 3      # segundos entre medições
 INTERVALO_SCAN = 60     # segundos entre varreduras de aparelhos
@@ -939,6 +939,14 @@ def acao(caminho, d, eu=None):
         if caminho == "/api/ferr-wifi":
             log("seguranca", f"{eu} procurou redes Wi-Fi por perto.")
             return {"ok": em_fundo("canais", escanear_canais)}
+        if caminho == "/api/ferr-dns":
+            tp_, srv_ = str(d.get("tipo", "A")), str(d.get("servidor", ""))
+            if tp_ not in TIPOS_DNS or not IP_RE.match(srv_):
+                return {"erro": "Escolha um tipo de registro e um servidor DNS válido (IPv4)."}
+            nm_ = str(d.get("nome", "")).strip()
+            if not nm_ or len(nm_) > 253:
+                return {"erro": "Digite um nome (exemplo.com.br)."}
+            return {"ok": em_fundo("dnsq", consultar_dns, nm_, tp_, srv_)}
         if caminho == "/api/ferr-nat":
             return {"ok": em_fundo("nat", rodar_nat)}
         if caminho == "/api/ferr-porta":
@@ -1741,6 +1749,90 @@ def ler_resposta_dns(r, id_=None):
         return rcode, saida
     except (IndexError, ValueError):
         return None
+
+
+TIPOS_DNS = {"A": 1, "NS": 2, "CNAME": 5, "PTR": 12, "MX": 15, "TXT": 16, "AAAA": 28, "SRV": 33}
+RCODES_DNS = {0: "Respondeu normalmente", 1: "Consulta mal formada", 2: "O servidor DNS falhou", 3: "Esse nome não existe", 5: "O servidor recusou responder"}
+DNS_NOME_OK = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,62}(?:\.[A-Za-z0-9_-]{1,63}){0,12}\.?\Z")
+
+
+def ler_dns_completo(r, id_=None):
+    """Lê uma resposta DNS inteira: {rcode, truncada, respostas:[{tipo, texto, ttl}]}. None se o pacote é inválido. Função pura."""
+    nomes = {v: k for k, v in TIPOS_DNS.items()}
+    try:
+        if len(r) < 12 or (id_ is not None and int.from_bytes(r[:2], "big") != id_) or not r[2] & 0x80:
+            return None
+        qd, an = int.from_bytes(r[4:6], "big"), int.from_bytes(r[6:8], "big")
+        i, saida = 12, []
+        for _ in range(qd):
+            _, i = _nome_dns(r, i)
+            i += 4
+        for _ in range(min(an, 40)):
+            _, i = _nome_dns(r, i)
+            tipo, ttl, rdl = int.from_bytes(r[i:i + 2], "big"), int.from_bytes(r[i + 4:i + 8], "big"), int.from_bytes(r[i + 8:i + 10], "big")
+            i += 10
+            d = r[i:i + rdl]
+            if len(d) < rdl:
+                break
+            txt = None
+            if tipo == 1 and rdl == 4:
+                txt = ".".join(str(b) for b in d)
+            elif tipo == 28 and rdl == 16:
+                txt = str(ipaddress.IPv6Address(bytes(d)))
+            elif tipo in (2, 5, 12):
+                txt = _nome_dns(r, i)[0]
+            elif tipo == 15 and rdl >= 3:
+                txt = f"prioridade {int.from_bytes(d[:2], 'big')}: {_nome_dns(r, i + 2)[0]}"
+            elif tipo == 33 and rdl >= 7:
+                txt = f"prioridade {int.from_bytes(d[:2], 'big')}, peso {int.from_bytes(d[2:4], 'big')}, porta {int.from_bytes(d[4:6], 'big')}: {_nome_dns(r, i + 6)[0]}"
+            elif tipo == 16:
+                partes, k = [], 0
+                while k < len(d):
+                    n = d[k]
+                    partes.append(bytes(d[k + 1:k + 1 + n]).decode("utf-8", "replace"))
+                    k += 1 + n
+                txt = "".join(partes)
+            if txt is not None:
+                saida.append({"tipo": nomes.get(tipo, str(tipo)), "texto": SEM_CTRL.sub(" ", txt)[:300], "ttl": ttl})
+            i += rdl
+        return {"rcode": r[3] & 0x0F, "truncada": bool(r[2] & 2), "respostas": saida}
+    except (IndexError, ValueError, UnicodeError):
+        return None
+
+
+def consultar_dns(nome, tipo, servidor):
+    """Pergunta direto a um servidor DNS e guarda a resposta em ferr['dns'] (aba Ferramentas)."""
+    q = {"nome": str(nome)[:100], "tipo": tipo, "servidor": str(servidor)[:45], "quando": agora()}
+    try:
+        ip_srv = ipaddress.ip_address(servidor)
+        if ip_srv.version != 4 or ip_srv.is_multicast or ip_srv.is_unspecified or ip_srv.is_loopback:
+            raise ValueError
+    except ValueError:
+        ferr["dns"] = dict(q, erro="Endereço do servidor DNS inválido (use um IPv4, como 1.1.1.1).")
+        return
+    nm = str(nome).strip()
+    if tipo == "PTR":
+        try:
+            a = ipaddress.ip_address(nm)
+            nm = a.reverse_pointer if a.version == 4 else ""
+        except ValueError:
+            nm = ""
+        if not nm:
+            ferr["dns"] = dict(q, erro="Para PTR digite um endereço IPv4 (exemplo: 8.8.8.8).")
+            return
+    if tipo not in TIPOS_DNS or not DNS_NOME_OK.match(nm) or len(nm) > 253:
+        ferr["dns"] = dict(q, erro="Nome inválido. Use um nome como exemplo.com.br.")
+        return
+    id_ = secrets.randbits(16)
+    t0 = time.time()
+    pk = montar_dns(nm, TIPOS_DNS[tipo], id_)
+    r = ler_dns_completo(udp(str(ip_srv), 53, pk, 3.0, 4096), id_) or ler_dns_completo(udp(str(ip_srv), 53, pk, 3.0, 4096), id_)
+    ms = max(1, round((time.time() - t0) * 1000))
+    if not r:
+        ferr["dns"] = dict(q, erro="O servidor DNS não respondeu em 3 segundos (ou o endereço não é um servidor DNS).")
+        return
+    ferr["dns"] = dict(q, erro="", ms=ms, rcode=RCODES_DNS.get(r["rcode"], f"Código {r['rcode']}"), ok=r["rcode"] == 0, truncada=r["truncada"], respostas=r["respostas"])
+    log("seguranca", f"Consulta DNS {tipo} {nm[:60]} em {servidor}.")
 
 
 def udp(ip, porta, pacote, t=1.0, tam=2048):
@@ -3248,7 +3340,7 @@ def instalar_atualizacao():
 
 
 # ---- ferramentas técnicas (aba Ferramentas): só leem informações -----------------------
-ferr = {"trace": None, "conex": None, "rede": None, "nat": None, "porta": None, "cert": None, "wol": None, "wifi": None}
+ferr = {"trace": None, "conex": None, "rede": None, "nat": None, "porta": None, "cert": None, "wol": None, "wifi": None, "dns": None}
 ARQ_IPPUB = os.path.join(BASE, "ippub.json")
 ippub = {"ip": "", "pais": "", "colo": "", "quando": "", "hist": [], "erro": ""}
 HOST_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,79}\Z")
@@ -3558,7 +3650,7 @@ def mac_roteador_mudou(atual, novo):
 
 
 _mac_avisado = set()
-ROTAS_FERR = {"/api/ferr-trace", "/api/ferr-conex", "/api/ferr-rede", "/api/ferr-ippub", "/api/ferr-nat", "/api/ferr-porta", "/api/ferr-cert", "/api/ferr-wol", "/api/ferr-wifi"}
+ROTAS_FERR = {"/api/ferr-trace", "/api/ferr-conex", "/api/ferr-rede", "/api/ferr-ippub", "/api/ferr-nat", "/api/ferr-porta", "/api/ferr-cert", "/api/ferr-wol", "/api/ferr-wifi", "/api/ferr-dns"}
 
 
 def papel_de(nome):
@@ -5364,7 +5456,7 @@ def estado(sess=None):
                 "usuarios": usuarios_publico() if sess and sess.get("papel") == "admin" else [], "recup": bool(ler_recup()), "ajustes": {k: conf(k) for k in PADRAO},
                 "versao": VERSAO, "atualizacao": dict(atualiz), "seguranca": dict(seg), "otim": resumo_otim(),
                 "tipos": TIPOS_PT, "portas": PORTAS, "rede": {"id": perfil["id"], "nome": redes_conh.get(perfil["id"], {}).get("nome", ""), "varrer": varrer_liberado(), "privada": bool(info["rede"])},
-                "ferr": ({"trace": ferr["trace"], "conex": ferr["conex"], "rede": ferr["rede"], "wifi": ferr["wifi"], "nat": ferr["nat"], "porta": ferr["porta"], "cert": ferr["cert"], "wol": ferr["wol"], "ippub": dict(ippub)} if sess and sess.get("papel") == "admin" else None), "diag": dg, "ocorr": oc, "manut": {"lixo": manut["lixo"], "pc": manut["pc"], "inicio": manut["inicio"], "dados": dados_res}, "redes": resumo_redes(), "roteador": resumo_roteador(), "limpeza": {"itens": list(limp["itens"]), "descricoes": {k: [v[0], v[2]] for k, v in LIMPEZAS.items()}, "rodando": "limpeza" in otim["rodando"]}}
+                "ferr": ({"trace": ferr["trace"], "conex": ferr["conex"], "rede": ferr["rede"], "wifi": ferr["wifi"], "dns": ferr["dns"], "nat": ferr["nat"], "porta": ferr["porta"], "cert": ferr["cert"], "wol": ferr["wol"], "ippub": dict(ippub)} if sess and sess.get("papel") == "admin" else None), "diag": dg, "ocorr": oc, "manut": {"lixo": manut["lixo"], "pc": manut["pc"], "inicio": manut["inicio"], "dados": dados_res}, "redes": resumo_redes(), "roteador": resumo_roteador(), "limpeza": {"itens": list(limp["itens"]), "descricoes": {k: [v[0], v[2]] for k, v in LIMPEZAS.items()}, "rodando": "limpeza" in otim["rodando"]}}
 
 
 bloq = {"total": 0, "log_t": 0, "pend": 0}
@@ -6843,6 +6935,15 @@ h1{font-size:32px}
 .rsr{grid-template-columns:30px 40px minmax(150px,1.5fr) 120px minmax(120px,1fr) 240px}
 .rsr .rx{justify-content:flex-end}
 .rsr.novo{box-shadow:inset 4px 0 0 var(--warn),var(--sh)}
+/* ---- visual 9.4: notas e itens de segurança ---- */
+#sgNota,#dgNota,#emNum{font-weight:300!important;letter-spacing:-.03em}
+.card.sg{position:relative;padding-left:20px;overflow:hidden}
+.card.sg::before{content:"";position:absolute;left:0;top:0;bottom:0;width:5px;background:var(--mut)}
+.card.sg.n-ruim::before{background:var(--bad)}
+.card.sg.n-aviso::before{background:var(--warn)}
+.card.sg.n-ok::before{background:var(--ac)}
+.card.sg.n-info::before{background:var(--info)}
+.card.sg .dot2{display:none}
 @media(max-width:900px){.rsr{grid-template-columns:30px 40px 1fr}.rsr .rx{justify-content:flex-start}}
 
 </style></head><body>
@@ -7013,6 +7114,9 @@ h1{font-size:32px}
 <div class="card" style="margin-top:14px"><div class="spread"><div class="n">Operadora: CGNAT e roteador duplo</div><button class="btn sec" id="ftNatBt" type="button">Verificar</button></div><div class="mut">Descobre se a operadora compartilha o seu IP (CGNAT) ou se há dois roteadores em sequência. Explica por que câmeras, jogos e acesso de fora de casa não funcionam.</div><div id="ftNatRes" style="margin-top:10px"></div></div>
 <div class="grid" style="margin-top:14px"><div class="card"><div class="n">Teste de porta</div><div class="mut">Tenta conectar a uma porta de um aparelho ou site, a partir deste computador.</div><div class="row" style="margin-top:8px"><input id="ftPtHost" type="text" value="192.168.0.1" maxlength="80" autocomplete="off" aria-label="Endereço" style="max-width:190px"><input id="ftPtPorta" type="text" value="80" maxlength="5" inputmode="numeric" autocomplete="off" aria-label="Porta" style="max-width:80px"><button class="btn" id="ftPtBt" type="button">Testar</button></div><div id="ftPtRes" style="margin-top:8px"></div></div>
 <div class="card"><div class="n">Certificado de um site</div><div class="mut">Confere se o certificado HTTPS está válido e quando vence. Útil para o site ou o sistema da empresa.</div><div class="row" style="margin-top:8px"><input id="ftCtHost" type="text" value="www.google.com" maxlength="80" autocomplete="off" aria-label="Site" style="max-width:220px"><button class="btn" id="ftCtBt" type="button">Verificar</button></div><div id="ftCtRes" style="margin-top:8px"></div></div></div>
+<div class="card" style="margin-top:14px"><div class="n">Consulta DNS</div><div class="mut" style="max-width:76ch">Pergunta diretamente a um servidor DNS qual é o endereço (A), o e-mail (MX), os servidores do domínio (NS), textos (TXT), serviços (SRV, usado pelo domínio do Windows) ou o nome de um IP (PTR). Compara o que cada servidor responde.</div>
+<div class="row" style="margin-top:8px"><input id="ftDnN" type="text" value="google.com" maxlength="100" autocomplete="off" aria-label="Nome a consultar" style="max-width:240px"><select id="ftDnT" aria-label="Tipo de registro"><option>A</option><option>AAAA</option><option>MX</option><option>NS</option><option>TXT</option><option>CNAME</option><option>SRV</option><option>PTR</option></select><select id="ftDnS" aria-label="Servidor DNS"><option value="1.1.1.1">Cloudflare (1.1.1.1)</option><option value="8.8.8.8">Google (8.8.8.8)</option><option value="9.9.9.9">Quad9 (9.9.9.9)</option><option value="roteador">Roteador</option><option value="outro">Outro…</option></select><input id="ftDnO" type="text" placeholder="IP do servidor" maxlength="15" autocomplete="off" aria-label="IP do servidor DNS" style="max-width:150px" hidden><button class="btn" id="ftDnBt" type="button">Consultar</button></div>
+<div id="ftDnRes" style="margin-top:10px"></div></div>
 <div class="card" style="margin-top:14px"><div class="n">Ligar um aparelho pela rede (Wake-on-LAN)</div><div class="mut">Envia o sinal para ligar um computador desligado. Só funciona se o aparelho estiver ligado por cabo e com o recurso ativado na BIOS e na placa de rede.</div><div class="row" style="margin-top:8px"><select id="ftWolSel" aria-label="Aparelho"></select><button class="btn" id="ftWolBt" type="button">Enviar sinal</button></div><div id="ftWolRes" class="mut" style="margin-top:8px"></div></div>
 <div class="grid" style="margin-top:14px"><div class="card"><div class="spread"><div class="n">IP público</div><button class="btn sec" id="ftIpBt" type="button">Atualizar</button></div><div class="v" id="ftIp">-</div><div class="mut" id="ftIpT"></div><div id="ftIpH" class="mut" style="margin-top:6px"></div><div class="mut" style="margin-top:6px">Consulta feita ao www.cloudflare.com, a cada 30 minutos.</div></div>
 <div class="card"><div class="n">Calculadora de sub-rede</div><div class="mut">Digite um endereço com prefixo (192.168.1.0/24) ou com máscara (192.168.1.10 255.255.255.0).</div><input id="ftSub" type="text" value="192.168.1.0/24" maxlength="40" autocomplete="off" aria-label="Endereço e máscara" style="margin-top:8px"><div id="ftSubRes" style="margin-top:8px;display:grid;gap:3px"></div></div></div>
@@ -7400,7 +7504,7 @@ D.quedas.forEach(q=>linha(Q,[q.inicio.slice(5,16),q.fim?q.fim.slice(5,16):'em an
 const NIV={ruim:'--bad',aviso:'--warn',info:'--info',ok:'--ac'},ORD={ruim:0,aviso:1,info:2,ok:3};
 const rodando=k=>D.otim.rodando.includes(k);
 function botao(b,k,txt,run){const r=rodando(k);b.disabled=r;b.textContent=r?run:txt}
-function cartao(it){const c=el('div','card sg'),t=el('div','top'),d=el('span','dot2');d.style.background=css(NIV[it.nivel]||'--mut');t.append(d,el('b','',it.titulo||''));c.append(t);
+function cartao(it){const c=el('div','card sg n-'+String(it.nivel||'').replace(/[^a-z]/g,'')),t=el('div','top'),d=el('span','dot2');d.style.background=css(NIV[it.nivel]||'--mut');t.append(d,el('b','',it.titulo||''));c.append(t);
 const tx=it.detalhe!==undefined?it.detalhe:it.texto;if(tx)c.append(el('div','mut',tx));if(it.dica)c.append(el('div','dica','O que fazer: '+it.dica));return c}
 function seguranca(){const s=D.seguranca,n=s.nota,run=rodando('seguranca');botao($('#sgBtn'),'seguranca','Verificar agora','Verificando…');
 const cor=n==null?css('--mut'):n>=85?css('--ac'):n>=60?css('--warn'):css('--bad');$('#sgNota').textContent=n==null?'-':n;$('#sgNota').style.color=cor;
@@ -7447,6 +7551,7 @@ const resumo=WF.total+' rede(s) por perto'+(WF.abertas?' · '+WF.abertas+' sem s
 WFR.append(el('div','n ft-'+(WF.gemea?'ruim':WF.abertas||WF.fracas?'atencao':'ok'),WF.gemea?'Atenção: há uma rede falsa com o nome da sua. Não conecte nela.':resumo));if(WF.gemea)WFR.append(el('div','mut',resumo));
 const SEGT={aberta:['risco','Sem senha'],fraca:['risco','Proteção antiga'],empresa:['','Empresarial'],ok:['','Protegida']};
 WFR.append(ftTabela(['Rede','Sinal','Canal','Proteção',''],WF.lista.map(g=>{const b=el('div','ft-bar'),i=el('i');i.style.width=g.sinal+'%';b.append(i);const st=SEGT[g.seg]||['',''],f=el('span');f.append(el('span','tag '+st[0],st[1]));if(g.minha)f.append(el('span','tag','sua rede'));if(g.gemea)f.append(el('span','tag risco','nome igual ao seu'));return[g.nome,b,g.canais.join(', ')+' ('+g.banda+')',f,g.sinal+'%']})),el('div','mut','Atualizado às '+WF.quando.slice(11,16)))}
+const DN=F.dns,DR=$('#ftDnRes');$('#ftDnBt').disabled=rodando('dnsq');DR.textContent='';if(DN){if(DN.erro)DR.append(el('div','mut',DN.erro));else{DR.append(el('div','n ft-'+(DN.ok?(DN.respostas.length?'ok':'atencao'):'ruim'),DN.rcode+(DN.ok&&!DN.respostas.length?' (sem registros desse tipo)':'')),el('div','mut',DN.tipo+' de '+DN.nome+' em '+DN.servidor+' · '+DN.ms+' ms'+(DN.truncada?' · resposta cortada (muito longa)':'')));if(DN.respostas.length)DR.append(ftTabela(['Tipo','Valor','Validade'],DN.respostas.map(x=>[x.tipo,x.texto,x.ttl+' s'])))}}
 const NT=F.nat,NTR=$('#ftNatRes');$('#ftNatBt').disabled=rodando('nat');NTR.textContent='';if(!NT)NTR.append(el('div','mut',rodando('nat')?'Verificando…':'Clique em Verificar.'));else if(NT.erro)NTR.append(el('div','mut',NT.erro));else{NTR.append(el('div','n ft-'+NT.nivel,NT.texto),el('div','mut',(NT.ips&&NT.ips.length?'Endereços vistos: '+NT.ips.join(', ')+' · ':'')+NT.quando.slice(5,16)))}
 const PT=F.porta,PR=$('#ftPtRes');$('#ftPtBt').disabled=rodando('porta');PR.textContent='';if(PT){if(PT.erro)PR.append(el('div','mut',PT.erro));else PR.append(el('div','n ft-'+(PT.estado==='aberta'?'ok':PT.estado==='fechada'?'atencao':'ruim'),PT.host+':'+PT.porta+' · '+PT.estado),el('div','mut',PT.texto+' ('+PT.ms+' ms)'))}
 const CT=F.cert,CTR=$('#ftCtRes');$('#ftCtBt').disabled=rodando('cert');CTR.textContent='';if(CT){if(CT.erro)CTR.append(el('div','mut',CT.erro));else{CTR.append(el('div','n ft-'+(CT.valido?(CT.dias<=14?'atencao':'ok'):'ruim'),CT.texto));if(CT.emissor)CTR.append(el('div','mut','Emitido por: '+CT.emissor+' · para: '+CT.para+' · vence em '+CT.ate+' · '+CT.tls)) }}
@@ -7460,6 +7565,8 @@ const ftSubUI=()=>{const r=calcSub($('#ftSub').value),B=$('#ftSubRes');B.textCon
 $('#ftSub').oninput=ftSubUI;ftSubUI();
 $('#ftTrace').onclick=async()=>{const r=await post('/api/ferr-trace',{destino:$('#ftDest').value});if(r.erro)aviso(r.erro);else setTimeout(ciclo,300)};
 $('#ftWifiBt').onclick=()=>post('/api/ferr-wifi').then(()=>setTimeout(ciclo,300));
+$('#ftDnS').onchange=()=>{$('#ftDnO').hidden=$('#ftDnS').value!=='outro'};
+$('#ftDnBt').onclick=async()=>{let sv=$('#ftDnS').value;if(sv==='roteador')sv=(D.info&&D.info.gateway)||'';if(sv==='outro')sv=$('#ftDnO').value.trim();const r=await post('/api/ferr-dns',{nome:$('#ftDnN').value,tipo:$('#ftDnT').value,servidor:sv});if(r.erro)aviso(r.erro);else setTimeout(ciclo,300)};
 $('#ftNatBt').onclick=()=>post('/api/ferr-nat').then(()=>setTimeout(ciclo,300));
 $('#ftPtBt').onclick=async()=>{const r=await post('/api/ferr-porta',{host:$('#ftPtHost').value,porta:$('#ftPtPorta').value});if(r.erro)aviso(r.erro);else setTimeout(ciclo,300)};
 $('#ftCtBt').onclick=async()=>{const r=await post('/api/ferr-cert',{host:$('#ftCtHost').value});if(r.erro)aviso(r.erro);else setTimeout(ciclo,300)};
