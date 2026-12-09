@@ -16,7 +16,7 @@ try:
 except ImportError:
     winsound = None
 
-VERSAO = "9.4"
+VERSAO = "9.5"
 NOME = "Sentinela"
 INTERVALO_PING = 3      # segundos entre medições
 INTERVALO_SCAN = 60     # segundos entre varreduras de aparelhos
@@ -2682,6 +2682,11 @@ def classe_seguranca(auth):
     return "ok"
 
 
+def sem_wifi(texto):
+    """True se a saída do netsh mostra que o computador não tem Wi-Fi (serviço desligado ou sem placa)."""
+    return bool(re.search(r"wlansvc|WLAN AutoConfig|not running|no wireless interface|n[ãa]o est[áa] em execu|nenhuma interface (?:sem fio|sem|wireless)|there is no wireless", str(texto), re.I))
+
+
 def resumir_vizinhas(redes, meu_ssid, meu_bssid):
     """Agrupa os pontos de acesso por nome e segurança e marca o que merece cuidado. Só lê o que o Windows já listou. Função pura."""
     grupos = {}
@@ -2714,12 +2719,13 @@ def escanear_canais():
     meu = rodar(["netsh", "wlan", "show", "interfaces"], 6)
     auth, cif, canal, radio = ler_wifi_seg(meu)
     mb = re.search(r"^\s*BSSID\s*:\s*([0-9a-fA-F:-]{17})", meu, re.M)
-    redes = ler_redes_wifi(rodar(["netsh", "wlan", "show", "networks", "mode=bssid"], 15))
+    saida_wifi = rodar(["netsh", "wlan", "show", "networks", "mode=bssid"], 15)
+    redes = ler_redes_wifi(saida_wifi)
     _mb = mb.group(1).lower().replace(":", "-") if mb else None
     if redes:
         ferr["wifi"] = resumir_vizinhas(redes, ler_wifi(meu)[0], _mb)
     else:
-        ferr["wifi"] = {"erro": "Não encontrei redes Wi-Fi. Confira se o computador tem Wi-Fi ligado e a Localização ativa (Configurações > Privacidade e segurança > Localização).", "lista": [], "quando": agora()}
+        ferr["wifi"] = {"erro": "Este computador não tem Wi-Fi (o serviço de Wi-Fi do Windows está desligado ou não há placa). Para ver as redes por perto, use um computador com Wi-Fi ou um adaptador Wi-Fi USB.", "lista": [], "quando": agora(), "sem_wifi": True} if sem_wifi(saida_wifi) else {"erro": "Não encontrei redes Wi-Fi. Confira se o computador tem Wi-Fi ligado e a Localização ativa (Configurações > Privacidade e segurança > Localização).", "lista": [], "quando": agora()}
     if not canal:
         otim["canais"] = {"erro": "Você não está conectado por Wi-Fi (ou o Windows não informou o canal)."}
     elif not redes:

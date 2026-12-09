@@ -1,18 +1,18 @@
 {
-  "versao": "9.4",
-  "notas": "Nova ferramenta Consulta DNS e visual novo na aba Segurança.",
+  "versao": "9.5",
+  "notas": "Redes Wi-Fi por perto: avisa claramente quando o computador não tem Wi-Fi.",
   "arquivos": [
     {
       "nome": "painel_rede.py",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/painel_rede.py",
-      "sha256": "a2d879fbe1bf633b3696f8c867a46b2c494a69fb817f3bf8dc266e43f990596e",
-      "assinatura": "fc1a251fbde16a8cd25ec0e8f9ad9e08d4603ca76ad9fb01d5aea9108eb64c30a8af306e9d7559486f0de15af3482f7594d9a77d88c937ca12ad9d503cae8e01"
+      "sha256": "8dc13dd76b907bca0419a7588a9112aa8d3ed7807d06ac77723c14a8819da300",
+      "assinatura": "61595e4fdc9ccfcf3292983cd260c4d65e8f21f74030dae0944cc4c24190cc84c8422fd47555e12f35f0afecaa294186fb1ce1bce33754def405c4b94cfb200b"
     },
     {
       "nome": "fabricantes.bin",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/fabricantes.bin",
       "sha256": "acc8b9048c7ed14e4b44dee5fe1a704598c6b55607eda7ea8fead4ba3d363b9d",
-      "assinatura": "dd16f96452bb7339bd4f7e0b1e9d8feb6f21dca56e2f3dcf9978bc8303c83f5b32ec8a1c8bff705889e597c8775109f1597aa72d9e0092075761d54a0dc35206"
+      "assinatura": "0be8f0106dd98bdf39df05c3cbcd109fb101affcd9fd92295db9c428c28af8c14a6525a83b6201025a5ee58a1af4f90e1d6e516d7671358f65ba9838384ac402"
     }
   ]
 }
