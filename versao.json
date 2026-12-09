@@ -1,18 +1,18 @@
 {
-  "versao": "9.2",
-  "notas": "Redes Wi-Fi por perto: lista com sinal, canal e proteção, avisa de redes sem senha e de redes falsas com o nome da sua.",
+  "versao": "9.3",
+  "notas": "Botão Gerar diagnóstico (arquivo para a TI, sem senhas) e lista de aparelhos alinhada.",
   "arquivos": [
     {
       "nome": "painel_rede.py",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/painel_rede.py",
-      "sha256": "39c5f5bc9eac034484ae30c0a89b8ef8ed29b39a9e1202b87edc8914310d934c",
-      "assinatura": "3caa8219d28b101721b97d0517de6babf329b2cf548b0b96600848f4aa20f7d1ffef4e0279057dd6c68eafb35e106699e4fcae98f190cf3b3d837533804f5f05"
+      "sha256": "01864a47a7f10312a4487383caadb6ac6ef78159c2a82902ef16089a2cecf5ed",
+      "assinatura": "20137efad2afb39e907d3887e682e7f3247ab91c3c01d37614b1664a7e25c577e4020454b4abe9af6b68de281c5f16b4eb4c5ba7d07a469c636bad1f8972d001"
     },
     {
       "nome": "fabricantes.bin",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/fabricantes.bin",
       "sha256": "acc8b9048c7ed14e4b44dee5fe1a704598c6b55607eda7ea8fead4ba3d363b9d",
-      "assinatura": "f399d133b9b75948cce785f69b1c698d5dc2fc2a82273bd0d2280b30dd634341db1b02031e4bad8ccf320792ff17cdf3c049342e33fab5e2d4499aca2575d408"
+      "assinatura": "3290d8bc296107786ed29c1d088f1c2e55b4ca87b77dfb4b32da7f29f39d96500bd1cc36ba305d2065e40143156b53454e8b6a8a86d136db5c470a46d04e1d07"
     }
   ]
 }

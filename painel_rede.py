@@ -16,7 +16,7 @@ try:
 except ImportError:
     winsound = None
 
-VERSAO = "9.2"
+VERSAO = "9.3"
 NOME = "Sentinela"
 INTERVALO_PING = 3      # segundos entre medições
 INTERVALO_SCAN = 60     # segundos entre varreduras de aparelhos
@@ -1019,6 +1019,16 @@ def acao(caminho, d, eu=None):
             return {"erro": "Não consegui criar o relatório."}
         log("sistema", "Relatório da rede criado.")
         return {"ok": True}
+    if caminho == "/api/diagnostico-arquivo":
+        try:
+            with open(ARQ_DIAG, "w", encoding="utf-8") as f:
+                f.write(gerar_diagnostico(estado()))
+            if WIN:
+                os.startfile(ARQ_DIAG)
+        except OSError:
+            return {"erro": "Não consegui criar o arquivo."}
+        log("sistema", "Diagnóstico da Sentinela gerado.")
+        return {"ok": True}
     if caminho == "/api/relatorio-operadora":
         dias = 30 if int(d.get("dias", 30)) >= 30 else 7
         with lock:
@@ -1515,6 +1525,7 @@ ocupado = set()
 ocupado_lock = threading.Lock()
 ARQ_REL = os.path.join(BASE, "Relatorio da rede.html")
 ARQ_REL_OP = os.path.join(BASE, "Relatorio para a operadora.html")
+ARQ_DIAG = os.path.join(BASE, "Diagnostico da Sentinela.txt")
 seg = {"itens": [], "nota": None, "quando": None, "rodando": False}
 otim = {"canais": None, "dns": None, "carga": None, "rot_carga": None, "rodando": [], "trafego": None, "wifi_det": {}}
 atualiz = {"nova": None, "url": "", "notas": "", "checado": None, "erro": ""}
@@ -3657,6 +3668,52 @@ def resumo_operadora(testes, plano, quedas_, desde, ini=None, agora_ts=None):
 def quedas_internet(quedas_, desde):
     """Quedas em que o roteador respondia mas a internet não (as que dizem respeito à operadora)."""
     return [q for q in quedas_ if q.get("tipo") == "internet" and (q.get("inicio") or "") >= desde]
+
+
+AJUSTES_DIAG = ("int_ping", "int_scan", "lat_alta", "vel_on", "vel_min", "plano", "operadora", "tema", "atualizar_auto", "lento_on", "lento_pct", "lento_n", "notif_win", "segundo_plano", "resumo_on", "resumo_hora")
+
+
+def gerar_diagnostico(e):
+    """Texto para a TI (ou para quem ajuda) entender o estado da Sentinela. Sem senhas, chaves, endereços físicos nem nomes de aparelhos."""
+    import platform
+    mascara = lambda t: re.sub(r"(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}", "xx:xx:xx:xx:xx:xx", str(t))[:140]
+    L = [f"Diagnóstico da Sentinela {VERSAO} - gerado em {agora()}",
+         "Este arquivo não contém senhas, chaves, endereços físicos nem nomes dos seus aparelhos.", ""]
+    L.append(f"Sistema: {platform.system()} {platform.release()} ({platform.version()[:40]}); Python {platform.python_version()}")
+    pc = e["info"].get("pc") or {}
+    L.append(f"Conexão deste computador: {pc.get('tipo') or '?'}" + (f", sinal {pc['sinal']}%" if pc.get("sinal") is not None else "") + f"; roteador {e['info'].get('gateway') or '?'}")
+    L += ["", "== Medidas de agora =="]
+    for a in e.get("alvos") or []:
+        ms_ = lambda v: "-" if v is None else f"{v} ms"
+        L.append(f"{a['nome']}: agora {'sem resposta' if a['atual'] is None else ms_(a['atual'])}, média {ms_(a.get('media'))}, pico {ms_(a.get('max'))}, perda {a.get('perda')}%")
+    ds = list((e.get("disp") or {}).values())
+    tipos = {}
+    for d in ds:
+        tipos[TIPOS_PT.get(d.get("tipo"), "Não identificado")] = tipos.get(TIPOS_PT.get(d.get("tipo"), "Não identificado"), 0) + 1
+    L += ["", f"== Aparelhos: {len(ds)} conhecidos, {sum(1 for d in ds if d.get('online'))} online, {sum(1 for d in ds if d.get('novo'))} novos, {sum(1 for d in ds if d.get('conf'))} conferidos =="]
+    L += [f"{n}: {q}" for n, q in sorted(tipos.items(), key=lambda kv: -kv[1])]
+    oc = e.get("ocorr") or {}
+    L += ["", "== Quedas e lentidões recentes (até 20) =="]
+    for it in (oc.get("itens") or [])[:20]:
+        L.append(f"{it['inicio']}  {it['kind']}  {it['dur']}  lado provável: {it['rotulo']}")
+    if not oc.get("itens"):
+        L.append("Nenhuma.")
+    for k in ("r1", "r7", "r30"):
+        if oc.get(k):
+            L.append(f"{oc[k]['dias']} dia(s): {oc[k]['texto']}")
+    L += ["", "== Velocidade (últimos 5 testes) =="]
+    for v in ((e.get("vel") or {}).get("lista") or [])[:5]:
+        L.append(f"{v.get('data')}  baixa {v.get('down')} Mbps  envia {v.get('up')} Mbps")
+    L += ["", f"== Segurança: nota {e['seguranca'].get('nota')} =="]
+    L += [f"[{i['nivel']}] {i['titulo']}" for i in e["seguranca"].get("itens") or []]
+    L += ["", "== Ajustes =="] + [f"{k}: {e['ajustes'].get(k)}" for k in AJUSTES_DIAG if k in e.get("ajustes", {})]
+    L += ["", "== Últimos registros do sistema (até 30) =="]
+    n = 0
+    for ev in e.get("eventos") or []:
+        if ev.get("tipo") in ("sistema", "queda", "velocidade", "lentidao") and n < 30:
+            L.append(f"{ev.get('quando')}  [{ev.get('tipo')}] {mascara(ev.get('texto'))}")
+            n += 1
+    return "\n".join(L) + "\n"
 
 
 def gerar_relatorio_operadora(dias, testes, plano, operadora, quedas_, pc_info, disp_=None):
@@ -6782,6 +6839,11 @@ h1{font-size:32px}
 #gResumo .card{border-radius:var(--rg)}
 .pc,.tw{border-radius:var(--rg)}
 @media(max-width:780px){body{grid-template-columns:1fr}.hero .trace{height:90px}}
+/* ---- visual 9.3: lista de aparelhos alinhada ---- */
+.rsr{grid-template-columns:30px 40px minmax(150px,1.5fr) 120px minmax(120px,1fr) 240px}
+.rsr .rx{justify-content:flex-end}
+.rsr.novo{box-shadow:inset 4px 0 0 var(--warn),var(--sh)}
+@media(max-width:900px){.rsr{grid-template-columns:30px 40px 1fr}.rsr .rx{justify-content:flex-start}}
 
 </style></head><body>
 <aside><div class="logo"><svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true"><rect width="30" height="30" rx="8" fill="#10a07c"/><rect x="6" y="17" width="4" height="7" rx="1.5" fill="#fff"/><rect x="13" y="12" width="4" height="12" rx="1.5" fill="#fff"/><rect x="20" y="6" width="4" height="18" rx="1.5" fill="#fff"/></svg><span>Sentinela<small id="verMarca" style="display:block;font-size:11px;font-weight:400;opacity:.7"></small></span></div>
@@ -6975,7 +7037,7 @@ h1{font-size:32px}
 <div id="duGraf" style="margin-top:14px"></div><div class="mut" id="duTxt" style="margin-top:6px"></div></div>
 </section>
 <section id="registro" hidden><h2 style="margin-top:0">Registro do que aconteceu</h2>
-<div class="row" style="margin-bottom:4px"><label for="rFiltro" class="mut">Mostrar:</label><select id="rFiltro"><option value="">Tudo</option><option value="aparelho">Aparelhos</option><option value="queda">Quedas</option><option value="velocidade">Velocidade</option><option value="lentidao">Lentidão</option><option value="servico">Serviços</option><option value="alerta">Alertas</option><option value="seguranca">Segurança</option><option value="otimizacao">Otimização</option><option value="sistema">Sistema</option></select><button class="btn sec" id="btnPasta">Abrir a pasta dos arquivos</button></div>
+<div class="row" style="margin-bottom:4px"><label for="rFiltro" class="mut">Mostrar:</label><select id="rFiltro"><option value="">Tudo</option><option value="aparelho">Aparelhos</option><option value="queda">Quedas</option><option value="velocidade">Velocidade</option><option value="lentidao">Lentidão</option><option value="servico">Serviços</option><option value="alerta">Alertas</option><option value="seguranca">Segurança</option><option value="otimizacao">Otimização</option><option value="sistema">Sistema</option></select><button class="btn sec" id="btnPasta">Abrir a pasta dos arquivos</button><button class="btn sec" id="btnDiagArq" type="button" title="Cria um arquivo de texto com o estado da Sentinela, sem senhas nem nomes de aparelhos, para mostrar à TI">Gerar diagnóstico</button></div>
 <div class="mut">Os últimos 500 eventos ficam guardados só neste computador.</div>
 <div class="tw"><table><thead><tr><th>Quando</th><th>Tipo</th><th>O que aconteceu</th></tr></thead><tbody id="rLista"></tbody></table></div></section>
 <section id="alertas" hidden><h2 style="margin-top:0">Alertas no celular (Telegram)</h2>
@@ -7484,6 +7546,7 @@ function registro(){const f=$('#rFiltro').value,L=$('#rLista');L.textContent='';
 if(!ev.length){const tr=el('tr'),td=el('td','vazio','Nada registrado ainda.');td.colSpan=3;tr.append(td);L.append(tr)}
 ev.forEach(e=>{const tr=el('tr'),t=el('td'),d=el('span','dot2');d.style.background=css(COR[e.tipo]||'--mut');t.append(d,TIPOS[e.tipo]||e.tipo);tr.append(el('td','',e.quando.slice(5,19)),t,el('td','',e.texto));L.append(tr)})}
 $('#rFiltro').onchange=()=>D&&registro();
+$('#btnDiagArq').onclick=()=>post('/api/diagnostico-arquivo').then(r=>aviso(r.ok?'Diagnóstico criado. Abrindo o arquivo…':(r.erro||'Não consegui criar.')));
 $('#btnPasta').onclick=()=>post('/api/abrir-pasta').then(()=>aviso('Abrindo a pasta…'));
 let ex=[];
 function linhasEx(){const b=$('#extras');b.textContent='';ex.forEach((e,i)=>{const r=el('div','row'),n=el('input','g'),h=el('input','g'),x=el('button','btn sec','Remover');n.value=e.nome;h.value=e.host;n.placeholder='Nome (ex.: Servidor)';h.placeholder='Endereço (ex.: 192.168.0.10)';n.setAttribute('aria-label','Nome');h.setAttribute('aria-label','Endereço');n.oninput=()=>e.nome=n.value;h.oninput=()=>e.host=h.value;x.onclick=()=>{ex.splice(i,1);linhasEx()};r.append(n,h,x);b.append(r)})}
