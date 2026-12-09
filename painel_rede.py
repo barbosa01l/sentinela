@@ -16,7 +16,7 @@ try:
 except ImportError:
     winsound = None
 
-VERSAO = "9.0"
+VERSAO = "9.1"
 NOME = "Sentinela"
 INTERVALO_PING = 3      # segundos entre medições
 INTERVALO_SCAN = 60     # segundos entre varreduras de aparelhos
@@ -56,7 +56,7 @@ KEY = secrets.token_urlsafe(24)   # chave de abertura: sem ela a página não é
 SID = secrets.token_urlsafe(24)   # cookie de sessão (HttpOnly, SameSite=Strict)
 BASE_ALVOS = ["Roteador", "Google DNS (8.8.8.8)", "Cloudflare (1.1.1.1)", "Site (google.com)"]
 PADRAO = {"int_ping": 3, "int_scan": 60, "lat_alta": 150, "vel_on": True, "vel_min": 180,
-          "alerta_novo": True, "alerta_queda": True, "bipe": True, "inicio_win": False, "extras": [], "tema": "auto",
+          "alerta_novo": True, "alerta_queda": True, "bipe": True, "inicio_win": False, "extras": [], "tema": "escuro",
           "notif_win": True, "segundo_plano": False, "plano": 0, "url_versao": "", "atualizar_auto": True, "dns_auto": False, "operadora": "", "servicos": [], "aprendido": [], "aviso_login": True, "resumo_on": True, "resumo_hora": 20, "resumo_ultimo": "", "lento_on": True, "lento_pct": 70, "lento_n": 3, "lento_avisado": False}
 eventos, ev_lock = [], threading.Lock()
 hist, alvos, disp = {}, {}, {}
@@ -6536,7 +6536,7 @@ fetch('/api/vivo').catch(()=>{});setInterval(()=>fetch('/api/vivo').catch(()=>{}
 </script></body></html>
 """
 
-PAGINA = r"""<!doctype html><html lang="pt-BR" data-t="light"><head><meta charset="utf-8">
+PAGINA = r"""<!doctype html><html lang="pt-BR" data-t="dark"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>Sentinela</title><link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 30 30'%3E%3Crect width='30' height='30' rx='8' fill='%2310a07c'/%3E%3Crect x='6' y='17' width='4' height='7' rx='1.5' fill='%23fff'/%3E%3Crect x='13' y='12' width='4' height='12' rx='1.5' fill='%23fff'/%3E%3Crect x='20' y='6' width='4' height='18' rx='1.5' fill='%23fff'/%3E%3C/svg%3E">
 <style>
 :root{color-scheme:light;--bg:#edf3f1;--panel:#fff;--soft:#f3f7f6;--ink:#0f2a2e;--mut:#5b7176;--line:#d6e2df;--side:#0d3740;--sideink:#b7d1cd;--ac:#10a07c;--acs:rgba(16,160,124,.18);--warn:#d99a00;--bad:#d64545;--info:#2b6fd9;--btn:#0d3740;--btnink:#fff;--sec:#e2ecea}
@@ -6698,6 +6698,46 @@ tbody tr{transition:background .12s}tbody tr:hover{background:var(--soft)}
 #invPrint{display:none}
 @media print{body.imprimindo>*:not(#invPrint){display:none!important}body.imprimindo{display:block;background:#fff;color:#000}body.imprimindo #invPrint{display:block}
 #invPrint table{width:100%;border-collapse:collapse;font-size:11px}#invPrint th,#invPrint td{border:1px solid #999;padding:3px 5px;text-align:left}#invPrint h2{margin:0 0 6px;font-size:16px}}
+/* ---- visual 9.1: central de controle (só aparência) ---- */
+html[data-t=dark]{--bg:#090f15;--panel:#101923;--soft:#0c141c;--ink:#e9f1f5;--mut:#8ca2b0;--line:#1d2b38;--side:#060b10;--sideink:#8ea6b3;--ac:#3be3b5;--acs:rgba(59,227,181,.16);--warn:#ffbf47;--bad:#ff6b6b;--info:#6aa9ff;--btn:#3be3b5;--btnink:#04211a;--sec:#182532;--sh:0 0 0 1px rgba(255,255,255,.015),0 10px 30px rgba(0,0,0,.35)}
+html[data-t=dark] body{background:radial-gradient(900px 420px at 80% -8%,rgba(59,227,181,.07),transparent 70%),var(--bg)}
+html[data-t=dark] aside{background:linear-gradient(180deg,#08111a,#060b10)}
+body{grid-template-columns:228px 1fr}
+:root{--rd:12px;--rg:20px}
+.hero{border-radius:var(--rg);padding:22px 28px 18px}
+.hero::before{display:none}
+.hero .trace{height:104px}
+h1{font-size:32px}
+.stats b{font-weight:600}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px;margin:16px 0 0}
+.tile{all:unset;box-sizing:border-box;cursor:pointer;display:grid;gap:3px;padding:16px 18px 15px 20px;border-radius:var(--rg);background:var(--panel);border:1px solid var(--line);box-shadow:var(--sh);position:relative;overflow:hidden;transition:border-color .15s}
+.tile::before{content:"";position:absolute;left:0;top:0;bottom:0;width:5px;background:var(--mut)}
+.tile.ok::before{background:var(--ac)}.tile.warn::before{background:var(--warn)}.tile.bad::before{background:var(--bad)}
+.tile:hover{border-color:color-mix(in srgb,var(--ac) 45%,var(--line))}.tile:focus-visible{outline:2px solid var(--ac);outline-offset:2px}
+.tile .tn{color:var(--mut);font-size:13px;display:flex;align-items:center;gap:7px}.tile .tn svg{width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}
+.tile .tv{font-size:34px;font-weight:300;letter-spacing:-.03em;line-height:1.15}.tile .tvs{font-size:24px;line-height:1.5}.tile .tv small{font-size:15px;font-weight:500;color:var(--mut);margin-left:4px;letter-spacing:0}
+.tile.ok .tv{color:var(--ac)}.tile.warn .tv{color:var(--warn)}.tile.bad .tv{color:var(--bad)}
+.tile .ts{color:var(--mut);font-size:13px}
+.aten{margin-top:16px;border-radius:var(--rg);padding:12px 16px;border:1px solid var(--line);background:var(--panel);display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.aten.ok{border-color:color-mix(in srgb,var(--ac) 35%,var(--line))}
+.aten .at{font-weight:600;margin-right:4px}
+.aten button{all:unset;cursor:pointer;display:inline-flex;align-items:center;gap:7px;padding:5px 12px;border-radius:99px;font-size:13.5px;background:var(--sec)}
+.aten button i{width:8px;height:8px;border-radius:50%;background:var(--warn)}.aten button.bad i{background:var(--bad)}
+.aten button:hover{filter:brightness(1.15)}.aten button:focus-visible{outline:2px solid var(--ac)}
+.cc2{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(260px,1fr);gap:14px;margin-top:14px}
+@media(max-width:980px){.cc2{grid-template-columns:1fr}}
+.cc2 .card{border-radius:var(--rg);padding:16px 18px}
+.mapa{position:relative}.mapa canvas{height:340px;cursor:default}
+#mpTip{position:absolute;pointer-events:none;background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:6px 10px;font-size:12.5px;white-space:nowrap;box-shadow:var(--sh);opacity:0;transition:opacity .1s;z-index:2}
+.cc2r{display:grid;gap:14px;align-content:start}
+.saude{display:flex;align-items:center;gap:16px;cursor:pointer}
+.saude svg{flex:none;width:96px;height:96px}.saude .sn{font-size:26px;font-weight:300}
+.lg24{display:flex;gap:14px;flex-wrap:wrap;color:var(--mut);font-size:12.5px;margin-top:6px}.lg24 i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:5px;vertical-align:-1px}
+#tl24{height:46px;margin-top:10px}
+#gResumo .card{border-radius:var(--rg)}
+.pc,.tw{border-radius:var(--rg)}
+@media(max-width:780px){body{grid-template-columns:1fr}.hero .trace{height:90px}}
+
 </style></head><body>
 <aside><div class="logo"><svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true"><rect width="30" height="30" rx="8" fill="#10a07c"/><rect x="6" y="17" width="4" height="7" rx="1.5" fill="#fff"/><rect x="13" y="12" width="4" height="12" rx="1.5" fill="#fff"/><rect x="20" y="6" width="4" height="18" rx="1.5" fill="#fff"/></svg><span>Sentinela<small id="verMarca" style="display:block;font-size:11px;font-weight:400;opacity:.7"></small></span></div>
 <button class="ir" id="btnIr" type="button" aria-label="Ir para uma função (Ctrl+K)"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg><span>Ir para…</span><kbd>Ctrl K</kbd></button>
@@ -6730,7 +6770,10 @@ tbody tr{transition:background .12s}tbody tr:hover{background:var(--soft)}
 <canvas class="trace" id="trace" role="img" aria-label="Gráfico da latência até o roteador"></canvas>
 <div class="axis"><span id="axL"></span><span>agora</span></div>
 <div class="stats"><div><b id="sA">-</b><span>agora</span></div><div><b id="sM">-</b><span>média</span></div><div><b id="sP">-</b><span>pico</span></div><div><b id="sL">-</b><span>perda de pacotes</span></div><div><b id="sT">-</b><span>uso agora (Mbps)</span></div></div></div>
-<div class="grid" id="gResumo" style="margin-top:16px"></div>
+<div class="aten" id="gAten" aria-live="polite"></div><div class="tiles" id="gTiles"></div>
+<div class="cc2"><div class="card mapa"><div class="spread"><div class="n">Mapa da rede</div><span class="mut" id="mpTxt"></span></div><canvas id="mapa" role="img" aria-label="Mapa da rede"></canvas><div id="mpTip"></div></div>
+<div class="cc2r"><div class="card saude" id="gSaude" role="button" tabindex="0" aria-label="Abrir o diagnóstico"></div><div class="card"><div class="n">Últimas 24 horas</div><canvas id="tl24" role="img" aria-label="Faixa das últimas 24 horas com quedas e lentidões"></canvas><div class="lg24"><span><i style="background:var(--ac);opacity:.35"></i>Normal</span><span><i style="background:var(--warn)"></i>Lentidão</span><span><i style="background:var(--bad)"></i>Queda</span></div><div class="mut" id="tlTxt" style="margin-top:8px"></div></div></div></div>
+<h2>Em detalhe</h2><div class="grid" id="gResumo"></div>
 <h2>O que aconteceu</h2><div class="card" id="hist"><div class="row" style="margin-bottom:6px"><label for="hFiltro" class="mut">Mostrar:</label><select id="hFiltro"><option value="">Tudo</option><option value="p">Só problemas</option></select><span class="mut" id="hRes"></span></div>
 <div id="hLista"></div><div class="row" style="margin-top:8px"><button class="btn sec" id="hMais" type="button">Ver mais</button><button class="btn sec" id="hReg" type="button">Abrir o registro completo</button></div></div>
 <h2>Este computador</h2><div class="pc" id="pcInfo"></div>
@@ -6998,18 +7041,79 @@ const ns=D.seguranca.itens.filter(x=>x.nivel==='ruim'||x.nivel==='aviso').length
 const up=D.atualizacao;$('#upd').hidden=!up.nova;if(up.nova)$('#updT').textContent='Versão '+up.nova+' disponível (você tem a '+D.versao+'). '+(up.notas||'')+(up.erro?' Não instalada: '+up.erro+'.':'');$('#updBtn').hidden=!up.nova;
 $('#tgOn').textContent=D.tg?'Alertas ligados':'Alertas desligados';$('#tgDot').style.background=D.tg?css('--ac'):css('--mut')}
 function barras(p){const d=el('div','bars');d.setAttribute('role','img');const n=p>=75?4:p>=50?3:p>=25?2:1;d.setAttribute('aria-label','Sinal Wi-Fi '+p+'%');[8,12,17,22].forEach((h,i)=>{const b=el('i',i<n?'on':'');b.style.height=h+'px';d.append(b)});return d}
+const IC={internet:'<path d="M2 12h20M12 2a15 15 0 0 1 0 20M12 2a15 15 0 0 0 0 20"/><circle cx="12" cy="12" r="10"/>',roteador:'<rect x="3" y="14" width="18" height="6" rx="2"/><path d="M7 17h.01M11 17h.01M8 11a6 6 0 0 1 8 0M5.5 8.5a10 10 0 0 1 13 0"/>',aparelhos:'<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>',seguranca:'<path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/><path d="M9 12l2 2 4-4"/>'};
+function tile(k,nome,val,un,sub,nv,aba_){const b=el('button','tile '+nv);b.type='button';const n=el('div','tn');n.innerHTML='<svg viewBox="0 0 24 24" aria-hidden="true">'+IC[k]+'</svg>';n.append(document.createTextNode(nome));const v=el('div','tv'+(String(val).length>5?' tvs':''),val);if(un)v.append(el('small','',un));b.append(n,v,el('div','ts',sub));b.setAttribute('aria-label',nome+': '+val+' '+(un||'')+'. '+sub);b.onclick=()=>{aba=aba_;mostrar()};return b}
+const dispLista=()=>Object.entries(D.disp||{}).map(([m,x])=>Object.assign({mac:m},x));
+function visao91(){
+const a=D.alvos||[],rot=a.find(x=>x.nome==='Roteador')||a[0],net=a.filter(x=>/^(Google DNS|Cloudflare|Site)/.test(x.nome)),netOk=net.filter(x=>x.atual!=null),netMs=netOk.length?Math.min(...netOk.map(x=>x.atual)):null;
+const dg=D.diag,disp=dispLista(),on=disp.filter(x=>x.online).length,novos=disp.filter(x=>x.novo&&x.online).length,sg=D.seguranca&&D.seguranca.nota;
+const T=$('#gTiles');T.textContent='';
+const nvNet=!net.length?'':netMs==null?'bad':netMs<LAT*.4?'ok':netMs<LAT?'warn':'bad';
+T.append(tile('internet','Internet',netMs==null?(net.length?'Fora':'-'):netMs,netMs==null?'':'ms',dg?dg.disp.h24.pct+'% online nas últimas 24 h':'Medindo…',nvNet,'ocorr'));
+const nvR=!rot?'':rot.atual==null?'bad':rot.atual<LAT*.4?'ok':rot.atual<LAT?'warn':'bad';
+T.append(tile('roteador','Roteador',!rot?'-':rot.atual==null?'Sem resposta':rot.atual,rot&&rot.atual!=null?'ms':'',rot?('perda de pacotes '+rot.perda+'%'):'',nvR,'roteador'));
+T.append(tile('aparelhos','Aparelhos',on,'online',novos?novos+' novo(s) para conferir':(disp.length?'de '+disp.length+' conhecidos · nenhum novo':'Nenhum aparelho ainda'),novos?'warn':'ok','aparelhos'));
+T.append(tile('seguranca','Segurança',sg==null?'-':sg,sg==null?'':'/100',sg==null?'Ainda não verificada':sg>=85?'Rede bem protegida':sg>=60?'Há pontos de atenção':'Precisa de atenção',sg==null?'':sg>=85?'ok':sg>=60?'warn':'bad','seguranca'));
+// atenção
+const A=[],q0=(D.quedas||[])[0],S=D.servicos||[],oi=(D.ocorr&&D.ocorr.itens)||[];
+if(q0&&!q0.fim)A.push(['bad','Internet fora do ar desde '+q0.inicio.slice(11,16),'ocorr']);
+if(oi.find(x=>x.kind==='lentidao'&&x.aberta))A.push(['warn','Roteador respondendo devagar agora','ocorr']);
+if(novos)A.push(['warn',novos+' aparelho(s) novo(s) na rede','aparelhos']);
+const fora=S.filter(emFora).length;if(fora)A.push(['bad',fora+' serviço(s) da empresa fora do ar','empresa']);
+if(sg!=null&&sg<60)A.push(['warn','Segurança precisa de atenção','seguranca']);
+if(D.atualizacao&&D.atualizacao.nova)A.push(['warn','Nova versão '+D.atualizacao.nova+' disponível','config']);
+const AT=$('#gAten');AT.textContent='';AT.className='aten'+(A.length?'':' ok');
+if(!A.length){AT.append(el('span','at','Tudo certo.'),el('span','mut','Nada precisa da sua atenção agora.'))}else{AT.append(el('span','at','Precisa de atenção:'));A.forEach(([n,t,ab])=>{const b=el('button',n);b.type='button';b.append(el('i'),document.createTextNode(t));b.onclick=()=>{aba=ab;mostrar()};AT.append(b)})}
+// saúde
+const SA=$('#gSaude');SA.textContent='';if(dg&&dg.nota){const n=dg.nota.nota,cor=n==null?'--mut':n>=70?'--ac':n>=50?'--warn':'--bad',c=2*Math.PI*40,d=n==null?0:c*n/100;
+const w=el('div');w.innerHTML='<svg viewBox="0 0 100 100" role="img" aria-label="Saúde da rede: '+(n==null?'medindo':n+' de 100')+'"><circle cx="50" cy="50" r="40" fill="none" stroke="'+css('--sec')+'" stroke-width="9"/><circle cx="50" cy="50" r="40" fill="none" stroke="'+css(cor)+'" stroke-width="9" stroke-linecap="round" stroke-dasharray="'+d.toFixed(1)+' '+c.toFixed(1)+'" transform="rotate(-90 50 50)"/><text x="50" y="58" text-anchor="middle" font-size="26" font-weight="300" fill="'+css('--ink')+'">'+(n==null?'-':n)+'</text></svg>';
+const t=el('div');t.append(el('div','n','Saúde da rede'),el('div','mut',dg.nota.texto||'Medindo…'),el('div','mut','Online em 7 dias: '+dg.disp.d7.pct+'%'));SA.append(w.firstChild,t);SA.onclick=()=>{aba='diag';mostrar()}}
+linha24();mapaRede()}
+function linha24(){const cv=$('#tl24'),t=tela(cv);if(!t)return;const[c,w,h]=t,N=96,sw=w/N,fim=Date.now(),ini=fim-864e5,oi=(D.ocorr&&D.ocorr.itens)||[];
+c.clearRect(0,0,w,h);const bh=h*.55;for(let i=0;i<N;i++){c.fillStyle=css('--acs');c.fillRect(i*sw+1,0,sw-2,bh)}
+const pinta=(it,cor)=>{const i0=new Date(it.inicio.replace(' ','T')).getTime(),f0=it.fim?new Date(it.fim.replace(' ','T')).getTime():fim;if(isNaN(i0)||f0<ini)return;const x0=Math.max(0,(i0-ini)/864e5*w),x1=Math.min(w,Math.max(x0+sw*.6,(f0-ini)/864e5*w));c.fillStyle=css(cor);c.fillRect(x0,0,x1-x0,bh)};
+oi.filter(x=>x.kind==='lentidao').forEach(x=>pinta(x,'--warn'));oi.filter(x=>x.kind==='queda').forEach(x=>pinta(x,'--bad'));
+c.fillStyle=css('--mut');c.font='22px "Segoe UI Variable Text","Segoe UI",sans-serif';[['há 24 h',0],['há 12 h',.5],['agora',1]].forEach(([s,f])=>{c.textAlign=f===0?'left':f===1?'right':'center';c.fillText(s,f*w,h-4)});
+const r=D.ocorr&&D.ocorr.r1;$('#tlTxt').textContent=r?r.texto:''}
+let mpNos=[],mpT=0,mpRaf=0;const REDUZ=matchMedia('(prefers-reduced-motion: reduce)').matches;
+function mapaCalc(w,h){const disp=dispLista().filter(x=>x.online||(x.ultima&&Date.now()-new Date(x.ultima.replace(' ','T')).getTime()<6048e5)).sort((a,b)=>(b.online-a.online)||String(a.mac).localeCompare(b.mac));
+const cx=w/2,cy=h*.52,RX=w*.41,RY=Math.min(h*.33,h-cy-70),nos=[],on=disp.length>7;nos.push({k:'net',x:cx,y:h*.1,r:34,nome:'Internet'});nos.push({k:'rot',x:cx,y:cy,r:44,nome:'Roteador'});
+const n=disp.length,a0=-Math.PI/2+.7,a1=-Math.PI/2+2*Math.PI-.7;disp.forEach((d,i)=>{const f=n===1?.5:i/(n-1),ang=a0+f*(a1-a0),rr=on&&i%2?.58:1;nos.push({k:'dev',x:cx+Math.cos(ang)*RX*rr,y:cy+Math.sin(ang)*RY*rr,r:d.meu?22:18,d,nome:(d.nome||d.fab||d.ip||'Aparelho')})});return nos}
+function mapaRede(){const cv=$('#mapa');if(!cv)return;const t=tela(cv);if(!t)return;const[c,w,h]=t;mpNos=mapaCalc(w,h);const rot=(D.alvos||[]).find(x=>x.nome==='Roteador'),net=(D.alvos||[]).filter(x=>/^(Google DNS|Cloudflare|Site)/.test(x.nome));
+const rotOk=rot&&rot.atual!=null,netOk=net.some(x=>x.atual!=null),ndev=mpNos.filter(n=>n.k==='dev'),nOn=ndev.filter(n=>n.d.online).length;
+cv.setAttribute('aria-label','Mapa da rede: internet '+(netOk?'funcionando':'fora')+', roteador '+(rotOk?'respondendo':'sem resposta')+', '+nOn+' aparelhos online de '+ndev.length+'.');
+$('#mpTxt').textContent=nOn+' online'+(ndev.length>nOn?' · '+(ndev.length-nOn)+' offline hoje':'');
+const rotN=mpNos[1],netN=mpNos[0],ac=css('--ac'),ba=css('--bad'),wa=css('--warn'),mu=css('--mut'),ln=css('--line'),pn=css('--panel'),ink=css('--ink');
+const desenha=ph=>{c.clearRect(0,0,w,h);c.lineWidth=3;
+const link=(a,b,cor,vivo,fase)=>{c.strokeStyle=cor;c.globalAlpha=vivo?.55:.25;c.beginPath();c.moveTo(a.x,a.y);c.lineTo(b.x,b.y);c.stroke();c.globalAlpha=1;if(vivo&&ph!=null){const p=(ph*.35+fase)%1;c.fillStyle=cor;c.beginPath();c.arc(a.x+(b.x-a.x)*p,a.y+(b.y-a.y)*p,6,0,7);c.fill()}};
+link(netN,rotN,netOk?ac:ba,netOk&&rotOk,0);ndev.forEach((n,i)=>link(rotN,n,n.d.online?(n.d.novo?wa:ac):ln,n.d.online&&rotOk,(i*.137)%1));
+const no=(n,cor,rot_)=>{c.fillStyle=pn;c.strokeStyle=cor;c.lineWidth=n.k==='dev'?3:4;c.beginPath();c.arc(n.x,n.y,n.r,0,7);c.fill();c.stroke();if(rot_){c.fillStyle=ink;c.font='600 24px "Segoe UI Variable Text","Segoe UI",sans-serif';c.textAlign='center';c.textBaseline='middle';c.fillText(rot_,n.x,n.y+1)}};
+no(netN,netOk?ac:ba,'');no(rotN,rotOk?ac:ba,'');
+c.save();c.strokeStyle=netOk?ac:ba;c.lineWidth=3;c.beginPath();c.arc(netN.x,netN.y,netN.r*.5,0,7);c.moveTo(netN.x-netN.r*.5,netN.y);c.lineTo(netN.x+netN.r*.5,netN.y);c.stroke();c.restore();
+c.save();c.strokeStyle=rotOk?ac:ba;c.lineWidth=3;c.lineCap='round';[0,-.6,.6].forEach(o=>{c.beginPath();c.moveTo(rotN.x-9+o*10,rotN.y+5);c.lineTo(rotN.x+9+o*10,rotN.y+5);c.stroke()});c.restore();
+ndev.forEach(n=>{const d=n.d,cor=!d.online?mu:d.novo?wa:ac;c.globalAlpha=d.online?1:.45;no(n,cor,'');c.fillStyle=cor;c.beginPath();c.arc(n.x,n.y,n.r*.4,0,7);c.fill();if(d.novo&&d.online&&ph!=null){const k=(ph*.6)%1;c.strokeStyle=wa;c.globalAlpha=1-k;c.lineWidth=2;c.beginPath();c.arc(n.x,n.y,n.r+k*22,0,7);c.stroke()}c.globalAlpha=1});
+c.fillStyle=mu;c.font='26px "Segoe UI Variable Text","Segoe UI",sans-serif';c.textAlign='left';c.textBaseline='middle';
+c.fillText('Internet',netN.x+netN.r+14,netN.y);c.textAlign='center';c.textBaseline='alphabetic';c.fillText('Roteador',rotN.x,rotN.y+rotN.r+28);
+if(ndev.length<=14)ndev.forEach(n=>{c.globalAlpha=n.d.online?.9:.4;c.fillText(n.nome.length>14?n.nome.slice(0,13)+'…':n.nome,n.x,n.y+n.r+28);c.globalAlpha=1})};
+cancelAnimationFrame(mpRaf);desenha(null);
+if(!REDUZ){let ult=0;const quadro=ts=>{if(aba!=='geral'||document.hidden||!document.body.contains(cv))return;if(ts-ult>50){ult=ts;mpT=ts/1000;desenha(mpT)}mpRaf=requestAnimationFrame(quadro)};mpRaf=requestAnimationFrame(quadro)}}
+(function(){const cv=$('#mapa'),tip=$('#mpTip');const ach=e=>{const r=cv.getBoundingClientRect(),k=cv.width/r.width,x=(e.clientX-r.left)*k,y=(e.clientY-r.top)*k;return{n:mpNos.find(n=>Math.hypot(n.x-x,n.y-y)<=n.r+8),r,k,x,y}};
+cv.onmousemove=e=>{const{n,r,k}=ach(e);if(!n){tip.style.opacity=0;cv.style.cursor='default';return}cv.style.cursor=n.k==='dev'?'pointer':'default';tip.textContent='';tip.append(el('b','',n.nome));if(n.k==='dev')tip.append(document.createTextNode(' · '+(n.d.ip||'')+' · '+(n.d.online?'online':'offline')+(n.d.novo?' · novo':'')));tip.style.left=Math.min(r.width-180,Math.max(4,n.x/k+14))+'px';tip.style.top=(n.y/k+14)+'px';tip.style.opacity=1};
+cv.onmouseleave=()=>tip.style.opacity=0;cv.onclick=e=>{const{n}=ach(e);if(n&&n.k==='dev'){aba='aparelhos';mostrar()}}})();
+
 function geral(){const a=D.alvos,m=a.find(x=>x.nome==='Roteador')||a[0];
 if(m){trace($('#trace'),m.pontos);$('#trace').setAttribute('aria-label','Latência até '+m.nome+': '+(m.atual===null?'sem resposta':m.atual+' ms agora'));
 const min=Math.round(m.pontos.length*D.ajustes.int_ping/60);$('#axL').textContent=min>=1?'há '+min+' min':'';
 $('#sA').textContent=m.atual===null?'Sem resposta':m.atual+' ms';$('#sM').textContent=(m.media??'-')+' ms';$('#sP').textContent=(m.max??'-')+' ms';$('#sL').textContent=m.perda+'%'}
-const gr=$('#gResumo');gr.textContent='';{const pc=D.info.pc||{},c0=el('div','card'),v0=el('div','v',pc.wifi||pc.conexao||D.rede.nome||'Sem rede');v0.style.fontSize='24px';c0.append(el('span','n','Rede em uso'),v0,el('div','mut',(pc.tipo==='Wi-Fi'?'Wi-Fi':'Cabo de rede')+(pc.ip?' · seu IP '+pc.ip:'')+(pc.gateway?' · roteador '+pc.gateway:'')));gr.append(c0)}if(D.diag){const n=D.diag.nota,dp=D.diag.disp,c1=el('div','card'),c2=el('div','card'),v1=el('div','v',n.nota==null?'-':String(n.nota)),v2=el('div','v',dp.h24.pct+'%');v1.style.color=css(n.nota>=70?'--ac':n.nota>=50?'--warn':'--bad');v2.style.color=css(dp.h24.pct>=99?'--ac':dp.h24.pct>=95?'--warn':'--bad');
-c1.append(el('span','n','Saúde da rede'),v1,el('div','mut',n.texto||'Medindo…'));c2.append(el('span','n','Online nas últimas 24 h'),v2,el('div','mut',dp.h24.quedas+' queda(s) · '+dp.d7.pct+'% em 7 dias'));[c1,c2].forEach(c=>{c.style.cursor='pointer';c.onclick=()=>{aba='diag';mostrar()}});gr.append(c1,c2)}
+const gr=$('#gResumo');gr.textContent='';{const pc=D.info.pc||{},c0=el('div','card'),v0=el('div','v',pc.wifi||pc.conexao||D.rede.nome||'Sem rede');v0.style.fontSize='24px';c0.append(el('span','n','Rede em uso'),v0,el('div','mut',(pc.tipo==='Wi-Fi'?'Wi-Fi':'Cabo de rede')+(pc.ip?' · seu IP '+pc.ip:'')+(pc.gateway?' · roteador '+pc.gateway:'')));gr.append(c0)}{const v=D.vel&&D.vel.lista&&D.vel.lista[0],c1=el('div','card'),v1=el('div','v',v&&v.down!=null?v.down+' Mbps':'-'),pl=D.ajustes.plano;c1.append(el('span','n','Última velocidade'),v1,el('div','mut',v?('envio '+(v.up!=null?v.up+' Mbps':'-')+' · '+v.data.slice(5,16)+(pl&&v.down!=null?' · '+Math.round(v.down/pl*100)+'% do plano':'')):'Nenhum teste ainda'));c1.style.cursor='pointer';c1.onclick=()=>{aba='historico';mostrar()};gr.append(c1)}
+{const u=D.uso&&D.uso.ok&&D.uso.dia,c2=el('div','card'),v2=el('div','v',u?fmtB(u.rx+u.tx):'-');c2.append(el('span','n','Dados usados hoje'),v2,el('div','mut',u?('baixou '+fmtB(u.rx)+' · enviou '+fmtB(u.tx)):'Medindo…'));gr.append(c2)}
+{const ip=D.ferr&&D.ferr.ippub&&D.ferr.ippub.ip;if(ip){const c3=el('div','card'),v3=el('div','v',ip);v3.style.fontSize='22px';c3.append(el('span','n','IP público'),v3,el('div','mut','Como a internet enxerga a sua casa'));c3.style.cursor='pointer';c3.onclick=()=>{aba='ferramentas';mostrar()};gr.append(c3)}}
 const tr=D.otim.trafego;$('#sT').textContent=tr?tr.baixa+' ↓ '+tr.envia+' ↑':'-';
 const pc=D.info.pc||{},pi=$('#pcInfo');pi.textContent='';pi.append(icone('pc'));const inf=el('div','info');inf.append(el('div','n',pc.nome||'Este computador'));
 const ln=[];if(pc.ip)ln.push('IP '+pc.ip);ln.push(pc.wifi?'Wi-Fi: '+pc.wifi:'Conexão por cabo ou sem Wi-Fi');inf.append(el('div','mut',ln.join(' · ')));pi.append(inf);
 if(pc.sinal!=null){const w=el('div');w.style.textAlign='right';w.append(barras(pc.sinal),el('div','mut','Sinal '+(pc.sinal>=70?'bom':pc.sinal>=40?'médio':'fraco')));w.firstChild.style.marginLeft='auto';pi.append(w)}
 const o=$('#outros');o.textContent='';a.filter(x=>x!==m).forEach(x=>{const c=el('div','card'),h=el('div','spread'),v=el('div','v',x.atual===null?'Sem resposta':x.atual+' ms'),cv=document.createElement('canvas');cv.className='strip';
-h.append(el('span','n',x.nome),el('span','mut',(100-x.perda)+'% ok'));v.style.color=corMs(x.atual);c.append(h,v,cv,el('div','mut','média '+(x.media??'-')+' ms · pico '+(x.max??'-')+' ms'));o.append(c);batidas(cv,x.pontos)})}
+h.append(el('span','n',x.nome),el('span','mut',(100-x.perda)+'% ok'));v.style.color=corMs(x.atual);c.append(h,v,cv,el('div','mut','média '+(x.media??'-')+' ms · pico '+(x.max??'-')+' ms'));o.append(c);batidas(cv,x.pontos)});visao91()}
 let ocDias=7;
 function ocorrUI(){const o=D.ocorr;if(!o)return;const r=o['r'+ocDias]||o.r7;
 [1,7,30].forEach(d=>$('#ocP'+d).setAttribute('aria-pressed',String(d===ocDias)));
@@ -7529,6 +7633,9 @@ def main():
         abrir(f"http://127.0.0.1:{ja[0]}/?k={ja[1]}")
         return
     cfg.update(ler_json(ARQ_CFG, {}))
+    if cfg.get("tema") == "auto" and not cfg.get("tema91"):  # 9.1: o escuro passa a ser o padrão, uma única vez
+        cfg["tema"] = "escuro"
+    cfg["tema91"] = True
     if not isinstance(cfg, dict) or sanear_cfg(cfg):
         log("sistema", "Alguns valores do arquivo de configuração estavam inválidos e voltaram ao padrão.")
     if proteger_pasta_dados():

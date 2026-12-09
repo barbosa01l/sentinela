@@ -1,18 +1,18 @@
 {
-  "versao": "9.0",
-  "notas": "Novas ferramentas de rede: detecção de CGNAT e roteador duplo, teste de porta, verificador de certificado e Wake-on-LAN.",
+  "versao": "9.1",
+  "notas": "Novo visual: tema escuro, painel da Visão geral com indicadores, mapa vivo da rede, saúde da rede, faixa das últimas 24 horas e avisos do que precisa de atenção.",
   "arquivos": [
     {
       "nome": "painel_rede.py",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/painel_rede.py",
-      "sha256": "cb75a7125d7b9757c2a8a9f71890293dc3b4436ac5488153b6b087992521f70f",
-      "assinatura": "cffa8a65f10de8e122c1d85e1fb92d320fa92bab382e6d7aa2d43a0f93e4674906222b5e488f537be766b67c48494a0e0faac049444790365bbd089899c78a04"
+      "sha256": "f306737fc42864696584ccb6d3d2bf9060f5b113a6c7f1533e1f8f7d15c83e4c",
+      "assinatura": "22fc970381be75e2f052378151d4b17c22dbf7376ebbe3b4f8ef51a81e872d2fb368b6ca72403913748bc1491896ba66065886fc2840a52e1426ba0288eccb0e"
     },
     {
       "nome": "fabricantes.bin",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/fabricantes.bin",
       "sha256": "acc8b9048c7ed14e4b44dee5fe1a704598c6b55607eda7ea8fead4ba3d363b9d",
-      "assinatura": "f9eb5af7dda66b12f4473e295a140f1a001f9f51dc52a104a38b52bc4c1ce6cf11051a333dba28b5077683f0abf4f01480d7f1992c00f55f3886587244dd8b09"
+      "assinatura": "18afbd7a7cb79d868ac774e65a177e731fd6562ed9239177d823ff9f9f77ec46cf8909035b42c9de166a682fe31e973b17cfbc14bba5f3710016debb132ff40e"
     }
   ]
 }
