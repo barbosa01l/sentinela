@@ -16,7 +16,7 @@ try:
 except ImportError:
     winsound = None
 
-VERSAO = "8.6"
+VERSAO = "8.7"
 NOME = "Sentinela"
 INTERVALO_PING = 3      # segundos entre medições
 INTERVALO_SCAN = 60     # segundos entre varreduras de aparelhos
@@ -919,6 +919,21 @@ def acao(caminho, d, eu=None):
         if not ids:
             return {"erro": "nada selecionado"}
         return {"ok": em_fundo("lixo", limpar_lixo, ids)}
+    if caminho in ROTAS_FERR:
+        if not eu or papel_de(eu) != "admin":
+            return {"erro": "Só administradores usam as ferramentas de rede."}
+        if caminho == "/api/ferr-trace":
+            d_ = destino_valido(d.get("destino"))
+            if not d_:
+                return {"erro": "Destino inválido. Use um nome (exemplo.com) ou um IP."}
+            log("seguranca", f"{eu} traçou a rota até {d_}.")
+            return {"ok": em_fundo("trace", rodar_trace, d_)}
+        if caminho == "/api/ferr-conex":
+            log("seguranca", f"{eu} consultou as conexões ativas do computador.")
+            return {"ok": em_fundo("conex", coletar_conexoes)}
+        if caminho == "/api/ferr-rede":
+            return {"ok": em_fundo("cfgrede", coletar_cfg_rede)}
+        return {"ok": em_fundo("ippub", atualizar_ippub)}
     if caminho == "/api/pc-saude":
         return {"ok": em_fundo("pcsaude", ler_saude_pc)}
     if caminho == "/api/inicio-listar":
@@ -1313,6 +1328,14 @@ def loop_rede():
     while True:
         time.sleep(20)
         d = descobrir_perfil()
+        atual = redes_conh.get(perfil["id"]) if perfil["id"] else None
+        if atual and mac_roteador_mudou(atual, d):
+            par = (atual["gw_mac"], d["gw_mac"])
+            if par not in _mac_avisado:
+                _mac_avisado.add(par)
+                log("seguranca", f"O endereço físico do roteador mudou de {par[0]} para {par[1]}.")
+                avisar(f"Atenção: o endereço físico (MAC) do roteador {d['gw']} mudou de {par[0]} para {par[1]} na rede {d['ssid'] or 'atual'}. "
+                       "Se você não trocou o roteador, pode ser um ataque de falsificação de endereço (ARP spoofing). Se você acabou de mudar de rede, ignore.", "seguranca")
         if d["gw"] and not mesma_rede(d):
             trocar_rede(d)
             info["pc"] = dados_pc()
@@ -3138,6 +3161,216 @@ def instalar_atualizacao():
     reiniciar()
 
 
+# ---- ferramentas técnicas (aba Ferramentas): só leem informações -----------------------
+ferr = {"trace": None, "conex": None, "rede": None}
+ARQ_IPPUB = os.path.join(BASE, "ippub.json")
+ippub = {"ip": "", "pais": "", "colo": "", "quando": "", "hist": [], "erro": ""}
+HOST_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,79}$")
+RISCO_PORTAS = {21, 23, 1337, 3389, 4444, 5900, 6667, 31337}
+
+
+def destino_valido(d):
+    d = str(d or "").strip()
+    return d if HOST_OK.match(d) and ".." not in d and not d.endswith("-") else ""
+
+
+def _privado(ip):
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return a.is_private or a.is_loopback or a.is_link_local or (a.version == 4 and a in ipaddress.ip_network("100.64.0.0/10"))
+
+
+def parse_tracert(txt):
+    """Lê a saída do tracert (Windows) ou do traceroute (Linux) e devolve os saltos."""
+    saltos = []
+    for ln in str(txt).splitlines():
+        m = re.match(r"^\s*(\d{1,2})\s+(.*)$", ln)
+        if not m:
+            continue
+        resto = m.group(2)
+        tempos = []
+        for tk in re.finditer(r"(<\s*1|\d+(?:[.,]\d+)?)\s*ms|\*", resto):
+            if tk.group(0) == "*":
+                tempos.append(None)
+            else:
+                v = tk.group(1).replace(" ", "")
+                tempos.append(0.5 if v == "<1" else float(v.replace(",", ".")))
+        ips = re.findall(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b", resto)
+        if not tempos and not ips:
+            continue
+        ok = [t for t in tempos if t is not None]
+        saltos.append({"n": int(m.group(1)), "ip": ips[-1] if ips else None, "ms": tempos[:3],
+                       "media": round(sum(ok) / len(ok), 1) if ok else None})
+    return saltos
+
+
+def analisar_trace(saltos, gw):
+    """Classifica cada salto e escreve, em português simples, onde está o atraso."""
+    for sl in saltos:
+        ip = sl["ip"]
+        sl["tipo"] = "sem resposta" if not ip else "seu roteador" if gw and ip == gw else "rede local" if _privado(ip) else "internet"
+    if not saltos:
+        return "Não consegui traçar o caminho.", "atencao"
+    resp = [sl for sl in saltos if sl["media"] is not None]
+    if not resp:
+        return "Nenhum salto respondeu. Pode ser bloqueio de ping no caminho ou a conexão estar fora do ar.", "ruim"
+    primeiro = resp[0]
+    if primeiro["tipo"] == "seu roteador" and primeiro["media"] >= 20:
+        return f"O primeiro salto, o seu roteador, já demora {primeiro['media']} ms: o problema está entre este computador e o roteador (Wi-Fi, cabo ou o próprio roteador).", "ruim"
+    maior, onde = 0, None
+    for a, b in zip(resp, resp[1:]):
+        if b["media"] - a["media"] > maior:
+            maior, onde = b["media"] - a["media"], b
+    fim = resp[-1]
+    if onde is not None and maior >= 60:
+        return (f"O atraso aumenta no salto {onde['n']} ({onde['tipo']}): sobe cerca de {int(maior)} ms ali. "
+                f"Até lá o caminho está bom; depois disso o atraso vem do provedor ou da internet."), "atencao"
+    sem = [sl for sl in saltos if sl["media"] is None]
+    nota = " Saltos sem resposta no meio do caminho são normais: muitos roteadores não respondem a esse teste." if sem else ""
+    return f"Caminho saudável: {len(saltos)} saltos, {fim['media']} ms até o último que respondeu.{nota}", "ok"
+
+
+def rodar_trace(destino):
+    d = destino_valido(destino)
+    if not d:
+        ferr["trace"] = {"erro": "Destino inválido. Use um nome (exemplo.com) ou um IP.", "saltos": [], "destino": str(destino)[:80], "quando": agora()}
+        return
+    if WIN:
+        cmd = ["tracert", "-d", "-h", "20", "-w", "700", d]
+    elif shutil.which("traceroute"):
+        cmd = ["traceroute", "-n", "-m", "20", "-w", "1", "-q", "3", d]
+    else:
+        ferr["trace"] = {"erro": "O comando de traçar rota não existe neste computador.", "saltos": [], "destino": d, "quando": agora()}
+        return
+    saltos = parse_tracert(rodar(cmd, 100))
+    texto, nivel = analisar_trace(saltos, info.get("gateway"))
+    ferr["trace"] = {"destino": d, "quando": agora(), "saltos": saltos, "texto": texto, "nivel": nivel, "erro": ""}
+    log("sistema", f"Rota até {d}: {len(saltos)} saltos.")
+
+
+def parse_conexoes(net, tarefas):
+    """Junta o netstat -ano (conexões) com o tasklist (nome dos programas)."""
+    nomes = {}
+    for ln in str(tarefas).splitlines():
+        m = re.match(r'^"([^"]+)","(\d+)"', ln.strip())
+        if m:
+            nomes[int(m.group(2))] = m.group(1)
+    por = {}
+    total = 0
+    for ln in str(net).splitlines():
+        p = ln.split()
+        if len(p) < 5 or p[0].upper() != "TCP" or not p[3].upper().startswith("ESTAB") or not p[4].isdigit():
+            continue
+        dest, _, porta = p[2].rpartition(":")
+        dest = dest.strip("[]")
+        if not porta.isdigit() or dest.startswith("127.") or dest in ("::1", "0.0.0.0", "::"):
+            continue
+        total += 1
+        pid = int(p[4])
+        g = por.setdefault(pid, {"pid": pid, "programa": nomes.get(pid) or f"PID {pid}", "n": 0, "destinos": [], "portas": set(), "externo": False})
+        g["n"] += 1
+        if dest not in g["destinos"]:
+            g["destinos"].append(dest)
+        g["portas"].add(int(porta))
+        g["externo"] = g["externo"] or not _privado(dest)
+    lista = []
+    for g in sorted(por.values(), key=lambda x: -x["n"])[:25]:
+        g["risco"] = bool(g["portas"] & RISCO_PORTAS)
+        g["portas"] = sorted(g["portas"])[:6]
+        g["destinos"] = g["destinos"][:4]
+        lista.append(g)
+    return {"total": total, "programas": lista}
+
+
+def coletar_conexoes():
+    if not WIN:
+        ferr["conex"] = {"erro": "A lista de conexões só funciona no Windows.", "programas": [], "total": 0, "quando": agora()}
+        return
+    r = parse_conexoes(rodar(["netstat", "-ano", "-p", "TCP"], 20), rodar(["tasklist", "/FO", "CSV", "/NH"], 25))
+    r.update(quando=agora(), erro="")
+    ferr["conex"] = r
+
+
+def ler_cf_trace(txt):
+    d = {}
+    for ln in str(txt).splitlines():
+        k, _, v = ln.partition("=")
+        if _:
+            d[k.strip()] = v.strip()
+    try:
+        ipaddress.ip_address(d.get("ip", ""))
+    except ValueError:
+        return None
+    return {"ip": d["ip"], "pais": d.get("loc", "")[:2], "colo": d.get("colo", "")[:4]}
+
+
+def atualizar_ippub():
+    dados = baixar_limitado("https://www.cloudflare.com/cdn-cgi/trace", 4096)
+    r = ler_cf_trace(dados.decode("utf-8", "ignore")) if dados else None
+    if not r:
+        ippub["erro"] = "Não consegui consultar o IP público agora."
+        return False
+    with lock:
+        if ippub["ip"] and r["ip"] != ippub["ip"]:
+            ippub["hist"] = (ippub["hist"] + [{"quando": agora(), "de": ippub["ip"], "para": r["ip"]}])[-30:]
+            log("sistema", f"O IP público mudou de {ippub['ip']} para {r['ip']}.")
+        ippub.update(r, quando=agora(), erro="")
+        salvar_json(ARQ_IPPUB, {k: ippub[k] for k in ("ip", "pais", "colo", "quando", "hist")})
+    return True
+
+
+@resiliente
+def loop_ippub():
+    time.sleep(40)
+    while True:
+        atualizar_ippub()
+        time.sleep(1800)
+
+
+def mac_roteador_mudou(atual, novo):
+    """True se, na mesma rede (mesmo IP de roteador e mesmo nome de Wi-Fi), o endereço físico do roteador trocou."""
+    try:
+        return bool(atual["gw"] and atual["gw"] == novo["gw"] and atual.get("gw_mac") and novo.get("gw_mac")
+                    and atual["gw_mac"] != novo["gw_mac"] and (atual.get("ssid") or "") == (novo.get("ssid") or ""))
+    except (KeyError, TypeError):
+        return False
+
+
+_mac_avisado = set()
+ROTAS_FERR = {"/api/ferr-trace", "/api/ferr-conex", "/api/ferr-rede", "/api/ferr-ippub"}
+
+
+def papel_de(nome):
+    """Papel atual (admin/leitura) de um usuário, lido das contas."""
+    for u in ler_usuarios():
+        if u["nome"].lower() == str(nome).lower():
+            return u.get("papel")
+    return None
+
+
+def coletar_cfg_rede():
+    if not WIN:
+        ferr["rede"] = {"erro": "Só funciona no Windows.", "placas": [], "quando": agora()}
+        return
+    out = ps("$ErrorActionPreference='SilentlyContinue';$r=@(Get-NetIPConfiguration|Where-Object{$_.IPv4Address}|ForEach-Object{"
+             "$a=Get-NetAdapter -InterfaceIndex $_.InterfaceIndex;@{nome=[string]$_.InterfaceAlias;desc=[string]$_.InterfaceDescription;"
+             "ip=[string]$_.IPv4Address[0].IPAddress;prefixo=[int]$_.IPv4Address[0].PrefixLength;gw=[string]$_.IPv4DefaultGateway.NextHop;"
+             "dns=@($_.DNSServer.ServerAddresses|Where-Object{$_ -notlike '*:*'});mac=[string]$a.MacAddress;vel=[string]$a.LinkSpeed;estado=[string]$a.Status}});"
+             "ConvertTo-Json -InputObject $r -Depth 4 -Compress", 40)
+    try:
+        j = json.loads(out)
+        placas = j if isinstance(j, list) else [j]
+        placas = [p for p in placas if isinstance(p, dict)]
+        for p in placas:
+            d = p.get("dns")
+            p["dns"] = d if isinstance(d, list) else ([d] if d else [])
+    except (ValueError, TypeError):
+        placas = None
+    ferr["rede"] = {"placas": placas or [], "quando": agora(), "erro": "" if placas else "Não consegui ler a configuração de rede."}
+
+
 _ult_checagem = [0.0]
 SERVIDOR_ATIVO = [False]   # só o programa de verdade se atualiza sozinho; os testes não
 
@@ -4662,7 +4895,7 @@ def estado(sess=None):
                 "usuarios": usuarios_publico() if sess and sess.get("papel") == "admin" else [], "recup": bool(ler_recup()), "ajustes": {k: conf(k) for k in PADRAO},
                 "versao": VERSAO, "atualizacao": dict(atualiz), "seguranca": dict(seg), "otim": resumo_otim(),
                 "tipos": TIPOS_PT, "portas": PORTAS, "rede": {"id": perfil["id"], "nome": redes_conh.get(perfil["id"], {}).get("nome", ""), "varrer": varrer_liberado(), "privada": bool(info["rede"])},
-                "diag": dg, "manut": {"lixo": manut["lixo"], "pc": manut["pc"], "inicio": manut["inicio"], "dados": dados_res}, "redes": resumo_redes(), "roteador": resumo_roteador(), "limpeza": {"itens": list(limp["itens"]), "descricoes": {k: [v[0], v[2]] for k, v in LIMPEZAS.items()}, "rodando": "limpeza" in otim["rodando"]}}
+                "ferr": ({"trace": ferr["trace"], "conex": ferr["conex"], "rede": ferr["rede"], "ippub": dict(ippub)} if sess and sess.get("papel") == "admin" else None), "diag": dg, "manut": {"lixo": manut["lixo"], "pc": manut["pc"], "inicio": manut["inicio"], "dados": dados_res}, "redes": resumo_redes(), "roteador": resumo_roteador(), "limpeza": {"itens": list(limp["itens"]), "descricoes": {k: [v[0], v[2]] for k, v in LIMPEZAS.items()}, "rodando": "limpeza" in otim["rodando"]}}
 
 
 bloq = {"total": 0, "log_t": 0, "pend": 0}
@@ -5940,6 +6173,17 @@ aside{background:var(--side);color:var(--sideink);padding:22px 14px 16px;overflo
 .logo{display:flex;align-items:center;gap:10px;color:#fff;font:650 18px "Segoe UI Variable Display","Segoe UI",sans-serif;margin:0 8px 24px}
 nav{display:flex;flex-direction:column;gap:2px;flex:0 1 auto;min-height:60px;overflow-y:auto}
 .cfm{display:flex;align-items:center;cursor:pointer;flex:none}.cfm input{width:20px;height:20px;cursor:pointer;accent-color:var(--ac)}
+.ir{all:unset;box-sizing:border-box;cursor:pointer;display:flex;align-items:center;gap:8px;margin:0 2px 10px;padding:7px 10px;border-radius:10px;background:rgba(255,255,255,.08);font-size:13px;color:var(--sideink)}
+.ir svg{width:15px;height:15px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round}.ir span{flex:1}.ir kbd{font-size:11px;opacity:.6;border:1px solid rgba(255,255,255,.25);border-radius:5px;padding:0 5px}
+.ir:hover{background:rgba(255,255,255,.14);color:#fff}.ir:focus-visible{outline:2px solid #fff}
+#ir{position:fixed;inset:0;z-index:98;background:rgba(0,0,0,.5);display:grid;align-items:start;justify-items:center;padding:12vh 16px}
+#ir .cx{width:min(560px,100%);background:var(--panel);border:1px solid var(--line);border-radius:16px;box-shadow:0 20px 60px rgba(0,0,0,.4);overflow:hidden}
+#ir input{width:100%;border:0;border-bottom:1px solid var(--line);border-radius:0;padding:16px 18px;font-size:16px;background:transparent}
+#ir ul{list-style:none;padding:6px;max-height:50vh;overflow:auto}#ir li{display:flex;gap:10px;align-items:center;padding:9px 12px;border-radius:9px;cursor:pointer}
+#ir li[aria-selected=true]{background:var(--sec)}#ir li small{color:var(--mut);margin-left:auto;font-size:12px}
+.ft-tab td.b{width:38%}.ft-bar{height:8px;border-radius:99px;background:var(--sec);overflow:hidden}.ft-bar i{display:block;height:100%;background:var(--ac)}
+.ft-ok{color:var(--ac)}.ft-atencao{color:var(--warn)}.ft-ruim{color:var(--bad)}
+body.leitura nav button[data-a=ferramentas],body.leitura .ir{display:none}
 nav .gn{font-size:10.5px;letter-spacing:.08em;text-transform:uppercase;opacity:.55;padding:12px 12px 3px}nav .gn:first-child{padding-top:2px}
 nav button{all:unset;box-sizing:border-box;cursor:pointer;display:flex;align-items:center;gap:11px;padding:10px 12px;border-radius:10px}
 nav button svg{flex:none;width:19px;height:19px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
@@ -5984,6 +6228,14 @@ h3{font-size:15px;margin:20px 0 4px}
 .av svg{width:21px;height:21px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 .dev{display:flex;flex-direction:column;gap:8px}.dev.novo{border-color:var(--bad);box-shadow:0 0 0 1px var(--bad)}
 .det:not([hidden]){display:flex;flex-direction:column;gap:8px}
+.apt button{padding:8px 18px;font-weight:600}
+#lista.rs{display:flex;flex-direction:column;gap:6px}
+.rsr{display:grid;grid-template-columns:30px 40px minmax(150px,1.5fr) 130px minmax(110px,1fr) minmax(130px,auto);align-items:center;gap:8px 12px;padding:8px 14px;cursor:pointer}
+.rsr:hover,.rsr:focus-visible{outline:2px solid var(--ac)}
+.rsr .av{width:32px;height:32px}.rsr .rn{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rsr .rx{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.rsr.foco,.dev.foco{outline:2px solid var(--ac)}
+@media(max-width:900px){.rsr{grid-template-columns:30px 40px 1fr}.rsr>*:nth-child(n+4){grid-column:3}}
 .vmodo{display:inline-flex;gap:4px}.vmodo button[aria-pressed=true]{background:var(--ac);color:#fff}
 #lista.lm{display:flex;flex-direction:column;gap:8px}
 #lista.lm .dev{display:grid;grid-template-columns:minmax(190px,1.2fr) minmax(0,2fr) minmax(250px,1fr) 80px 140px;align-items:center;gap:6px 14px;padding:10px 14px}
@@ -6065,7 +6317,7 @@ tbody tr{transition:background .12s}tbody tr:hover{background:var(--soft)}
 #toast{border-radius:12px;box-shadow:0 8px 28px rgba(0,0,0,.28)}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
 @media(max-height:960px){nav button{padding:6px 12px}nav .gn{padding:8px 12px 1px!important}nav .gn:first-child{padding-top:0!important}aside{padding-top:14px;padding-bottom:10px;gap:2px}.logo{margin-bottom:12px}.foot{gap:5px;padding-top:6px}.usr{margin-top:4px}}
-@media(max-width:780px){nav button[aria-current=true]::before{display:none}main{padding:20px 16px 60px}.foot{border:0}}
+@media(max-width:780px){.ir{display:none}nav button[aria-current=true]::before{display:none}main{padding:20px 16px 60px}.foot{border:0}}
 @media(prefers-reduced-motion:reduce){#toast{transition:none}.prog i{transition:none}}
 @media(max-width:780px){body{grid-template-columns:1fr}aside{position:static;height:auto;flex-direction:row;flex-wrap:wrap;align-items:center}nav{flex-direction:row;flex-wrap:wrap;overflow:visible}nav .gn{display:none}.logo{margin:0 12px 0 0}.foot{display:none}main{padding:18px 14px}h1{font-size:28px}}
 #invPrint{display:none}
@@ -6073,6 +6325,7 @@ tbody tr{transition:background .12s}tbody tr:hover{background:var(--soft)}
 #invPrint table{width:100%;border-collapse:collapse;font-size:11px}#invPrint th,#invPrint td{border:1px solid #999;padding:3px 5px;text-align:left}#invPrint h2{margin:0 0 6px;font-size:16px}}
 </style></head><body>
 <aside><div class="logo"><svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true"><rect width="30" height="30" rx="8" fill="#10a07c"/><rect x="6" y="17" width="4" height="7" rx="1.5" fill="#fff"/><rect x="13" y="12" width="4" height="12" rx="1.5" fill="#fff"/><rect x="20" y="6" width="4" height="18" rx="1.5" fill="#fff"/></svg><span>Sentinela<small id="verMarca" style="display:block;font-size:11px;font-weight:400;opacity:.7"></small></span></div>
+<button class="ir" id="btnIr" type="button" aria-label="Ir para uma função (Ctrl+K)"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg><span>Ir para…</span><kbd>Ctrl K</kbd></button>
 <nav id="nav">
 <div class="gn" aria-hidden="true">Início</div>
 <button data-a="geral" aria-current="true"><svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="3 12 7 12 10 4 14 20 17 12 21 12"/></svg><span>Visão geral</span></button>
@@ -6084,7 +6337,8 @@ tbody tr{transition:background .12s}tbody tr:hover{background:var(--soft)}
 <div class="gn" aria-hidden="true">Proteção</div>
 <button data-a="seguranca"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/><path d="M9 12l2 2 4-4"/></svg><span>Segurança</span><span class="badge" id="nSeg" hidden></span></button>
 <button data-a="empresa"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 21V5l8-2v18M12 8h8v13M8 8h.01M8 12h.01M8 16h.01M16 12h.01M16 16h.01M3 21h18"/></svg><span>Empresa</span><span class="badge" id="nEmp" hidden></span></button>
-<div class="gn" aria-hidden="true">Manutenção</div>
+<div class="gn" aria-hidden="true">Ferramentas</div>
+<button data-a="ferramentas"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.7 6.3a4 4 0 0 0-5 5L3 18l3 3 6.7-6.7a4 4 0 0 0 5-5l-2.7 2.7-2.3-.7-.7-2.3z"/></svg><span>Ferramentas</span></button>
 <button data-a="otimizacao"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2L4 14h7l-1 8 9-12h-7z"/></svg><span>Otimização</span></button>
 <button data-a="limpeza"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/></svg><span>Limpeza</span></button>
 <div class="gn" aria-hidden="true">Sistema</div>
@@ -6138,7 +6392,8 @@ tbody tr{transition:background .12s}tbody tr:hover{background:var(--soft)}
 <div id="auLista" style="margin-top:12px;display:grid;gap:6px"></div><div class="mut" id="auTxt" style="margin-top:8px;font-weight:600"></div>
 <div class="acts" style="margin-top:12px"><button class="btn" id="auBtn">Verificar tudo</button></div></div></section>
 <section id="aparelhos" hidden><div class="aviso" id="aviso" hidden></div><h2 style="margin-top:0">Aparelhos conectados</h2><div class="mut" id="dinfo" style="margin-bottom:12px"></div>
-<div class="row" style="margin-bottom:14px"><input id="dBusca" type="search" autocomplete="off" placeholder="Buscar por nome, IP, fabricante ou tipo" aria-label="Buscar aparelho"><select id="dFiltro" aria-label="Filtrar aparelhos"><option value="">Todos</option><option value="online">Só online</option><option value="novo">Só novos</option><option value="desc">Só desconhecidos</option><option value="falta">Faltam conferir</option><option value="conf">Só conferidos</option><option value="vig">Só vigiados</option></select><select id="dGrupo" aria-label="Filtrar por grupo" hidden></select><div class="vmodo" role="group" aria-label="Como mostrar os aparelhos"><button class="btn sec" id="vmLista" type="button" aria-pressed="true">Lista</button><button class="btn sec" id="vmCards" type="button" aria-pressed="false">Cartões</button></div><button class="btn sec" id="btnVerTudo" aria-expanded="false">Ver mais</button><button class="btn sec" id="btnReid">Identificar de novo</button><button class="btn sec" id="btnRot">Abrir painel do roteador</button></div><div class="card" id="usoPc" hidden style="margin-bottom:14px"></div>
+<div class="vmodo apt" role="group" aria-label="Como ver os aparelhos" style="margin-bottom:14px"><button class="btn sec" id="apTabRes" type="button" aria-pressed="true">Resumo</button><button class="btn sec" id="apTabDet" type="button" aria-pressed="false">Detalhes completos</button></div>
+<div class="row" id="apBarra" style="margin-bottom:14px"><input id="dBusca" type="search" autocomplete="off" placeholder="Buscar por nome, IP, fabricante ou tipo" aria-label="Buscar aparelho"><select id="dFiltro" aria-label="Filtrar aparelhos"><option value="">Todos</option><option value="online">Só online</option><option value="novo">Só novos</option><option value="desc">Só desconhecidos</option><option value="falta">Faltam conferir</option><option value="conf">Só conferidos</option><option value="vig">Só vigiados</option></select><select id="dGrupo" aria-label="Filtrar por grupo" hidden></select><div class="vmodo" id="vmGrp" role="group" aria-label="Como mostrar os aparelhos"><button class="btn sec" id="vmLista" type="button" aria-pressed="true">Lista</button><button class="btn sec" id="vmCards" type="button" aria-pressed="false">Cartões</button></div><button class="btn sec" id="btnReid">Identificar de novo</button><button class="btn sec" id="btnRot">Abrir painel do roteador</button></div><div class="card" id="usoPc" hidden style="margin-bottom:14px"></div>
 <div class="card" id="chkBox" style="margin-bottom:14px" hidden><div class="row" style="justify-content:space-between;flex-wrap:wrap"><b id="chkT"></b><span class="row"><button class="btn sec" id="chkFalta" type="button">Ver só os que faltam</button></span></div><div id="chkBarra" role="progressbar" aria-valuemin="0" aria-valuemax="100" style="height:10px;border-radius:6px;background:var(--line);overflow:hidden;margin:8px 0 4px"><div id="chkFill" style="height:100%;width:0;background:var(--ac)"></div></div><div class="mut" id="chkD">Marque a caixa de cada aparelho que você reconhece como seu.</div></div>
 <div class="row" id="invBar" style="margin-bottom:8px;flex-wrap:wrap"><button class="btn sec" id="invModo" type="button" aria-pressed="false">Modo inventário: desligado</button><button class="btn sec" id="invTodos" type="button">Marcar todos como confiáveis</button><button class="btn sec" id="invCsv" type="button">Exportar inventário (CSV)</button><button class="btn sec" id="invImp" type="button">Imprimir inventário</button></div>
 <div class="mut" id="invAjuda" style="margin-bottom:12px;max-width:80ch"></div><datalist id="dlGrupos"></datalist>
@@ -6212,6 +6467,16 @@ tbody tr{transition:background .12s}tbody tr:hover{background:var(--soft)}
 <h2>Como trocar</h2><div class="card"><ol style="margin:0 0 8px"><li>Clique em Abrir painel do roteador e entre com o usuário e a senha atuais (costumam estar na etiqueta embaixo do aparelho).</li><li>Procure a senha do Wi-Fi (em Wi-Fi, Sem fio ou WLAN) e cole a senha nova. Confirme que a segurança é WPA2-AES ou WPA3.</li><li>Troque também a senha do painel do roteador (em Administração, Sistema ou Senha). Ela é diferente da do Wi-Fi.</li><li>Salve. O Wi-Fi vai reiniciar e todos os seus aparelhos vão precisar da senha nova.</li><li>Volte aqui e clique em Já troquei.</li></ol><div class="mut" id="rtMarca"></div>
 <div class="acts" style="margin-top:12px"><button class="btn" id="rtTrocou">Já troquei</button></div><div class="mut" id="rtQuando" style="margin-top:8px"></div></div>
 <h2>Lista de cuidados com o roteador</h2><div class="card"><div class="mut" id="rtProg"></div><div id="rtLista"></div></div></section>
+<section id="ferramentas" hidden><h2 style="margin-top:0">Ferramentas de rede</h2>
+<div class="mut" style="max-width:74ch;margin-bottom:12px">Ferramentas para investigar a rede. Todas só leem informações: nada é alterado.</div>
+<div class="card" id="ftRotaC"><div class="n">Rota até a internet (traceroute)</div><div class="mut">Mostra cada salto entre este computador e o destino, com o atraso de cada um. Aponta se o problema está no seu Wi-Fi, no roteador ou na operadora.</div>
+<div class="row" style="margin-top:10px"><input id="ftDest" type="text" list="ftDests" value="1.1.1.1" maxlength="80" autocomplete="off" aria-label="Destino da rota" style="max-width:280px"><datalist id="ftDests"><option value="1.1.1.1"><option value="8.8.8.8"><option value="google.com"><option value="exemplo.com.br"></datalist><button class="btn" id="ftTrace" type="button">Traçar rota</button><span class="mut" id="ftTraceSt"></span></div>
+<div id="ftTraceRes" style="margin-top:12px"></div></div>
+<div class="card" style="margin-top:14px"><div class="spread"><div class="n">Conexões ativas deste computador</div><button class="btn sec" id="ftConexBt" type="button">Atualizar</button></div><div class="mut">Quem está falando com a internet agora: o programa, o endereço e a porta. Serve para achar programas que você não reconhece.</div>
+<div id="ftConexRes" style="margin-top:10px"></div></div>
+<div class="grid" style="margin-top:14px"><div class="card"><div class="spread"><div class="n">IP público</div><button class="btn sec" id="ftIpBt" type="button">Atualizar</button></div><div class="v" id="ftIp">-</div><div class="mut" id="ftIpT"></div><div id="ftIpH" class="mut" style="margin-top:6px"></div><div class="mut" style="margin-top:6px">Consulta feita ao www.cloudflare.com, a cada 30 minutos.</div></div>
+<div class="card"><div class="n">Calculadora de sub-rede</div><div class="mut">Digite um endereço com prefixo (192.168.1.0/24) ou com máscara (192.168.1.10 255.255.255.0).</div><input id="ftSub" type="text" value="192.168.1.0/24" maxlength="40" autocomplete="off" aria-label="Endereço e máscara" style="margin-top:8px"><div id="ftSubRes" style="margin-top:8px;display:grid;gap:3px"></div></div></div>
+<div class="card" style="margin-top:14px"><div class="spread"><div class="n">Configuração de rede deste computador</div><button class="btn sec" id="ftRedeBt" type="button">Ler de novo</button></div><div id="ftRedeRes" style="margin-top:8px"></div></div></section>
 <section id="historico" hidden><h2 style="margin-top:0">Velocidade da internet</h2>
 <div class="row" style="margin:-4px 0 14px"><button class="btn" id="vBtnTopo" type="button">Testar agora</button><button class="btn sec" id="vAjusta" type="button">Ajustar o teste automático</button><span class="mut">Cada teste usa até cerca de 90 MB.</span></div>
 <div class="grid"><div class="card"><div class="n">Download</div><div class="v" id="vD">-</div><div class="mut" id="vData"></div></div>
@@ -6274,7 +6539,7 @@ tbody tr{transition:background .12s}tbody tr:hover{background:var(--soft)}
 <h3>Outros endereços para medir</h3><div class="mut">Até 5, como um servidor ou outro aparelho da sua rede. Eles aparecem na Visão geral, mas não entram no veredito.</div>
 <div class="f" id="extras" style="max-width:700px"></div><div class="row" style="margin-top:10px"><button class="btn sec" id="addEx">Adicionar endereço</button></div>
 <div class="row" style="margin-top:20px"><button class="btn" id="btnAjustes">Salvar configurações</button></div>
-<h3 style="margin-top:34px">Privacidade</h3><div class="mut" style="max-width:64ch">Tudo fica só neste computador. Nada é enviado para fora, exceto os avisos do Telegram (se você ligar) e o teste de velocidade. Os nomes dos aparelhos e as configurações não são apagados.</div>
+<h3 style="margin-top:34px">Privacidade</h3><div class="mut" style="max-width:64ch">Tudo fica só neste computador. Nada é enviado para fora, exceto os avisos do Telegram (se você ligar), o teste de velocidade e a consulta do IP público (ao site da Cloudflare). Os nomes dos aparelhos e as configurações não são apagados.</div>
 <div class="row" style="margin-top:10px"><button class="btn bad" id="btnLimpar">Apagar histórico e registro</button><button class="btn sec" id="btnSair">Fechar o programa por completo</button></div></section>
 </main><div id="toast" role="status" aria-live="polite"></div><script nonce="__NONCE__">
 const $=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)];
@@ -6296,7 +6561,7 @@ $$('.seg button').forEach(b=>b.onclick=async()=>{tema=b.dataset.t;aplicarTema();
 document.documentElement.dataset.t=mq.matches?'dark':'light';
 function aviso(t){const e=$('#toast');e.textContent=t;e.classList.add('on');clearTimeout(aviso.h);aviso.h=setTimeout(()=>e.classList.remove('on'),2800)}
 $$('#nav button').forEach(b=>b.onclick=()=>{aba=b.dataset.a;mostrar()});
-function mostrar(){$$('#nav button').forEach(b=>b.setAttribute('aria-current',b.dataset.a===aba));['geral','diag','aparelhos','empresa','seguranca','otimizacao','limpeza','roteador','historico','registro','alertas','config'].forEach(i=>$('#'+i).hidden=aba!==i);if(aba==='config'&&D){carregarAjustes();redesConfig()}if(aba==='diag'&&D)abrirDiag();if(D&&aba==='otimizacao'){if(!D.manut.pc&&!rodando('pcsaude'))post('/api/pc-saude');if(!D.manut.inicio&&!rodando('inicio'))post('/api/inicio-listar')}if(D&&aba==='limpeza'&&!D.manut.lixo&&!rodando('lixo'))post('/api/lixo-analisar');render()}
+function mostrar(){$$('#nav button').forEach(b=>b.setAttribute('aria-current',b.dataset.a===aba));['geral','diag','aparelhos','empresa','seguranca','otimizacao','limpeza','roteador','historico','registro','alertas','config','ferramentas'].forEach(i=>$('#'+i).hidden=aba!==i);if(D&&aba==='ferramentas'){const F=D.ferr||{};if(!F.rede&&!rodando('cfgrede'))post('/api/ferr-rede');if(!F.conex&&!rodando('conex'))post('/api/ferr-conex');if(!(F.ippub&&F.ippub.ip)&&!rodando('ippub'))post('/api/ferr-ippub')}if(aba==='config'&&D){carregarAjustes();redesConfig()}if(aba==='diag'&&D)abrirDiag();if(D&&aba==='otimizacao'){if(!D.manut.pc&&!rodando('pcsaude'))post('/api/pc-saude');if(!D.manut.inicio&&!rodando('inicio'))post('/api/inicio-listar')}if(D&&aba==='limpeza'&&!D.manut.lixo&&!rodando('lixo'))post('/api/lixo-analisar');render()}
 const corMs=m=>m===null?css('--bad'):m<LAT*.4?css('--ac'):m<LAT?css('--warn'):css('--bad');
 function tela(cv){const w=cv.width=cv.clientWidth*2,h=cv.height=cv.clientHeight*2;return w?[cv.getContext('2d'),w,h]:null}
 function trace(cv,p){const t=tela(cv);if(!t)return;const[c,w,h]=t,v=p.filter(x=>x!==null),mx=Math.max(20,...v)*1.25,n=Math.max(p.length-1,1),pad=26,X=i=>i/n*w,Y=m=>h-pad-(m/mx)*(h-pad-36);
@@ -6404,7 +6669,7 @@ const G=$('#duGraf');G.textContent='';const mx=Math.max(1,...d.dias.map(x=>x.bai
 d.dias.forEach(x=>{const b=el('div');b.style.cssText='flex:1;border-radius:3px 3px 0 0;background:'+css('--info')+';height:'+Math.max(3,Math.round(86*x.baixou/mx))+'px';b.title=x.dia.slice(5)+': '+fmtB(x.baixou)+' baixados, '+fmtB(x.enviou)+' enviados';w.append(b)});G.append(w);
 const e=el('div','axis');[d.dias[0],d.dias[6],d.dias[13]].forEach(x=>e.append(el('span','',x.dia.slice(8)+'/'+x.dia.slice(5,7))));G.append(e);$('#duTxt').textContent='Últimos 14 dias (barras = baixado por dia).'}
 function spark(h){const n=h.filter(x=>x!=null);if(n.length<3)return null;const w=160,ht=28,mx=Math.max(...n,1),s=document.createElementNS('http://www.w3.org/2000/svg','svg');s.setAttribute('viewBox','0 0 '+w+' '+ht);s.setAttribute('width',w);s.setAttribute('height',ht);s.setAttribute('role','img');s.setAttribute('aria-label','Tempo de resposta das últimas medições, de '+Math.min(...n)+' a '+Math.max(...n)+' ms');const pl=document.createElementNS('http://www.w3.org/2000/svg','polyline');pl.setAttribute('fill','none');pl.setAttribute('stroke',css('--ac'));pl.setAttribute('stroke-width','1.8');pl.setAttribute('points',h.map((x,i)=>x==null?null:(i*w/Math.max(1,h.length-1)).toFixed(1)+','+(ht-2-(x/mx)*(ht-4)).toFixed(1)).filter(Boolean).join(' '));s.append(pl);s.style.alignSelf='flex-start';return s}
-let rcMsg='',verMais=false,modoAp='lista';try{modoAp=localStorage.getItem('ap_modo')==='cartoes'?'cartoes':'lista'}catch(e){}
+let rcMsg='',verMais=true,abaAp='resumo',focoAp=null,modoAp='lista';try{modoAp=localStorage.getItem('ap_modo')==='cartoes'?'cartoes':'lista'}catch(e){}
 function aparelhos(){const i=D.info,ds=Object.entries(D.disp),nov=ds.filter(([k,v])=>v.novo).length,av=$('#aviso');av.hidden=!nov;av.textContent=nov?(nov===1?'Um aparelho novo entrou na sua rede. Se não for seu, troque a senha do Wi-Fi.':nov+' aparelhos novos entraram na sua rede. Se algum não for seu, troque a senha do Wi-Fi.'):'';
 $('#dinfo').textContent=ds.filter(([k,v])=>v.online).length+' online agora'+((n=>n?' · '+n+' para confirmar o tipo':'')(ds.filter(([k,v])=>!v.meu&&k!=='este-pc'&&!v.tipo_manual&&v.tipo_conf==='baixa').length))+((n=>n?' · '+n+' com problema (instável ou lento)':'')(ds.filter(([k,v])=>v.online&&v.sit&&(v.sit[2]==='instavel'||v.sit[2]==='lento')).length))+((n=>D.inv||ds.some(([k,v])=>v.conf)?' · '+n+' desconhecido(s)':'')(ds.filter(([k,v])=>!v.conf&&!v.meu&&k!=='este-pc').length))+(i.escaneando?' · procurando…':i.scan?' · última busca '+i.scan.slice(11,16):'')+(i.rede?'':' · busca desativada (rede não privada)');
 const busca=$('#dBusca').value.trim().toLowerCase(),fil=$('#dFiltro').value;
@@ -6420,8 +6685,12 @@ const L=$('#lista');L.textContent='';L.className=modoAp==='lista'?'grid lm':'gri
 const vis=ds.filter(([m,v])=>{if(fil==='online'&&!v.online)return false;if(fil==='novo'&&!v.novo)return false;if((fil==='desc'||fil==='falta')&&(v.conf||v.meu||m==='este-pc'))return false;if(fil==='conf'&&!v.conf)return false;if(fil==='vig'&&!v.vigiar)return false;if(gr&&(gr==='__sem'?v.grupo:v.grupo!==gr))return false;if(!busca)return true;
 return [v.nome,v.host,v.nb,v.mdns,v.upnp_nome,v.modelo,v.fab,v.upnp_fab,v.ip,m,v.grupo,nomeTipo(v,i)].join(' ').toLowerCase().includes(busca)});
 if(ds.length&&!vis.length)L.append(el('div','vazio','Nenhum aparelho encontrado com esse filtro.'));
-vis.sort((a,b)=>(b[1].novo-a[1].novo)||((b[1].meu?1:0)-(a[1].meu?1:0))||((b[1].online?1:0)-(a[1].online?1:0))||a[1].ip.localeCompare(b[1].ip,undefined,{numeric:true})).forEach(([mac,v])=>{
-const c=el('div','card dev'+(v.novo?' novo':'')),top=el('div','top'),a=icone(tipo(v,i)),inp=el('input');a.style.background=matiz(mac);
+vis.sort((a,b)=>(b[1].novo-a[1].novo)||((b[1].meu?1:0)-(a[1].meu?1:0))||((b[1].online?1:0)-(a[1].online?1:0))||a[1].ip.localeCompare(b[1].ip,undefined,{numeric:true}));
+{const R=abaAp==='resumo';$('#apTabRes').setAttribute('aria-pressed',String(R));$('#apTabDet').setAttribute('aria-pressed',String(!R));
+['#vmGrp','#usoPc','#invBar','#invAjuda','#btnReid','#btnRot'].forEach(q=>{const e=$(q);if(e){if(R)e.hidden=true;else if(q!=='#usoPc')e.hidden=false}});if(R){usoUI();$('#usoPc').hidden=true}
+if(R){L.className='rs';vis.forEach(([mac,v])=>resumoLinha(L,mac,v,i));return}}
+vis.forEach(([mac,v])=>{
+const c=el('div','card dev'+(v.novo?' novo':'')+(focoAp===mac?' foco':'')),top=el('div','top'),a=icone(tipo(v,i)),inp=el('input');a.style.background=matiz(mac);
 inp.value=v.nome;inp.placeholder=v.nb||v.mdns||v.upnp_nome||v.host||'Dar um nome';inp.setAttribute('aria-label','Nome do aparelho '+v.ip);inp.onfocus=()=>editando=true;
 inp.onblur=async()=>{editando=false;await post('/api/nome',{mac,nome:inp.value});aviso('Nome salvo.')};inp.onkeydown=e=>{if(e.key==='Enter')inp.blur()};top.append(a,inp);
 if(!v.meu&&mac!=='este-pc'){const kl=el('label','cfm'),kc=document.createElement('input');kc.type='checkbox';kc.checked=!!v.conf;kc.setAttribute('aria-label','Conferido: reconheço este aparelho ('+(v.nome||v.ip)+')');kl.title='Marque se você reconhece este aparelho como seu';
@@ -6457,10 +6726,26 @@ const cp=el('button','btn sec','Copiar endereço');cp.onclick=()=>navigator.clip
 if(!v.meu&&mac!=='este-pc'){const bl=el('button','btn sec',v.intruso?'Parar de vigiar':'Bloquear este aparelho');bl.onclick=async()=>{if(v.intruso){await post('/api/intruso',{mac,marcado:false});aviso('Deixei de vigiar.');ciclo()}else{guiaMac=mac;aparelhos()}};ac2.append(bl)}
 if(v.intruso)tg.append(el('span','tag risco',v.online?'Intruso: ainda conectado!':'Intruso: bloqueado, vigiando'));
 if(v.novo){const b=el('button','btn','É meu aparelho');b.onclick=async()=>{await post('/api/nome',{mac,nome:v.nome});aviso('Aparelho confirmado.');ciclo()};ac.append(b)}
-if(ac.children.length)c.append(ac);if(ac2.children.length)det.append(ac2);det.hidden=!(verMais||guiaMac===mac);c.append(det);if(guiaMac===mac){c.style.gridColumn='1/-1';c.append(guia(mac,v))}L.append(c)})}
+if(ac.children.length)c.append(ac);if(ac2.children.length)det.append(ac2);det.hidden=false;c.dataset.mac=mac;c.append(det);if(guiaMac===mac){c.style.gridColumn='1/-1';c.append(guia(mac,v))}L.append(c)});if(focoAp){const x=L.querySelector('[data-mac="'+focoAp.replace(/"/g,'')+'"]');focoAp=null;if(x)x.scrollIntoView({block:'center'})}}
 $('#chkFalta').onclick=()=>{$('#dFiltro').value='falta';D&&aparelhos()};
 $('#dBusca').oninput=$('#dFiltro').onchange=$('#dGrupo').onchange=()=>D&&aparelhos();
 $('#dGrupo').onfocus=()=>{editando=true};$('#dGrupo').onblur=()=>{editando=false};
+function resumoLinha(L,mac,v,i){const c=el('div','card rsr'+(v.novo?' novo':''));c.tabIndex=0;c.setAttribute('role','button');
+const nome=v.nome||v.nb||v.mdns||v.upnp_nome||v.host||'Sem nome';c.setAttribute('aria-label',nome+', '+v.ip+'. Ver detalhes');
+const k=el('span');if(!v.meu&&mac!=='este-pc'){const kl=el('label','cfm'),kc=document.createElement('input');kc.type='checkbox';kc.checked=!!v.conf;kc.setAttribute('aria-label','Conferido: reconheço este aparelho ('+nome+')');kl.title='Marque se você reconhece este aparelho como seu';kl.onclick=e=>e.stopPropagation();
+kc.onchange=async()=>{await post('/api/conf',{mac,conf:kc.checked});aviso(kc.checked?'Conferido.':'Desmarcado.');ciclo()};kl.append(kc);k.append(kl)}
+const a=icone(tipo(v,i));a.style.background=matiz(mac);
+const n=el('div','rn',nome);n.title=nome;
+const ip=el('span','mut',v.ip),tp=el('span','',v.meu?'Este computador':nomeTipo(v,i));
+const ex=el('div','rx'),ch=el('span','chip'),dt=el('i');dt.style.background=v.online?css('--ac'):css('--mut');ch.append(dt,el('span','',v.online?'Online':'Offline'));ex.append(ch);
+const sit=v.sit||['info','',''];
+if(v.novo)ex.append(el('span','tag','Novo'));if(v.intruso)ex.append(el('span','tag risco','Intruso'));
+if(sit[2]==='instavel'||sit[2]==='lento'){const q=el('span','tag',sit[2]==='instavel'?'Instável':'Lento');q.style.cssText='background:#ffe0d6;color:#8a2b0f';q.title=sit[1];ex.append(q)}
+if(!v.meu&&mac!=='este-pc'&&!v.tipo_manual&&v.tipo_conf==='baixa'){const q=el('span','tag','Confirme o tipo');q.style.cssText='background:#fff3d6;color:#7a4b00';ex.append(q)}
+c.append(k,a,n,ip,tp,ex);
+const abrir=()=>{abaAp='detalhes';focoAp=mac;D&&aparelhos()};c.onclick=abrir;c.onkeydown=e=>{if(e.target===c&&(e.key==='Enter'||e.key===' ')){e.preventDefault();abrir()}};L.append(c)}
+$('#apTabRes').onclick=()=>{abaAp='resumo';guiaMac=null;D&&aparelhos()};
+$('#apTabDet').onclick=()=>{abaAp='detalhes';D&&aparelhos()};
 function invUI(ds){const b=$('#invModo');b.textContent='Modo inventário: '+(D.inv?'ligado':'desligado');b.setAttribute('aria-pressed',String(!!D.inv));
 $('#invAjuda').textContent=D.inv?'Modo inventário ligado: você é avisado (Telegram e Windows) quando entra na rede um aparelho que não está marcado como confiável. Marque os seus aparelhos (ou use "Marcar todos como confiáveis") para o aviso valer só para quem é desconhecido.':'Modo inventário desligado. Ligue para ser avisado quando entrar um aparelho que você não marcou como confiável.'}
 function usoUI(){const u=D.uso,c=$('#usoPc');if(!u||!u.ok){c.hidden=true;return}c.hidden=false;c.textContent='';const h=u.hist||[],ult=h.length?h[h.length-1]:[0,0];
@@ -6479,7 +6764,6 @@ $('#invModo').onclick=async()=>{const r=await post('/api/inv-modo',{on:!D.inv});
 $('#invTodos').onclick=async()=>{const n=Object.entries(D.disp).filter(([m,v])=>!v.conf&&!v.meu&&m!=='este-pc'&&!v.intruso).length;if(!n){aviso('Todos os aparelhos já são confiáveis.');return}if(!confirm('Marcar '+n+' aparelho(s) como confiáveis? Faça isso só se você reconhece todos eles.'))return;const r=await post('/api/conf-todos');aviso(r.ok?r.n+' aparelho(s) marcados como confiáveis.':(r.erro||'Não consegui.'));ciclo()};
 $('#vmLista').onclick=()=>{modoAp='lista';try{localStorage.setItem('ap_modo','lista')}catch(e){}D&&aparelhos()};
 $('#vmCards').onclick=()=>{modoAp='cartoes';try{localStorage.setItem('ap_modo','cartoes')}catch(e){}D&&aparelhos()};
-$('#btnVerTudo').onclick=()=>{verMais=!verMais;if(!verMais)guiaMac=null;$('#btnVerTudo').textContent=verMais?'Ver menos':'Ver mais';$('#btnVerTudo').setAttribute('aria-expanded',String(verMais));D&&aparelhos()};
 $('#btnReid').onclick=()=>post('/api/reidentificar').then(()=>aviso('Identificando de novo… leva alguns segundos.'));
 $('#btnRot').onclick=()=>post('/api/abrir-roteador').then(r=>aviso(r.ok?'Abrindo o painel do roteador no navegador.':(r.erro||'Não consegui abrir.')));
 const ONDE={roteador:'Wi-Fi ou roteador',internet:'Internet (operadora)'};
@@ -6526,6 +6810,33 @@ $('#otQ').textContent=o.qualidade?o.qualidade.texto:'-';$('#otQt').textContent=o
 $('#otT').textContent=o.trafego?o.trafego.baixa+' / '+o.trafego.envia:'-';
 $('#otPlano').textContent=o.plano?o.plano+' Mbps':'-';$('#otPlanoT').textContent=o.plano?(o.melhor_down?'Melhor teste recente: '+o.melhor_down+' Mbps ('+Math.round(100*o.melhor_down/o.plano)+'%)':'Faça um teste de velocidade em Histórico.'):'Informe o seu plano em Configurações para comparar.';
 otCanal(o);otDns(o);dnsCtl(o);otCarga(o);botao($('#btnCanal'),'canais','Analisar agora','Analisando…');botao($('#btnDns'),'dns','Testar DNS','Testando…');botao($('#btnCarga'),'carga','Testar agora','Testando…')}
+function calcSub(t){t=t.trim();let m=t.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\s*\/\s*(\d{1,2})$/),p;
+if(m)p=+m[5];else{m=t.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\s+(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);if(!m)return null;const mk=m.slice(5,9).map(Number);if(mk.some(x=>x>255))return null;const mv=((mk[0]<<24)|(mk[1]<<16)|(mk[2]<<8)|mk[3])>>>0,inv=(~mv)>>>0;if(((inv+1)&inv)!==0)return null;p=32-Math.round(Math.log2(inv+1))}
+const o=m.slice(1,5).map(Number);if(o.some(x=>x>255)||p>32)return null;const ip=((o[0]<<24)|(o[1]<<16)|(o[2]<<8)|o[3])>>>0,mask=p===0?0:((0xFFFFFFFF<<(32-p))>>>0),rede=(ip&mask)>>>0,bc=(rede|((~mask)>>>0))>>>0,f=n=>[n>>>24,(n>>>16)&255,(n>>>8)&255,n&255].join('.');
+const hosts=p===32?1:p===31?2:Math.pow(2,32-p)-2,ini=p>=31?rede:rede+1,fim=p>=31?bc:bc-1;const priv=o[0]===10||(o[0]===172&&o[1]>=16&&o[1]<=31)||(o[0]===192&&o[1]===168)||(o[0]===169&&o[1]===254)||(o[0]===100&&o[1]>=64&&o[1]<=127);
+return[['Rede',f(rede)+'/'+p],['Máscara',f(mask)],['Endereço de broadcast',f(bc)],['Primeiro endereço utilizável',f(ini)],['Último endereço utilizável',f(fim)],['Quantidade de aparelhos',hosts.toLocaleString('pt-BR')],['Tipo',priv?'Endereço privado (rede local)':'Endereço público']]}
+function ftTabela(cab,linhas){const w=el('div','tw');w.style.marginTop='0';const t=document.createElement('table'),h=document.createElement('thead'),r=document.createElement('tr');cab.forEach(c=>r.append(el('th','',c)));h.append(r);t.append(h);const b=document.createElement('tbody');linhas.forEach(l=>{const tr=document.createElement('tr');l.forEach(c=>{const td=document.createElement('td');if(c instanceof Node)td.append(c);else td.textContent=c;tr.append(td)});b.append(tr)});t.append(b);w.append(t);return w}
+function ferramentas(){const F=D.ferr||{};const T=F.trace,R=$('#ftTraceRes');const rod=rodando('trace');$('#ftTrace').disabled=rod;$('#ftTraceSt').textContent=rod?'Traçando… leva até 1 minuto.':'';
+if(!rod||T){R.textContent='';if(T){if(T.erro){R.append(el('div','mut',T.erro))}else{const v=el('div','n ft-'+T.nivel,T.texto);v.style.marginBottom='8px';R.append(v,ftTabela(['Salto','Onde','Endereço','Atraso',''],T.saltos.map(x=>{const b=el('div','ft-bar'),i=el('i');i.style.width=Math.min(100,(x.media||0)/2)+'%';b.append(i);return[String(x.n),x.tipo,x.ip||'-',x.media==null?'sem resposta':x.media+' ms',b]})),el('div','mut','Destino: '+T.destino+' · '+T.quando.slice(5,16)))}}}
+const C=F.conex,CR=$('#ftConexRes');$('#ftConexBt').disabled=rodando('conex');CR.textContent='';
+if(!C)CR.append(el('div','mut',rodando('conex')?'Lendo as conexões…':'Clique em Atualizar.'));else if(C.erro)CR.append(el('div','mut',C.erro));else{CR.append(el('div','mut',C.total+' conexões abertas, de '+C.programas.length+' programa(s) · '+C.quando.slice(11,16)));
+CR.append(ftTabela(['Programa','Conexões','Destinos','Portas',''],C.programas.map(x=>{const f=el('span');if(x.risco)f.append(el('span','tag risco','porta de risco'));if(x.externo&&!x.risco)f.append(el('span','tag','internet'));return[x.programa,String(x.n),x.destinos.join(', ')+(x.n>x.destinos.length?'…':''),x.portas.join(', '),f]})))}
+const I=F.ippub||{};$('#ftIp').textContent=I.ip||'-';$('#ftIpBt').disabled=rodando('ippub');$('#ftIpT').textContent=I.ip?('País: '+(I.pais||'?')+(I.colo?' · servidor '+I.colo:'')+' · consultado às '+(I.quando||'').slice(11,16)):(I.erro||'Consultando…');
+$('#ftIpH').textContent=I.hist&&I.hist.length?'Mudou '+I.hist.length+' vez(es). Última: '+I.hist[I.hist.length-1].quando.slice(5,16)+' ('+I.hist[I.hist.length-1].de+' → '+I.hist[I.hist.length-1].para+').':(I.ip?'Ainda não mudou desde que a Sentinela começou a anotar.':'');
+const N=F.rede,NR=$('#ftRedeRes');$('#ftRedeBt').disabled=rodando('cfgrede');NR.textContent='';
+if(!N)NR.append(el('div','mut',rodando('cfgrede')?'Lendo…':'Clique em Ler de novo.'));else if(N.erro)NR.append(el('div','mut',N.erro));else N.placas.forEach(p=>{const c=el('div','mut');c.style.cssText='padding:8px 0;border-bottom:1px solid var(--line)';const t=el('div','n',p.nome+(p.desc?' · '+p.desc:''));c.append(t,document.createTextNode('IP '+p.ip+'/'+p.prefixo+' · roteador '+(p.gw||'-')+' · DNS '+((p.dns||[]).join(', ')||'-')+' · MAC '+(p.mac||'-')+' · velocidade '+(p.vel||'-')+' · '+(p.estado||'')));NR.append(c)})}
+const ftSubUI=()=>{const r=calcSub($('#ftSub').value),B=$('#ftSubRes');B.textContent='';if(!r){B.append(el('div','mut','Formato não reconhecido. Exemplo: 192.168.1.0/24'));return}r.forEach(([a,b])=>{const l=el('div','spread');l.append(el('span','mut',a),el('b','',b));B.append(l)})};
+$('#ftSub').oninput=ftSubUI;ftSubUI();
+$('#ftTrace').onclick=async()=>{const r=await post('/api/ferr-trace',{destino:$('#ftDest').value});if(r.erro)aviso(r.erro);else setTimeout(ciclo,300)};
+$('#ftConexBt').onclick=()=>post('/api/ferr-conex').then(()=>setTimeout(ciclo,300));$('#ftIpBt').onclick=()=>post('/api/ferr-ippub').then(()=>setTimeout(ciclo,300));$('#ftRedeBt').onclick=()=>post('/api/ferr-rede').then(()=>setTimeout(ciclo,300));
+const IR=[['geral','Visão geral','velocidade latência ping estado'],['diag','Diagnóstico','problema travando lento'],['aparelhos','Aparelhos','dispositivos conferir checklist inventário grupos'],['roteador','Roteador','senha wifi trocar'],['historico','Velocidade','teste internet operadora relatório'],['seguranca','Segurança','proteção firewall defender portas'],['empresa','Empresa','serviços servidores'],['ferramentas','Ferramentas','traceroute rota ip público conexões sub-rede'],['otimizacao','Otimização','dns canal wifi inicialização'],['limpeza','Limpeza','arquivos temporários lixo'],['registro','Registro','eventos histórico log'],['alertas','Alertas','telegram avisos'],['config','Configurações','resumo plano usuário dois passos']];
+function abrirIr(){if($('#ir'))return;const o=el('div');o.id='ir';o.setAttribute('role','dialog');o.setAttribute('aria-modal','true');o.setAttribute('aria-label','Ir para uma função');const cx=el('div','cx'),i=document.createElement('input');i.type='search';i.placeholder='Ir para… (digite: velocidade, traceroute, senha wifi…)';i.autocomplete='off';i.setAttribute('aria-label','Buscar função');const ul=document.createElement('ul');ul.setAttribute('role','listbox');cx.append(i,ul);o.append(cx);document.body.append(o);let sel=0,lista=[];
+const norm=t=>t.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g,'');
+const pintar=()=>{const q=norm(i.value.trim());lista=IR.filter(x=>(x[0]!=='ferramentas'||(D.eu&&D.eu.papel==='admin'))&&(!q||norm(x[1]+' '+x[2]).includes(q)));sel=Math.min(sel,Math.max(0,lista.length-1));ul.textContent='';lista.forEach((x,k)=>{const li=document.createElement('li');li.setAttribute('role','option');li.setAttribute('aria-selected',String(k===sel));li.append(el('span','',x[1]),el('small','',x[2].split(' ').slice(0,3).join(' · ')));li.onclick=()=>ir(x);ul.append(li)});if(!lista.length)ul.append(el('li','mut','Nada encontrado.'))};
+const fechar=()=>{o.remove();document.removeEventListener('keydown',tec,true)};const ir=x=>{fechar();aba=x[0];mostrar()};
+const tec=e=>{if(e.key==='Escape'){e.preventDefault();fechar()}else if(e.key==='ArrowDown'){e.preventDefault();sel=Math.min(lista.length-1,sel+1);pintar()}else if(e.key==='ArrowUp'){e.preventDefault();sel=Math.max(0,sel-1);pintar()}else if(e.key==='Enter'&&lista[sel]){e.preventDefault();ir(lista[sel])}};
+document.addEventListener('keydown',tec,true);o.onclick=e=>{if(e.target===o)fechar()};i.oninput=()=>{sel=0;pintar()};pintar();i.focus()}
+$('#btnIr').onclick=abrirIr;addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'&&!$('#troca')){e.preventDefault();abrirIr()}});
 function limpeza(){const L=D.limpeza,G=$('#lpLista');G.textContent='';botao($('#lpTudo'),'limpeza','Limpar tudo','Limpando…');
 Object.entries(L.descricoes).forEach(([k,[nome,desc]])=>{const c=el('div','card sg'),r=L.itens.find(x=>x.acao===k);c.append(el('div','n',nome),el('div','mut',desc));
 if(r){const t=el('div','dica',(r.ok?'✓ ':'✗ ')+r.texto+' ('+r.quando.slice(11,16)+')');t.style.color=r.ok?css('--ac'):css('--bad');c.append(t)}
@@ -6620,7 +6931,7 @@ $('#emCopiar').onclick=()=>navigator.clipboard.writeText(emResumoTxt()).then(()=
 $('#hMais').onclick=()=>{hMax+=20;historiaUI()};$('#hFiltro').onchange=()=>{hMax=8;historiaUI()};$('#hReg').onclick=()=>$('nav button[data-a=registro]').click();
 $('#btnRemover').onclick=async()=>{await post('/api/telegram-remover');aviso('Alertas desligados.');ciclo()};
 function quem(){const e=D.eu;if(!e)return;$('#quem').textContent='Entrou como '+e.usuario+' · '+e.papel_nome;$('#lnkAdm').hidden=e.papel!=='admin';
-document.body.classList.toggle('leitura',e.papel!=='admin');tfUI();if(e.trocar)mostrarTroca()}
+document.body.classList.toggle('leitura',e.papel!=='admin');if(e.papel!=='admin'&&aba==='ferramentas'){aba='geral'}tfUI();if(e.trocar)mostrarTroca()}
 function mostrarTroca(){if($('#troca'))return;const o=el('div');o.id='troca';o.setAttribute('role','dialog');o.setAttribute('aria-modal','true');o.style.cssText='position:fixed;inset:0;z-index:99;background:rgba(0,0,0,.6);display:grid;place-items:center;padding:16px';
 const c=el('div','card');c.style.cssText='max-width:420px;width:100%;display:grid;gap:10px';c.append(el('h3','','Troque a sua senha'),el('div','mut','A senha que você recebeu é provisória. Escolha uma senha só sua (mínimo 8 caracteres).'));
 const mk=(ph,ac)=>{const i=document.createElement('input');i.type='password';i.maxLength=128;i.placeholder=ph;i.autocomplete=ac;i.setAttribute('aria-label',ph);return i};
@@ -6691,7 +7002,7 @@ function historiaUI(){const L=$('#hLista');let it=D.historia||[];if($('#hFiltro'
 it.slice(0,hMax).forEach(i=>{const r=el('div','hi '+i.nivel);r.append(el('i'));const t=el('div','t');t.append(el('span','q',quandoTxt(i.quando)));t.append(document.createTextNode(i.titulo));r.append(t);if(i.porque){const w=el('div','w','Por quê: '+i.porque);r.append(w)}L.append(r)});
 if(!it.length)L.append(el('div','mut','Nada para mostrar ainda. Quedas, lentidão e outros fatos aparecem aqui, com a causa provável.'));
 $('#hRes').textContent=it.length>hMax?'Mostrando '+hMax+' de '+it.length:'';$('#hMais').hidden=it.length<=hMax}
-function render(){if(!D)return;cabecalho();badgeEmp();if(aba==='geral'){geral();historiaUI();cartaoEmpresa()}else if(aba==='empresa')empresa();else if(aba==='diag')diagnostico();else if(aba==='aparelhos'){if(!editando)aparelhos()}else if(aba==='seguranca')seguranca();else if(aba==='otimizacao'){otimizacao();pcInicio();reparoUI()}else if(aba==='limpeza'){limpeza();lixo()}else if(aba==='roteador'){roteador();vigiaUI()}else if(aba==='historico'){historico();dadosUso()}else if(aba==='registro')registro()}
+function render(){if(!D)return;cabecalho();badgeEmp();if(aba==='geral'){geral();historiaUI();cartaoEmpresa()}else if(aba==='empresa')empresa();else if(aba==='diag')diagnostico();else if(aba==='aparelhos'){if(!editando)aparelhos()}else if(aba==='seguranca')seguranca();else if(aba==='otimizacao'){otimizacao();pcInicio();reparoUI()}else if(aba==='limpeza'){limpeza();lixo()}else if(aba==='roteador'){roteador();vigiaUI()}else if(aba==='historico'){historico();dadosUso()}else if(aba==='registro')registro();else if(aba==='ferramentas')ferramentas()}
 let ultTxt='',ultRen=0,oc=0;async function ciclo(){try{const rs=await fetch('/api/estado');if(rs.status===401){location.reload();return}const tx=await rs.text();D=JSON.parse(tx);if(D.token)TK=D.token;quem();LAT=D.ajustes.lat_alta;if(!temaOk){temaOk=true;tema=D.ajustes.tema||'auto';aplicarTema();ultTxt=tx;ultRen=Date.now()}else if(tx!==ultTxt||Date.now()-ultRen>10000){ultTxt=tx;ultRen=Date.now();render()}}catch(e){ultTxt='';$('#ver').textContent='Painel parado ou atualizando';$('#sub').textContent='Se uma janela nova abriu, use ela e feche esta. Se não, abra a Sentinela de novo pelo atalho.'}}
 ciclo();setInterval(()=>{if(!document.hidden||++oc%5===0)ciclo()},2000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)ciclo()});addEventListener('resize',render);
 </script></body></html>
@@ -6761,6 +7072,13 @@ def main():
         avisar("O arquivo de usuários da Sentinela sumiu. O painel só abre com a chave de recuperação do administrador.", "seguranca")
     redes_conh.update(ler_json(ARQ_REDES, {}))
     eventos.extend(ler_json(ARQ_E, []))
+    try:
+        _ip = ler_json(ARQ_IPPUB, {})
+        if isinstance(_ip, dict):
+            ippub.update({k: _ip[k] for k in ("ip", "pais", "colo", "quando") if isinstance(_ip.get(k), str)})
+            ippub["hist"] = [h for h in _ip.get("hist", []) if isinstance(h, dict)][-30:]
+    except Exception:
+        pass
     acessos.extend([a for a in ler_json(ARQ_ACESSO, []) if isinstance(a, dict)][-300:])
     quedas.extend(ler_json(ARQ_Q, []))
     fechar_quedas_orfas()
@@ -6781,7 +7099,7 @@ def main():
         log("seguranca", "ATENÇÃO: os arquivos do programa não conferem com os do instalador.")
     if conf("inicio_win"):
         threading.Thread(target=aplicar_inicio, args=(True,), daemon=True).start()
-    for f in (loop_trafego, loop_seg, loop_canais, loop_atualizacao, loop_dns_auto, loop_rot_vigia, loop_servicos, loop_resumo):
+    for f in (loop_trafego, loop_seg, loop_canais, loop_atualizacao, loop_dns_auto, loop_rot_vigia, loop_servicos, loop_resumo, loop_ippub):
         threading.Thread(target=f, daemon=True).start()
     for f in (loop_ident, loop_scan, loop_rede):
         threading.Thread(target=f, daemon=True).start()

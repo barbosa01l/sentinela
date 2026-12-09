@@ -1,18 +1,18 @@
 {
-  "versao": "8.6",
-  "notas": "8.6: atualiza ao abrir e ao entrar, novo ícone da janela com estado, aviso na janela durante a atualização.",
+  "versao": "8.7",
+  "notas": "8.7: aba Ferramentas (rota, conexões ativas, IP público, rede, sub-rede), Aparelhos em duas abas (Resumo e Detalhes completos), busca Ctrl+K, aviso de troca do roteador.",
   "arquivos": [
     {
       "nome": "painel_rede.py",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/painel_rede.py",
-      "sha256": "41722e97a74ab1d1ef1ba868c67122c2fb82c027760c58ef8e839708479c44d7",
-      "assinatura": "a4a9e3155c8615af988fe47ffd9bcb0be42499dddae4b74e5379dcc2ac145abbdd023b9d155a8866bb1cc0d5aee037116d8730c6b7c526ae40e9fcc4b3c34c0b"
+      "sha256": "27f7d458facec2a5b571a5d1ad344f1651e0365245e69f3b5a87695d5e5013ca",
+      "assinatura": "961879ddda5cbdf699c8c2d3a1dcb115977962376b2f8659aa1e41c9751e167ac001b3ad62b64f4b4ba1da3a8681e3009b1adb839ff1ab4f4c77f01decbfdf0b"
     },
     {
       "nome": "fabricantes.bin",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/fabricantes.bin",
       "sha256": "acc8b9048c7ed14e4b44dee5fe1a704598c6b55607eda7ea8fead4ba3d363b9d",
-      "assinatura": "3a41ed573ce9cc0537ff0fdeaef66b7a525d1be2fda25592c50291b9fea55057a104ac2c54bd4e1c83de108e816ba21b7ec3cbf82702df8da361cb036cceab0a"
+      "assinatura": "f74447e8fb4cc0abc4edc242a55eb5720af71f951db867e29af2d9c034d3d259d315226852455580213887fe2965fa644453d8fd2ad0e56ef3c55c2ab7f38308"
     }
   ]
 }
