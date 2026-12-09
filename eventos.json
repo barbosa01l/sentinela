@@ -1,0 +1,42 @@
+[
+  {
+    "quando": "2026-12-09 14:51:22",
+    "tipo": "seguranca",
+    "texto": "Verificação de segurança: nota None/100, 0 ponto(s) de atenção."
+  },
+  {
+    "quando": "2026-12-09 14:51:22",
+    "tipo": "otimizacao",
+    "texto": "Teste de DNS: sem resultado."
+  },
+  {
+    "quando": "2026-12-09 14:51:22",
+    "tipo": "otimizacao",
+    "texto": "Ping 1.1.1.1: média None ms, perda 100.0%."
+  },
+  {
+    "quando": "2026-12-09 14:51:22",
+    "tipo": "seguranca",
+    "texto": "Verificação de segurança: nota None/100, 0 ponto(s) de atenção."
+  },
+  {
+    "quando": "2026-12-09 14:51:22",
+    "tipo": "otimizacao",
+    "texto": "Teste de DNS: sem resultado."
+  },
+  {
+    "quando": "2026-12-09 14:51:22",
+    "tipo": "otimizacao",
+    "texto": "Ping 1.1.1.1: média None ms, perda 100.0%."
+  },
+  {
+    "quando": "2026-12-09 14:51:22",
+    "tipo": "seguranca",
+    "texto": "Verificação de segurança: nota None/100, 0 ponto(s) de atenção."
+  },
+  {
+    "quando": "2026-12-09 14:51:24",
+    "tipo": "otimizacao",
+    "texto": "Teste de DNS: sem resultado."
+  }
+]
