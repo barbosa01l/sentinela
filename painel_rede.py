@@ -16,7 +16,7 @@ try:
 except ImportError:
     winsound = None
 
-VERSAO = "9.6"
+VERSAO = "9.7"
 NOME = "Sentinela"
 INTERVALO_PING = 3      # segundos entre medições
 INTERVALO_SCAN = 60     # segundos entre varreduras de aparelhos
@@ -6989,6 +6989,20 @@ h1{font-size:32px}
 .rsr.novo{box-shadow:inset 4px 0 0 var(--warn),var(--sh)}
 /* ---- visual 9.4: notas e itens de segurança ---- */
 #sgNota,#dgNota,#emNum{font-weight:300!important;letter-spacing:-.03em}
+/* ---- visual 9.7: diagnóstico e velocidade ---- */
+#dgPartes{grid-template-columns:repeat(auto-fit,minmax(260px,1fr))}
+.card.parte,.card.vc{position:relative;overflow:hidden}
+.card.parte{padding-left:20px}
+.card.parte::before,.card.vc::before{content:"";position:absolute;background:var(--mut)}
+.card.parte::before{left:0;top:0;bottom:0;width:5px}
+.card.parte.p-ok::before{background:var(--ac)}.card.parte.p-atencao::before{background:var(--warn)}.card.parte.p-ruim::before{background:var(--bad)}
+.card.vc::before{left:0;right:0;top:0;height:4px}
+.card.vc .v{font-size:40px;font-weight:300;letter-spacing:-.03em}
+.card.vc-d::before{background:var(--ac)}.card.vc-d .v{color:var(--ac)}
+.card.vc-u::before{background:var(--info)}.card.vc-u .v{color:var(--info)}
+#vBtn{display:none}
+#vPing,#vPingR,#vJit,#vLink{font-weight:400}
+.gv{grid-template-columns:repeat(auto-fit,minmax(200px,1fr))}
 .card.sg{position:relative;padding-left:20px;overflow:hidden}
 .card.sg::before{content:"";position:absolute;left:0;top:0;bottom:0;width:5px;background:var(--mut)}
 .card.sg.n-ruim::before{background:var(--bad)}
@@ -7177,10 +7191,10 @@ h1{font-size:32px}
 <div class="card" style="margin-top:14px"><div class="spread"><div class="n">Configuração de rede deste computador</div><button class="btn sec" id="ftRedeBt" type="button">Ler de novo</button></div><div id="ftRedeRes" style="margin-top:8px"></div></div></section>
 <section id="historico" hidden><h2 style="margin-top:0">Velocidade da internet</h2>
 <div class="row" style="margin:-4px 0 14px"><button class="btn" id="vBtnTopo" type="button">Testar agora</button><button class="btn sec" id="vAjusta" type="button">Ajustar o teste automático</button><span class="mut">Cada teste usa até cerca de 90 MB.</span></div>
-<div class="grid"><div class="card"><div class="n">Download</div><div class="v" id="vD">-</div><div class="mut" id="vData"></div></div>
-<div class="card"><div class="n">Upload</div><div class="v" id="vU">-</div></div>
+<div class="grid"><div class="card vc vc-d"><div class="n">Download</div><div class="v" id="vD">-</div><div class="mut" id="vData"></div></div>
+<div class="card vc vc-u"><div class="n">Upload</div><div class="v" id="vU">-</div></div>
 <div class="card"><button class="btn" id="vBtn">Testar agora</button><div class="mut" style="margin-top:8px" id="vNota"></div><div id="vErro" style="color:var(--bad);font-size:13px;margin-top:6px"></div></div></div>
-<div class="grid" style="margin-top:14px"><div class="card"><div class="n">Ping até a internet</div><div class="v" id="vPing">-</div><div class="mut">medido neste PC até 1.1.1.1</div></div>
+<div class="grid gv" style="margin-top:14px"><div class="card"><div class="n">Ping até a internet</div><div class="v" id="vPing">-</div><div class="mut">medido neste PC até 1.1.1.1</div></div>
 <div class="card"><div class="n">Ping até o roteador</div><div class="v" id="vPingR">-</div><div class="mut">medido neste PC até o seu roteador</div></div>
 <div class="card"><div class="n">Oscilação (jitter)</div><div class="v" id="vJit">-</div><div class="mut">variação entre um ping e outro</div></div>
 <div class="card"><div class="n">Placa de rede deste PC</div><div class="v" id="vLink">-</div><div class="mut" id="vLinkT"></div></div></div>
@@ -7400,7 +7414,7 @@ $('#ocFiltro').onchange=()=>D&&ocorrUI();
 $('#ocRodar').onclick=()=>{const b=$('#ocRodar');b.disabled=true;post('/api/diag-rodar').then(()=>{ciclo();aviso('Diagnóstico feito.')}).finally(()=>{b.disabled=false})};
 function diagnostico(){const g=D.diag;if(!g)return;const n=g.nota;$('#dgNota').textContent=n.nota==null?'-':n.nota;$('#dgNota').style.color=css(n.nota>=70?'--ac':n.nota>=50?'--warn':'--bad');$('#dgTxt').textContent=n.nota==null?'Medindo…':'Saúde da rede: '+n.texto;$('#dgBar').style.width=(n.nota||0)+'%';
 $('#dgDisp').textContent='Online '+g.disp.h24.pct+'% nas últimas 24 h ('+g.disp.h24.quedas+' queda(s), '+g.disp.h24.minutos_fora+' min fora) · '+g.disp.d7.pct+'% em 7 dias.';
-const P=$('#dgPartes');P.textContent='';n.partes.forEach(p=>{const c=el('div','card'),h=el('div','spread'),v=el('div','v',String(p.pts));v.style.color=css(p.pts>=70?'--ac':p.pts>=50?'--warn':'--bad');h.append(el('span','n',p.nome));c.append(h,v,el('div','mut',p.txt));P.append(c)});
+const P=$('#dgPartes');P.textContent='';n.partes.forEach(p=>{const c=el('div','card parte p-'+(p.pts>=70?'ok':p.pts>=50?'atencao':'ruim')),h=el('div','spread'),v=el('div','v',String(p.pts));v.style.color=css(p.pts>=70?'--ac':p.pts>=50?'--warn':'--bad');h.append(el('span','n',p.nome));c.append(h,v,el('div','mut',p.txt));P.append(c)});
 const R=$('#dgRes');R.textContent='';if(g.res){const t=el('div','n',g.res.causa);t.style.color=css({ok:'--ac',aviso:'--warn',ruim:'--bad'}[g.res.nivel]);R.append(t);g.res.detalhes.forEach(x=>R.append(el('div','mut',x)));if(g.res.acoes.length){const u=el('ul','mut');u.style.cssText='padding-left:20px;margin-top:8px';g.res.acoes.forEach(x=>u.append(el('li','',x)));R.append(u)}R.append(el('div','mut','Diagnóstico das '+g.res.quando.slice(11,16)+'.'))}
 const H=$('#dgHoras');H.textContent='';if(g.horas){const mx=Math.max(1,...g.horas.horas.map(x=>x.ms||0));const w=el('div');w.style.cssText='display:flex;align-items:flex-end;gap:3px;height:90px';g.horas.horas.forEach(x=>{const b=el('div');const hh=x.ms==null?2:Math.max(4,Math.round(86*x.ms/mx));b.style.cssText='flex:1;border-radius:3px 3px 0 0;height:'+hh+'px;background:'+css(x.h===g.horas.pior?'--bad':x.h===g.horas.melhor?'--ac':'--info');b.title=x.h+'h: '+(x.ms==null?'sem dados':x.ms+' ms, '+(x.perda||0)+'% de perda');w.append(b)});H.append(w);const e=el('div','axis');[0,6,12,18,23].forEach(h=>e.append(el('span','',h+'h')));H.append(e);
 $('#dgHorasTxt').textContent=g.horas.melhor==null?'Ainda sem dados suficientes: deixe a Sentinela aberta por algumas horas.':'Melhor horário: '+g.horas.melhor+'h'+(g.horas.pior!=null?' · pior horário: '+g.horas.pior+'h':'')+'.'}else $('#dgHorasTxt').textContent=rodando('horas')?'Calculando…':'';
@@ -7549,7 +7563,7 @@ function dur(a,b){const t=Math.max(0,Math.round(((b?new Date(b.replace(' ','T'))
 function linha(tb,cols){const tr=el('tr');cols.forEach(x=>tr.append(el('td','',String(x))));tb.append(tr)}
 function historico(){const v=D.vel,u=v.lista[0],A=D.ajustes;$('#vPing').textContent=u&&u.ping!=null?u.ping+' ms':'-';$('#vPingR').textContent=u&&u.ping_rot!=null?u.ping_rot+' ms':'-';$('#vJit').textContent=u&&u.jitter!=null?u.jitter+' ms':'-';const lk=v.link||{};$('#vLink').textContent=u&&u.link_rx?u.link_rx+' Mbps':lk.rx?lk.rx+' Mbps':'-';$('#vLinkT').textContent=(u&&u.link_nome)||lk.nome?((u&&u.link_nome)||lk.nome)+' (negociado com o roteador)':'Aparece depois do primeiro teste';
 const VA=$('#vAna');VA.textContent='';if(v.analise){v.analise.linhas.forEach(x=>VA.append(el('div','mut',x)))}else VA.append(el('div','mut','Faça um teste de velocidade para ver a análise.'));$('#vD').textContent=u&&u.down!=null?u.down+' Mbps':'-';$('#vU').textContent=u&&u.up!=null?u.up+' Mbps':'-';$('#vData').textContent=u?u.data.slice(5,16):'Nenhum teste ainda';
-const bt=$('#vBtn');bt.disabled=v.rodando;bt.textContent=v.rodando?'Testando… (leva uns 20 s)':'Testar agora';
+const bt=$('#vBtn');bt.disabled=v.rodando;bt.textContent=v.rodando?'Testando… (leva uns 20 s)':'Testar agora';const bt2=$('#vBtnTopo');bt2.disabled=v.rodando;bt2.textContent=bt.textContent;
 $('#vNota').textContent=(A.vel_on?'Teste automático a cada '+A.vel_min+' min (mude em Configurações).':'Teste automático desligado (ligue em Configurações).')+' Cada teste usa de 30 a 210 MB, conforme a velocidade. Resultado em Mbps (megabits por segundo).';$('#vErro').textContent=v.erro?'Último teste: '+v.erro:'';
 $('#velVazio').textContent=v.lista.length?'':'Quando houver testes, o gráfico aparece aqui.';grafVel($('#velGraf'),v.lista);const L2=v.lista.slice(0,24);$('#vAxL').textContent=L2.length>1?L2[L2.length-1].data.slice(5,16):'';$('#vAxR').textContent=L2.length?L2[0].data.slice(5,16):'';
 const L=$('#vLista');L.textContent='';v.lista.slice(0,12).forEach(r=>linha(L,[r.data.slice(5,16),r.down??'-',r.up??'-',r.erro||'']));

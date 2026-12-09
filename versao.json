@@ -1,18 +1,18 @@
 {
-  "versao": "9.6",
-  "notas": "Roteador com 4 indicadores (endereço, vigia, carga, senha do Wi-Fi) e nova ferramenta de MTU.",
+  "versao": "9.7",
+  "notas": "Visual novo no Diagnóstico e na Velocidade.",
   "arquivos": [
     {
       "nome": "painel_rede.py",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/painel_rede.py",
-      "sha256": "5666bafc4f479ee7eccabc5f553b911e1e179a9e3f55c8c2545e90c57557c26f",
-      "assinatura": "e45d6451f9ffccfdbcf33b4b19fd875f3b9b85e245cefe4356a520b5a1b29f36c46e4356ad9f5468ab8f468dbab2e791da099593cd54027f965766af915e5006"
+      "sha256": "fd4842bb183bb76a54de2cc1095a97831f417d1339fe85750a0016e7ab988cf9",
+      "assinatura": "44f353d4cdaf5b874d571415200215002306bfd78ad3f9b9fd73f07d09b77edc7ac7a41cb42cef35c3fcf6a440bf39ee9fbe78d7281125c895da944384039004"
     },
     {
       "nome": "fabricantes.bin",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/fabricantes.bin",
       "sha256": "acc8b9048c7ed14e4b44dee5fe1a704598c6b55607eda7ea8fead4ba3d363b9d",
-      "assinatura": "5d83fa0f735692d4262b62902d78dd42ce2812e047bd519f66fc38238e709ed7120144235fab149d5ac7a853dc77d03573e7b90f5bb0d93d04b50ed04d52f602"
+      "assinatura": "7cb4c2b1d34d54a8ea076e7b42d83f9879766eb39278d721fa088082d9d828607320cd02e278912bce97c7f93f22d223c33d1618b00dd890ef1a41d4ddbe2702"
     }
   ]
 }
