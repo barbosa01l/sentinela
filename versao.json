@@ -1,18 +1,18 @@
 {
-  "versao": "8.9",
-  "notas": "Revisão completa de segurança: correções em validação de entradas, cabeçalhos HTTP, sondas na rede local, dados corrompidos e contas importadas.",
+  "versao": "9.0",
+  "notas": "Novas ferramentas de rede: detecção de CGNAT e roteador duplo, teste de porta, verificador de certificado e Wake-on-LAN.",
   "arquivos": [
     {
       "nome": "painel_rede.py",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/painel_rede.py",
-      "sha256": "b8eed260fd0763541b17164f01a46cad745da8b0577f4d3e3890c70e3b649220",
-      "assinatura": "7e6efd5796ceb1bf78d7c2564dcaa34199dab003502062ce60ff2e2d2be90215c417735292e72c45394b387d15d1b39c4dc81066f4ecbc0bee588083cbe73104"
+      "sha256": "cb75a7125d7b9757c2a8a9f71890293dc3b4436ac5488153b6b087992521f70f",
+      "assinatura": "cffa8a65f10de8e122c1d85e1fb92d320fa92bab382e6d7aa2d43a0f93e4674906222b5e488f537be766b67c48494a0e0faac049444790365bbd089899c78a04"
     },
     {
       "nome": "fabricantes.bin",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/fabricantes.bin",
       "sha256": "acc8b9048c7ed14e4b44dee5fe1a704598c6b55607eda7ea8fead4ba3d363b9d",
-      "assinatura": "9f1b394fb9abd8d7d1d4a5297ea1673b03a427620c36c64778c76b30a900e9b5a85179839a3547afbf808d777d0a0bd869c6ee390959ec6b261e8a79eba8c601"
+      "assinatura": "f9eb5af7dda66b12f4473e295a140f1a001f9f51dc52a104a38b52bc4c1ce6cf11051a333dba28b5077683f0abf4f01480d7f1992c00f55f3886587244dd8b09"
     }
   ]
 }

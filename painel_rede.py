@@ -16,7 +16,7 @@ try:
 except ImportError:
     winsound = None
 
-VERSAO = "8.9"
+VERSAO = "9.0"
 NOME = "Sentinela"
 INTERVALO_PING = 3      # segundos entre medições
 INTERVALO_SCAN = 60     # segundos entre varreduras de aparelhos
@@ -936,6 +936,21 @@ def acao(caminho, d, eu=None):
             return {"ok": em_fundo("conex", coletar_conexoes)}
         if caminho == "/api/ferr-rede":
             return {"ok": em_fundo("cfgrede", coletar_cfg_rede)}
+        if caminho == "/api/ferr-nat":
+            return {"ok": em_fundo("nat", rodar_nat)}
+        if caminho == "/api/ferr-porta":
+            if not destino_valido(d.get("host")) or not str(d.get("porta", "")).strip().isdigit() or not 1 <= int(str(d.get("porta")).strip()) <= 65535:
+                return {"erro": "Informe um endereço válido e uma porta de 1 a 65535."}
+            return {"ok": em_fundo("porta", testar_porta, d.get("host"), d.get("porta"))}
+        if caminho == "/api/ferr-cert":
+            if not destino_valido(d.get("host")):
+                return {"erro": "Endereço inválido. Use um nome como exemplo.com."}
+            return {"ok": em_fundo("cert", verificar_cert, d.get("host"))}
+        if caminho == "/api/ferr-wol":
+            m_ = d.get("mac")
+            if not (isinstance(m_, str) and m_ in disp):
+                return {"erro": "Aparelho desconhecido."}
+            return {"ok": em_fundo("wol", acordar, m_)}
         return {"ok": em_fundo("ippub", atualizar_ippub)}
     if caminho == "/api/pc-saude":
         return {"ok": em_fundo("pcsaude", ler_saude_pc)}
@@ -3177,7 +3192,7 @@ def instalar_atualizacao():
 
 
 # ---- ferramentas técnicas (aba Ferramentas): só leem informações -----------------------
-ferr = {"trace": None, "conex": None, "rede": None}
+ferr = {"trace": None, "conex": None, "rede": None, "nat": None, "porta": None, "cert": None, "wol": None}
 ARQ_IPPUB = os.path.join(BASE, "ippub.json")
 ippub = {"ip": "", "pais": "", "colo": "", "quando": "", "hist": [], "erro": ""}
 HOST_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,79}\Z")
@@ -3263,6 +3278,139 @@ def rodar_trace(destino):
     texto, nivel = analisar_trace(saltos, info.get("gateway"))
     ferr["trace"] = {"destino": d, "quando": agora(), "saltos": saltos, "texto": texto, "nivel": nivel, "erro": ""}
     log("sistema", f"Rota até {d}: {len(saltos)} saltos.")
+
+
+def classificar_nat(saltos, gw):
+    """Olha os primeiros saltos depois do roteador: 100.64.x.x = CGNAT da operadora; outro IP privado = segundo roteador (NAT duplo)."""
+    privados, cgnat = [], []
+    for sl in saltos:
+        ip = sl.get("ip")
+        if not ip or (gw and ip == gw):
+            continue
+        try:
+            a = ipaddress.ip_address(ip)
+        except ValueError:
+            continue
+        if a in ipaddress.ip_network("100.64.0.0/10"):
+            cgnat.append(ip)
+        elif a.is_private:
+            privados.append(ip)
+        else:
+            break
+    if cgnat:
+        return {"nivel": "ruim", "tipo": "cgnat", "ips": cgnat[:3], "texto": "A sua operadora usa CGNAT: o seu IP é compartilhado com outros clientes. Abrir portas no roteador, acessar a câmera ou o computador de fora de casa não vai funcionar sem ajuda dela (peça um IP público)."}
+    if privados:
+        return {"nivel": "atencao", "tipo": "duplo", "ips": privados[:3], "texto": "Há um segundo roteador (ou modem com roteador) antes da internet: é o chamado NAT duplo. Pode atrapalhar jogos, câmeras e acesso remoto. Deixe o aparelho da operadora em modo ponte (bridge)."}
+    return {"nivel": "ok", "tipo": "normal", "ips": [], "texto": "Nenhum sinal de CGNAT nem de roteador duplo. O seu roteador fala direto com a internet."}
+
+
+def rodar_nat():
+    if WIN:
+        cmd = ["tracert", "-d", "-h", "6", "-w", "700", "1.1.1.1"]
+    elif shutil.which("traceroute"):
+        cmd = ["traceroute", "-n", "-m", "6", "-w", "1", "-q", "2", "1.1.1.1"]
+    else:
+        ferr["nat"] = {"erro": "O comando de traçar rota não existe neste computador.", "quando": agora()}
+        return
+    saltos = parse_tracert(rodar(cmd, 60))
+    if not saltos:
+        ferr["nat"] = {"erro": "Não consegui traçar a rota agora. Confira a conexão.", "quando": agora()}
+        return
+    r = classificar_nat(saltos, info.get("gateway"))
+    r.update(erro="", quando=agora())
+    ferr["nat"] = r
+    log("sistema", f"Verificação de CGNAT: {r['tipo']}.")
+
+
+def testar_porta(host, porta):
+    h = destino_valido(host)
+    try:
+        p = int(porta)
+    except (TypeError, ValueError):
+        p = 0
+    if not h or not 1 <= p <= 65535:
+        ferr["porta"] = {"erro": "Endereço ou porta inválidos.", "quando": agora()}
+        return
+    t0 = time.time()
+    try:
+        c = socket.create_connection((h, p), timeout=4)
+        c.close()
+        est, txt = "aberta", "A porta está aberta: alguém atendeu."
+    except ConnectionRefusedError:
+        est, txt = "fechada", "A porta está fechada: o aparelho respondeu que ninguém atende ali."
+    except socket.timeout:
+        est, txt = "sem resposta", "Sem resposta em 4 segundos: um firewall pode estar bloqueando, ou o aparelho está desligado."
+    except socket.gaierror:
+        est, txt = "nome", "Não encontrei esse nome. Confira se está escrito certo."
+    except OSError:
+        est, txt = "sem resposta", "Não consegui conectar: o aparelho está fora do ar ou sem rota."
+    ferr["porta"] = {"erro": "", "host": h, "porta": p, "estado": est, "texto": txt, "ms": round((time.time() - t0) * 1000), "quando": agora()}
+    log("seguranca", f"Teste de porta {h}:{p} → {est}.")
+
+
+def verificar_cert(host):
+    import ssl
+    h = destino_valido(host)
+    if not h:
+        ferr["cert"] = {"erro": "Endereço inválido. Use um nome como exemplo.com.", "quando": agora()}
+        return
+    ctx = ssl.create_default_context()
+    try:
+        with socket.create_connection((h, 443), timeout=6) as c, ctx.wrap_socket(c, server_hostname=h) as sc:
+            cert = sc.getpeercert()
+            ver = sc.version() or ""
+    except ssl.SSLCertVerificationError as e:
+        ferr["cert"] = {"erro": "", "host": h, "valido": False, "texto": "O certificado NÃO é confiável: " + str(getattr(e, "verify_message", e))[:120], "quando": agora()}
+        return
+    except (OSError, ssl.SSLError):
+        ferr["cert"] = {"erro": "Não consegui abrir uma conexão segura (porta 443) com esse endereço.", "quando": agora()}
+        return
+    def nome(seq):
+        return ", ".join(v for par in seq for k, v in par if k in ("commonName", "organizationName"))[:100]
+    try:
+        fim = datetime.strptime(cert["notAfter"], "%b %d %H:%M:%S %Y %Z")
+        dias = (fim - datetime.utcnow()).days
+    except (KeyError, ValueError):
+        fim, dias = None, None
+    if dias is None:
+        txt = "Certificado confiável, mas não consegui ler a validade."
+    elif dias < 0:
+        txt = f"O certificado venceu há {-dias} dia(s)."
+    elif dias <= 14:
+        txt = f"Atenção: o certificado vence em {dias} dia(s)."
+    else:
+        txt = f"Certificado confiável e válido por mais {dias} dia(s)."
+    ferr["cert"] = {"erro": "", "host": h, "valido": dias is not None and dias >= 0, "dias": dias, "texto": txt,
+                    "emissor": nome(cert.get("issuer", ())), "para": nome(cert.get("subject", ())), "ate": fim.strftime("%Y-%m-%d") if fim else "", "tls": ver, "quando": agora()}
+    log("sistema", f"Certificado de {h} verificado.")
+
+
+def acordar(mac):
+    """Manda o 'pacote mágico' do Wake-on-LAN. Só para aparelhos que a Sentinela já conhece."""
+    if not (isinstance(mac, str) and MAC.match(mac) and mac != "este-pc" and mac in disp):
+        ferr["wol"] = {"erro": "Aparelho desconhecido.", "quando": agora()}
+        return
+    b = bytes.fromhex(mac.replace("-", ""))
+    pacote = b"\xff" * 6 + b * 16
+    alvos = ["255.255.255.255"]
+    try:
+        if info.get("rede"):
+            alvos.append(str(ipaddress.ip_network(info["rede"], strict=False).broadcast_address))
+    except ValueError:
+        pass
+    enviados = 0
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sk:
+        sk.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        for alvo in alvos:
+            for porta in (9, 7):
+                try:
+                    sk.sendto(pacote, (alvo, porta))
+                    enviados += 1
+                except OSError:
+                    pass
+    nome_ = str(disp[mac].get("nome") or disp[mac].get("fab") or mac)[:40]
+    ferr["wol"] = {"erro": "" if enviados else "Não consegui enviar o pacote.", "mac": mac, "nome": nome_, "quando": agora()}
+    log("seguranca", f"Wake-on-LAN enviado para {nome_} ({mac}).")
 
 
 def parse_conexoes(net, tarefas):
@@ -3354,7 +3502,7 @@ def mac_roteador_mudou(atual, novo):
 
 
 _mac_avisado = set()
-ROTAS_FERR = {"/api/ferr-trace", "/api/ferr-conex", "/api/ferr-rede", "/api/ferr-ippub"}
+ROTAS_FERR = {"/api/ferr-trace", "/api/ferr-conex", "/api/ferr-rede", "/api/ferr-ippub", "/api/ferr-nat", "/api/ferr-porta", "/api/ferr-cert", "/api/ferr-wol"}
 
 
 def papel_de(nome):
@@ -5114,7 +5262,7 @@ def estado(sess=None):
                 "usuarios": usuarios_publico() if sess and sess.get("papel") == "admin" else [], "recup": bool(ler_recup()), "ajustes": {k: conf(k) for k in PADRAO},
                 "versao": VERSAO, "atualizacao": dict(atualiz), "seguranca": dict(seg), "otim": resumo_otim(),
                 "tipos": TIPOS_PT, "portas": PORTAS, "rede": {"id": perfil["id"], "nome": redes_conh.get(perfil["id"], {}).get("nome", ""), "varrer": varrer_liberado(), "privada": bool(info["rede"])},
-                "ferr": ({"trace": ferr["trace"], "conex": ferr["conex"], "rede": ferr["rede"], "ippub": dict(ippub)} if sess and sess.get("papel") == "admin" else None), "diag": dg, "ocorr": oc, "manut": {"lixo": manut["lixo"], "pc": manut["pc"], "inicio": manut["inicio"], "dados": dados_res}, "redes": resumo_redes(), "roteador": resumo_roteador(), "limpeza": {"itens": list(limp["itens"]), "descricoes": {k: [v[0], v[2]] for k, v in LIMPEZAS.items()}, "rodando": "limpeza" in otim["rodando"]}}
+                "ferr": ({"trace": ferr["trace"], "conex": ferr["conex"], "rede": ferr["rede"], "nat": ferr["nat"], "porta": ferr["porta"], "cert": ferr["cert"], "wol": ferr["wol"], "ippub": dict(ippub)} if sess and sess.get("papel") == "admin" else None), "diag": dg, "ocorr": oc, "manut": {"lixo": manut["lixo"], "pc": manut["pc"], "inicio": manut["inicio"], "dados": dados_res}, "redes": resumo_redes(), "roteador": resumo_roteador(), "limpeza": {"itens": list(limp["itens"]), "descricoes": {k: [v[0], v[2]] for k, v in LIMPEZAS.items()}, "rodando": "limpeza" in otim["rodando"]}}
 
 
 bloq = {"total": 0, "log_t": 0, "pend": 0}
@@ -6705,12 +6853,16 @@ tbody tr{transition:background .12s}tbody tr:hover{background:var(--soft)}
 <div class="acts" style="margin-top:12px"><button class="btn" id="rtTrocou">Já troquei</button></div><div class="mut" id="rtQuando" style="margin-top:8px"></div></div>
 <h2>Lista de cuidados com o roteador</h2><div class="card"><div class="mut" id="rtProg"></div><div id="rtLista"></div></div></section>
 <section id="ferramentas" hidden><h2 style="margin-top:0">Ferramentas de rede</h2>
-<div class="mut" style="max-width:74ch;margin-bottom:12px">Ferramentas para investigar a rede. Todas só leem informações: nada é alterado.</div>
+<div class="mut" style="max-width:74ch;margin-bottom:12px">Ferramentas para investigar a rede. Só leem informações, exceto o Wake-on-LAN, que envia um sinal para ligar um aparelho.</div>
 <div class="card" id="ftRotaC"><div class="n">Rota até a internet (traceroute)</div><div class="mut">Mostra cada salto entre este computador e o destino, com o atraso de cada um. Aponta se o problema está no seu Wi-Fi, no roteador ou na operadora.</div>
 <div class="row" style="margin-top:10px"><input id="ftDest" type="text" list="ftDests" value="1.1.1.1" maxlength="80" autocomplete="off" aria-label="Destino da rota" style="max-width:280px"><datalist id="ftDests"><option value="1.1.1.1"><option value="8.8.8.8"><option value="google.com"><option value="exemplo.com.br"></datalist><button class="btn" id="ftTrace" type="button">Traçar rota</button><span class="mut" id="ftTraceSt"></span></div>
 <div id="ftTraceRes" style="margin-top:12px"></div></div>
 <div class="card" style="margin-top:14px"><div class="spread"><div class="n">Conexões ativas deste computador</div><button class="btn sec" id="ftConexBt" type="button">Atualizar</button></div><div class="mut">Quem está falando com a internet agora: o programa, o endereço e a porta. Serve para achar programas que você não reconhece.</div>
 <div id="ftConexRes" style="margin-top:10px"></div></div>
+<div class="card" style="margin-top:14px"><div class="spread"><div class="n">Operadora: CGNAT e roteador duplo</div><button class="btn sec" id="ftNatBt" type="button">Verificar</button></div><div class="mut">Descobre se a operadora compartilha o seu IP (CGNAT) ou se há dois roteadores em sequência. Explica por que câmeras, jogos e acesso de fora de casa não funcionam.</div><div id="ftNatRes" style="margin-top:10px"></div></div>
+<div class="grid" style="margin-top:14px"><div class="card"><div class="n">Teste de porta</div><div class="mut">Tenta conectar a uma porta de um aparelho ou site, a partir deste computador.</div><div class="row" style="margin-top:8px"><input id="ftPtHost" type="text" value="192.168.0.1" maxlength="80" autocomplete="off" aria-label="Endereço" style="max-width:190px"><input id="ftPtPorta" type="text" value="80" maxlength="5" inputmode="numeric" autocomplete="off" aria-label="Porta" style="max-width:80px"><button class="btn" id="ftPtBt" type="button">Testar</button></div><div id="ftPtRes" style="margin-top:8px"></div></div>
+<div class="card"><div class="n">Certificado de um site</div><div class="mut">Confere se o certificado HTTPS está válido e quando vence. Útil para o site ou o sistema da empresa.</div><div class="row" style="margin-top:8px"><input id="ftCtHost" type="text" value="www.google.com" maxlength="80" autocomplete="off" aria-label="Site" style="max-width:220px"><button class="btn" id="ftCtBt" type="button">Verificar</button></div><div id="ftCtRes" style="margin-top:8px"></div></div></div>
+<div class="card" style="margin-top:14px"><div class="n">Ligar um aparelho pela rede (Wake-on-LAN)</div><div class="mut">Envia o sinal para ligar um computador desligado. Só funciona se o aparelho estiver ligado por cabo e com o recurso ativado na BIOS e na placa de rede.</div><div class="row" style="margin-top:8px"><select id="ftWolSel" aria-label="Aparelho"></select><button class="btn" id="ftWolBt" type="button">Enviar sinal</button></div><div id="ftWolRes" class="mut" style="margin-top:8px"></div></div>
 <div class="grid" style="margin-top:14px"><div class="card"><div class="spread"><div class="n">IP público</div><button class="btn sec" id="ftIpBt" type="button">Atualizar</button></div><div class="v" id="ftIp">-</div><div class="mut" id="ftIpT"></div><div id="ftIpH" class="mut" style="margin-top:6px"></div><div class="mut" style="margin-top:6px">Consulta feita ao www.cloudflare.com, a cada 30 minutos.</div></div>
 <div class="card"><div class="n">Calculadora de sub-rede</div><div class="mut">Digite um endereço com prefixo (192.168.1.0/24) ou com máscara (192.168.1.10 255.255.255.0).</div><input id="ftSub" type="text" value="192.168.1.0/24" maxlength="40" autocomplete="off" aria-label="Endereço e máscara" style="margin-top:8px"><div id="ftSubRes" style="margin-top:8px;display:grid;gap:3px"></div></div></div>
 <div class="card" style="margin-top:14px"><div class="spread"><div class="n">Configuração de rede deste computador</div><button class="btn sec" id="ftRedeBt" type="button">Ler de novo</button></div><div id="ftRedeRes" style="margin-top:8px"></div></div></section>
@@ -7077,6 +7229,11 @@ if(!rod||T){R.textContent='';if(T){if(T.erro){R.append(el('div','mut',T.erro))}e
 const C=F.conex,CR=$('#ftConexRes');$('#ftConexBt').disabled=rodando('conex');CR.textContent='';
 if(!C)CR.append(el('div','mut',rodando('conex')?'Lendo as conexões…':'Clique em Atualizar.'));else if(C.erro)CR.append(el('div','mut',C.erro));else{CR.append(el('div','mut',C.total+' conexões abertas, de '+C.programas.length+' programa(s) · '+C.quando.slice(11,16)));
 CR.append(ftTabela(['Programa','Conexões','Destinos','Portas',''],C.programas.map(x=>{const f=el('span');if(x.risco)f.append(el('span','tag risco','porta de risco'));if(x.externo&&!x.risco)f.append(el('span','tag','internet'));return[x.programa,String(x.n),x.destinos.join(', ')+(x.n>x.destinos.length?'…':''),x.portas.join(', '),f]})))}
+const NT=F.nat,NTR=$('#ftNatRes');$('#ftNatBt').disabled=rodando('nat');NTR.textContent='';if(!NT)NTR.append(el('div','mut',rodando('nat')?'Verificando…':'Clique em Verificar.'));else if(NT.erro)NTR.append(el('div','mut',NT.erro));else{NTR.append(el('div','n ft-'+NT.nivel,NT.texto),el('div','mut',(NT.ips&&NT.ips.length?'Endereços vistos: '+NT.ips.join(', ')+' · ':'')+NT.quando.slice(5,16)))}
+const PT=F.porta,PR=$('#ftPtRes');$('#ftPtBt').disabled=rodando('porta');PR.textContent='';if(PT){if(PT.erro)PR.append(el('div','mut',PT.erro));else PR.append(el('div','n ft-'+(PT.estado==='aberta'?'ok':PT.estado==='fechada'?'atencao':'ruim'),PT.host+':'+PT.porta+' · '+PT.estado),el('div','mut',PT.texto+' ('+PT.ms+' ms)'))}
+const CT=F.cert,CTR=$('#ftCtRes');$('#ftCtBt').disabled=rodando('cert');CTR.textContent='';if(CT){if(CT.erro)CTR.append(el('div','mut',CT.erro));else{CTR.append(el('div','n ft-'+(CT.valido?(CT.dias<=14?'atencao':'ok'):'ruim'),CT.texto));if(CT.emissor)CTR.append(el('div','mut','Emitido por: '+CT.emissor+' · para: '+CT.para+' · vence em '+CT.ate+' · '+CT.tls)) }}
+const WS=$('#ftWolSel');if(WS.dataset.n!==String(Object.keys(D.disp).length)||!WS.options.length){WS.textContent='';Object.entries(D.disp).filter(([m])=>m!=='este-pc').sort((a,b)=>(a[1].nome||a[1].fab||a[0]).localeCompare(b[1].nome||b[1].fab||b[0])).forEach(([m,x])=>{const o=document.createElement('option');o.value=m;o.textContent=(x.nome||x.fab||'Aparelho')+' · '+(x.ip||m);WS.append(o)});WS.dataset.n=String(Object.keys(D.disp).length)}
+const WL=F.wol,WR=$('#ftWolRes');$('#ftWolBt').disabled=rodando('wol');WR.textContent=WL?(WL.erro||('Sinal enviado para '+WL.nome+' às '+WL.quando.slice(11,16)+'. Se ele estiver configurado, liga em instantes.')):'';
 const I=F.ippub||{};$('#ftIp').textContent=I.ip||'-';$('#ftIpBt').disabled=rodando('ippub');$('#ftIpT').textContent=I.ip?('País: '+(I.pais||'?')+(I.colo?' · servidor '+I.colo:'')+' · consultado às '+(I.quando||'').slice(11,16)):(I.erro||'Consultando…');
 $('#ftIpH').textContent=I.hist&&I.hist.length?'Mudou '+I.hist.length+' vez(es). Última: '+I.hist[I.hist.length-1].quando.slice(5,16)+' ('+I.hist[I.hist.length-1].de+' → '+I.hist[I.hist.length-1].para+').':(I.ip?'Ainda não mudou desde que a Sentinela começou a anotar.':'');
 const N=F.rede,NR=$('#ftRedeRes');$('#ftRedeBt').disabled=rodando('cfgrede');NR.textContent='';
@@ -7084,8 +7241,12 @@ if(!N)NR.append(el('div','mut',rodando('cfgrede')?'Lendo…':'Clique em Ler de n
 const ftSubUI=()=>{const r=calcSub($('#ftSub').value),B=$('#ftSubRes');B.textContent='';if(!r){B.append(el('div','mut','Formato não reconhecido. Exemplo: 192.168.1.0/24'));return}r.forEach(([a,b])=>{const l=el('div','spread');l.append(el('span','mut',a),el('b','',b));B.append(l)})};
 $('#ftSub').oninput=ftSubUI;ftSubUI();
 $('#ftTrace').onclick=async()=>{const r=await post('/api/ferr-trace',{destino:$('#ftDest').value});if(r.erro)aviso(r.erro);else setTimeout(ciclo,300)};
+$('#ftNatBt').onclick=()=>post('/api/ferr-nat').then(()=>setTimeout(ciclo,300));
+$('#ftPtBt').onclick=async()=>{const r=await post('/api/ferr-porta',{host:$('#ftPtHost').value,porta:$('#ftPtPorta').value});if(r.erro)aviso(r.erro);else setTimeout(ciclo,300)};
+$('#ftCtBt').onclick=async()=>{const r=await post('/api/ferr-cert',{host:$('#ftCtHost').value});if(r.erro)aviso(r.erro);else setTimeout(ciclo,300)};
+$('#ftWolBt').onclick=async()=>{if(!$('#ftWolSel').value)return;const r=await post('/api/ferr-wol',{mac:$('#ftWolSel').value});if(r.erro)aviso(r.erro);else setTimeout(ciclo,300)};
 $('#ftConexBt').onclick=()=>post('/api/ferr-conex').then(()=>setTimeout(ciclo,300));$('#ftIpBt').onclick=()=>post('/api/ferr-ippub').then(()=>setTimeout(ciclo,300));$('#ftRedeBt').onclick=()=>post('/api/ferr-rede').then(()=>setTimeout(ciclo,300));
-const IR=[['geral','Visão geral','velocidade latência ping estado'],['ocorr','O que aconteceu','queda operadora roteador culpa problema internet caiu'],['diag','Diagnóstico','problema travando lento'],['aparelhos','Aparelhos','dispositivos conferir checklist inventário grupos'],['roteador','Roteador','senha wifi trocar'],['historico','Velocidade','teste internet operadora relatório'],['seguranca','Segurança','proteção firewall defender portas'],['empresa','Empresa','serviços servidores'],['ferramentas','Ferramentas','traceroute rota ip público conexões sub-rede'],['otimizacao','Otimização','dns canal wifi inicialização'],['limpeza','Limpeza','arquivos temporários lixo'],['registro','Registro','eventos histórico log'],['alertas','Alertas','telegram avisos'],['config','Configurações','resumo plano usuário dois passos']];
+const IR=[['geral','Visão geral','velocidade latência ping estado'],['ocorr','O que aconteceu','queda operadora roteador culpa problema internet caiu'],['diag','Diagnóstico','problema travando lento'],['aparelhos','Aparelhos','dispositivos conferir checklist inventário grupos'],['roteador','Roteador','senha wifi trocar'],['historico','Velocidade','teste internet operadora relatório'],['seguranca','Segurança','proteção firewall defender portas'],['empresa','Empresa','serviços servidores'],['ferramentas','Ferramentas','traceroute rota ip público conexões sub-rede cgnat porta certificado wake on lan ligar'],['otimizacao','Otimização','dns canal wifi inicialização'],['limpeza','Limpeza','arquivos temporários lixo'],['registro','Registro','eventos histórico log'],['alertas','Alertas','telegram avisos'],['config','Configurações','resumo plano usuário dois passos']];
 function abrirIr(){if($('#ir'))return;const o=el('div');o.id='ir';o.setAttribute('role','dialog');o.setAttribute('aria-modal','true');o.setAttribute('aria-label','Ir para uma função');const cx=el('div','cx'),i=document.createElement('input');i.type='search';i.placeholder='Ir para… (digite: velocidade, traceroute, senha wifi…)';i.autocomplete='off';i.setAttribute('aria-label','Buscar função');const ul=document.createElement('ul');ul.setAttribute('role','listbox');cx.append(i,ul);o.append(cx);document.body.append(o);let sel=0,lista=[];
 const norm=t=>t.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g,'');
 const pintar=()=>{const q=norm(i.value.trim());lista=IR.filter(x=>(x[0]!=='ferramentas'||(D.eu&&D.eu.papel==='admin'))&&(!q||norm(x[1]+' '+x[2]).includes(q)));sel=Math.min(sel,Math.max(0,lista.length-1));ul.textContent='';lista.forEach((x,k)=>{const li=document.createElement('li');li.setAttribute('role','option');li.setAttribute('aria-selected',String(k===sel));li.append(el('span','',x[1]),el('small','',x[2].split(' ').slice(0,3).join(' · ')));li.onclick=()=>ir(x);ul.append(li)});if(!lista.length)ul.append(el('li','mut','Nada encontrado.'))};
