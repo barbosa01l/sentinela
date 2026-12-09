@@ -16,7 +16,7 @@ try:
 except ImportError:
     winsound = None
 
-VERSAO = "9.10"
+VERSAO = "9.11"
 NOME = "Sentinela"
 INTERVALO_PING = 3      # segundos entre medições
 INTERVALO_SCAN = 60     # segundos entre varreduras de aparelhos
@@ -3134,6 +3134,8 @@ def recomendacoes(ctx):
 CHAVE_PUBLICA = bytes.fromhex("0856bf86d2cc94881b7072413e9e1db7f97729f83886fd34df481cd196e88793")
 URL_PADRAO = "https://raw.githubusercontent.com/barbosa01l/sentinela/main/versao.json"  # endereço https do versao.json; vazio = só o que o usuário configurar
 ARQS_ATUALIZAVEIS = {"painel_rede.py": 4_000_000, "fabricantes.bin": 2_000_000}
+ARQ_ATU = os.path.join(BASE, "atualizando.json")      # marca a atualização recém-instalada até ela provar que se mantém aberta
+ARQ_ATU_BLOQ = os.path.join(BASE, "atu_bloqueada.json")  # versão que travou: não tenta de novo por 24 h
 man_pend = {}
 
 _P = 2 ** 255 - 19
@@ -3286,6 +3288,13 @@ def aplicar_arquivos(arquivos, pasta, versao):
             with open(atual, "rb") as a, open(atual + ".bak", "wb") as b:
                 b.write(a.read())
         os.replace(atual + ".novo", atual)
+    gravar_integridade(pasta)
+    salvar_json(ARQ_ATU, {"para": versao, "de": VERSAO, "t": time.time(), "tentativas": 0, "arquivos": [n for n in arquivos if n in ARQS_ATUALIZAVEIS]})
+    return True, ""
+
+
+def gravar_integridade(pasta):
+    import hashlib
     man = {}
     for nome in ARQS_ATUALIZAVEIS:
         try:
@@ -3294,7 +3303,56 @@ def aplicar_arquivos(arquivos, pasta, versao):
         except OSError:
             pass
     salvar_json(os.path.join(pasta, "integridade.json"), man)
-    return True, ""
+
+
+def conferir_atualizacao_recente(agora_t=None):
+    """Depois de uma atualização, conta as aberturas. Se a versão nova não se mantém aberta (3 aberturas em 15 minutos sem se confirmar),
+    volta para a cópia anterior e bloqueia essa versão por 24 h. Devolve True se voltou."""
+    agora_t = agora_t or time.time()
+    m = ler_json(ARQ_ATU, {})
+    if not m:
+        return False
+    if m.get("para") != VERSAO or agora_t - float(m.get("t") or 0) > 900:
+        try:
+            os.remove(ARQ_ATU)
+        except OSError:
+            pass
+        return False
+    m["tentativas"] = int(m.get("tentativas") or 0) + 1
+    if m["tentativas"] < 3:
+        salvar_json(ARQ_ATU, m)
+        return False
+    pasta = os.path.dirname(os.path.abspath(__file__))
+    n = 0
+    for nome in m.get("arquivos") or []:
+        bak = os.path.join(pasta, nome + ".bak")
+        if nome in ARQS_ATUALIZAVEIS and os.path.exists(bak):
+            try:
+                os.replace(bak, os.path.join(pasta, nome))
+                n += 1
+            except OSError:
+                pass
+    gravar_integridade(pasta)
+    salvar_json(ARQ_ATU_BLOQ, {"versao": VERSAO, "ate": agora_t + 86400})
+    try:
+        os.remove(ARQ_ATU)
+    except OSError:
+        pass
+    if n:
+        log("sistema", f"A versão {VERSAO} não se manteve aberta e a Sentinela voltou para a versão anterior. A {VERSAO} fica de lado por 24 horas.")
+        avisar(f"A atualização {VERSAO} não funcionou neste computador e a Sentinela voltou sozinha para a versão anterior.", "seguranca")
+    return n > 0
+
+
+def confirmar_atualizacao():
+    """Passados 90 s abertos, a versão nova está confirmada: apaga a marca de atualização recente."""
+    time.sleep(90)
+    m = ler_json(ARQ_ATU, {})
+    if m.get("para") == VERSAO:
+        try:
+            os.remove(ARQ_ATU)
+        except OSError:
+            pass
 
 
 def reiniciar():
@@ -3336,6 +3394,11 @@ def checar_atualizacao(forcar=False):
         return
     if versao_tupla(nova) <= versao_tupla(VERSAO):
         atualiz.update(nova=None, notas="")
+        return
+    bl = ler_json(ARQ_ATU_BLOQ, {})
+    if isinstance(bl, dict) and bl.get("versao") == nova and time.time() < float(bl.get("ate") or 0):
+        atualiz.update(nova=None, notas="")
+        log("sistema", f"A versão {nova} travou neste computador e está de lado por 24 horas.")
         return
     atualiz.update(nova=nova, notas=str(man.get("notas", ""))[:200])
     man_pend.clear()
@@ -3604,6 +3667,59 @@ def verificar_cert(host):
     ferr["cert"] = {"erro": "", "host": h, "valido": dias is not None and dias >= 0, "dias": dias, "texto": txt,
                     "emissor": nome(cert.get("issuer", ())), "para": nome(cert.get("subject", ())), "ate": fim.strftime("%Y-%m-%d") if fim else "", "tls": ver, "quando": agora()}
     log("sistema", f"Certificado de {h} verificado.")
+
+
+def ler_cert_dias(host, porta=443):
+    """Dias até o certificado do servidor vencer. Devolve {'dias': int|None, 'confiavel': bool, 'motivo': str}, ou None se não conectou."""
+    import ssl
+    h = destino_valido(host)
+    if not h:
+        return None
+    try:
+        with socket.create_connection((h, int(porta)), timeout=6) as c, ssl.create_default_context().wrap_socket(c, server_hostname=h) as sc:
+            cert = sc.getpeercert()
+    except ssl.SSLCertVerificationError as e:
+        return {"dias": None, "confiavel": False, "motivo": str(getattr(e, "verify_message", e))[:100]}
+    except (OSError, ssl.SSLError, ValueError):
+        return None
+    try:
+        return {"dias": (datetime.strptime(cert["notAfter"], "%b %d %H:%M:%S %Y %Z") - datetime.utcnow()).days, "confiavel": True, "motivo": ""}
+    except (KeyError, ValueError, TypeError):
+        return {"dias": None, "confiavel": True, "motivo": ""}
+
+
+def avaliar_cert_servico(nome, r, antes):
+    """(estado, mensagem|None). Só devolve mensagem quando o estado muda para vencendo/vencido/inválido. Função pura."""
+    if r is None:
+        return antes, None
+    if not r["confiavel"]:
+        est, msg = "invalido", f"O certificado de {nome} não é confiável ({r['motivo']}). Os usuários vão ver aviso de site inseguro."
+    elif r["dias"] is None:
+        return antes, None
+    elif r["dias"] < 0:
+        est, msg = "vencido", f"O certificado de {nome} venceu há {-r['dias']} dia(s). Renove agora."
+    elif r["dias"] <= 14:
+        est, msg = "vencendo", f"O certificado de {nome} vence em {r['dias']} dia(s). Renove antes disso."
+    else:
+        return "ok", None
+    return est, (msg if est != antes else None)
+
+
+@resiliente
+def loop_certificados():
+    """Uma vez por dia confere o certificado dos serviços monitorados que usam a porta 443."""
+    time.sleep(240)
+    est = {}
+    while True:
+        for sv in list(conf("servicos")):
+            if sv.get("porta") != 443:
+                continue
+            k = chave_serv(sv)
+            est[k], msg = avaliar_cert_servico(sv["nome"], ler_cert_dias(sv["host"], 443), est.get(k))
+            if msg:
+                log("seguranca", msg)
+                avisar(msg, "seguranca")
+        time.sleep(24 * 3600)
 
 
 def acordar(mac):
@@ -7976,6 +8092,9 @@ def vigia():
 
 
 def main():
+    if conferir_atualizacao_recente():
+        reiniciar()
+        return
     if "--reiniciar" in sys.argv:  # depois de atualizar: espera a versão antiga fechar
         for _ in range(40):
             if not ja_rodando():
@@ -8037,7 +8156,7 @@ def main():
         log("seguranca", "ATENÇÃO: os arquivos do programa não conferem com os do instalador.")
     if conf("inicio_win"):
         threading.Thread(target=aplicar_inicio, args=(True,), daemon=True).start()
-    for f in (loop_trafego, loop_seg, loop_canais, loop_atualizacao, loop_dns_auto, loop_rot_vigia, loop_servicos, loop_resumo, loop_ippub, loop_autoteste):
+    for f in (loop_trafego, loop_seg, loop_canais, loop_atualizacao, loop_dns_auto, loop_rot_vigia, loop_servicos, loop_resumo, loop_ippub, loop_autoteste, loop_certificados):
         threading.Thread(target=f, daemon=True).start()
     for f in (loop_ident, loop_scan, loop_rede):
         threading.Thread(target=f, daemon=True).start()
@@ -8055,6 +8174,7 @@ def main():
     PORTA[0] = srv.server_port
     salvar_json(ARQ_S, {"porta": PORTA[0], "key": KEY})
     threading.Thread(target=vigia, daemon=True).start()
+    threading.Thread(target=confirmar_atualizacao, daemon=True).start()
     url = f"http://127.0.0.1:{PORTA[0]}/?k={KEY}"
     print(f"Painel rodando em http://127.0.0.1:{PORTA[0]}\nDeixe esta janela aberta. Feche-a (ou Ctrl+C) para parar.")
     if not os.environ.get("SEM_NAVEGADOR") and not OCULTO:

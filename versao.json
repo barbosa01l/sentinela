@@ -1,18 +1,18 @@
 {
-  "versao": "9.10",
-  "notas": "Botão de atualização: procura, instala, reinicia e mostra cada etapa.",
+  "versao": "9.11",
+  "notas": "Volta automática se uma atualização travar; alerta de certificado vencendo.",
   "arquivos": [
     {
       "nome": "painel_rede.py",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/painel_rede.py",
-      "sha256": "5ff49c7e1d6ba3c27cd3b2cf2af6fe84f783f1c07a3b407a2472b48c402093a3",
-      "assinatura": "ef38d9b6ac2c82695143682d58841f8ad27737d2b6c7dc6a0727d1375b984e2bb2531a52d3118a46ce5d6bcef1b560449d4657d25d9dd7f8ad4b9939a30b0d00"
+      "sha256": "20cb83a6dfcfa4680077df1af7f0cbea657e70f009ba772885b3381e48c6e710",
+      "assinatura": "3576b5359e7aa6a6a6fe308113b949c2bbf0bbe6db9e8afe88ad8c0e62a297b8f6d5334a8850456de252c5c229050b8696be02154392aee58c1add1decba600a"
     },
     {
       "nome": "fabricantes.bin",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/fabricantes.bin",
       "sha256": "acc8b9048c7ed14e4b44dee5fe1a704598c6b55607eda7ea8fead4ba3d363b9d",
-      "assinatura": "882124fca1f1c2abcf324cad4daacc873c28726daad2a9e72f744f5b43609dc5ec038495b44fa2652417b709d328b4a42148dd4250774d1f69c605361728a607"
+      "assinatura": "78d4e7a6b532b421a7c22fb9297ddb2a6441a80379e2f3ad753090cb7b5358aeef2337549d2b4b803c609afe252d1250363133dcfb6d6ccd65975bcf4fee8f0d"
     }
   ]
 }
