@@ -16,7 +16,7 @@ try:
 except ImportError:
     winsound = None
 
-VERSAO = "9.9"
+VERSAO = "9.10"
 NOME = "Sentinela"
 INTERVALO_PING = 3      # segundos entre medições
 INTERVALO_SCAN = 60     # segundos entre varreduras de aparelhos
@@ -1014,7 +1014,7 @@ def acao(caminho, d, eu=None):
             return {"erro": "A conexão está fora do ar agora."}
         return {"ok": em_fundo("rotcarga", testar_roteador_carga)}
     if caminho == "/api/atualizacao":
-        return {"ok": em_fundo("atualizacao", checar_atualizacao)}
+        return {"ok": em_fundo("atualizacao", checar_atualizacao, True)}  # clique explícito = instala se houver versão nova
     if caminho == "/api/atualizar-agora":
         if not man_pend:
             return {"erro": "Nenhuma atualização pendente."}
@@ -3300,7 +3300,12 @@ def aplicar_arquivos(arquivos, pasta, versao):
 def reiniciar():
     exe = sys.executable
     args = [exe, "-I", os.path.abspath(__file__), "--reiniciar"] + ([] if ultimo[1] else ["--oculto"])
-    subprocess.Popen(args, creationflags=SEM_JANELA)
+    try:
+        subprocess.Popen(args, creationflags=SEM_JANELA)
+    except OSError as e:  # se não conseguiu abrir a nova, continua rodando a atual em vez de fechar tudo
+        log("sistema", f"Não consegui reiniciar a Sentinela depois da atualização ({str(e)[:60]}). Feche e abra o programa para usar a nova versão.")
+        atualiz["erro"] = "A nova versão foi instalada, mas não consegui reiniciar sozinha. Feche e abra a Sentinela."
+        return
     threading.Timer(1.5, lambda: os._exit(0)).start()
 
 
@@ -7299,7 +7304,7 @@ h1{font-size:32px}
 <div class="mut" style="max-width:70ch">Cada teste de velocidade guarda o nome da operadora. Se um dia você trocar de operadora, mude o nome aqui e o relatório compara as duas.</div>
 <h3>Redes conhecidas</h3><div class="mut" style="max-width:72ch">A Sentinela guarda a lista de aparelhos separada para cada rede. Em uma rede nova ela só mede a conexão, até você autorizar a busca de aparelhos. Autorize apenas em redes suas ou com permissão de quem administra.</div><div id="redesLista" style="max-width:760px"></div>
 <h3>Atualizações</h3><div class="f"><label class="chk"><input type="checkbox" id="aAuto">Instalar as atualizações sozinha</label><div class="mut">Versão instalada: <b id="verTxt"></b>. As atualizações são baixadas e instaladas pela própria Sentinela, e só valem se tiverem a assinatura digital de quem lança a versão: uma atualização adulterada é recusada. Cole abaixo o endereço de atualizações que você recebeu.</div>
-<input id="aUrl" type="text" autocomplete="off" placeholder="https://.../versao.json" aria-label="Endereço de verificação de atualização"><div class="acts"><button class="btn sec" id="btnAtual">Procurar atualização agora</button></div><div class="mut" id="atuTxt"></div></div>
+<input id="aUrl" type="text" autocomplete="off" placeholder="https://.../versao.json" aria-label="Endereço de verificação de atualização"><div class="acts"><button class="btn sec" id="btnAtual">Procurar atualização agora</button><button class="btn" id="btnAtuAgora" hidden>Atualizar agora</button></div><div class="mut" id="atuTxt"></div></div>
 <h3>Outros endereços para medir</h3><div class="mut">Até 5, como um servidor ou outro aparelho da sua rede. Eles aparecem na Visão geral, mas não entram no veredito.</div>
 <div class="f" id="extras" style="max-width:700px"></div><div class="row" style="margin-top:10px"><button class="btn sec" id="addEx">Adicionar endereço</button></div>
 <div class="row" style="margin-top:20px"><button class="btn" id="btnAjustes">Salvar configurações</button></div>
@@ -7371,6 +7376,8 @@ const nov=Object.values(D.disp).filter(v=>v.novo).length,nb=$('#nNovo');nb.hidde
 const av=$('#redeAv');av.hidden=!(D.rede.id&&D.rede.privada&&!D.rede.varrer);if(!av.hidden)$('#redeAvT').textContent='Rede nova: '+D.rede.nome+'. Estou só medindo a conexão. Procurar aparelhos aqui só é correto se a rede é sua ou se quem a administra permitiu.';
 const ns=D.seguranca.itens.filter(x=>x.nivel==='ruim'||x.nivel==='aviso').length,sb=$('#nSeg');sb.hidden=!ns;sb.textContent=ns;
 const up=D.atualizacao;$('#upd').hidden=!up.nova;if(up.nova)$('#updT').textContent='Versão '+up.nova+' disponível (você tem a '+D.versao+'). '+(up.notas||'')+(up.erro?' Não instalada: '+up.erro+'.':'');$('#updBtn').hidden=!up.nova;
+const au=$('#atuTxt'),ab=$('#btnAtuAgora'),busc=rodando('atualizacao')||rodando('atualizar');ab.hidden=!up.nova;ab.disabled=busc;
+au.textContent=busc?(up.nova?'Instalando a versão '+up.nova+'… a Sentinela reinicia sozinha e a janela abre de novo.':'Procurando…'):up.nova?('Versão '+up.nova+' encontrada.'+(up.erro?' Não instalada: '+up.erro:'')):up.checado?('Você já está na versão mais recente ('+D.versao+'). Última verificação: '+up.checado.slice(11,16)+'.'):'';
 $('#tgOn').textContent=D.tg?'Alertas ligados':'Alertas desligados';$('#tgDot').style.background=D.tg?css('--ac'):css('--mut')}
 function barras(p){const d=el('div','bars');d.setAttribute('role','img');const n=p>=75?4:p>=50?3:p>=25?2:1;d.setAttribute('aria-label','Sinal Wi-Fi '+p+'%');[8,12,17,22].forEach((h,i)=>{const b=el('i',i<n?'on':'');b.style.height=h+'px';d.append(b)});return d}
 const IC={internet:'<path d="M2 12h20M12 2a15 15 0 0 1 0 20M12 2a15 15 0 0 0 0 20"/><circle cx="12" cy="12" r="10"/>',roteador:'<rect x="3" y="14" width="18" height="6" rx="2"/><path d="M7 17h.01M11 17h.01M8 11a6 6 0 0 1 8 0M5.5 8.5a10 10 0 0 1 13 0"/>',aparelhos:'<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>',seguranca:'<path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/><path d="M9 12l2 2 4-4"/>'};
@@ -7773,7 +7780,8 @@ $('#dnsAuto').onchange=e=>post('/api/dns-auto',{ligado:e.target.checked}).then((
 $('#btnDns').onclick=()=>rodar_('/api/dns-teste','Testando o DNS…');
 $('#btnCarga').onclick=()=>rodar_('/api/carga-teste','Teste iniciado.');
 $('#rcBtn').onclick=()=>post('/api/rot-carga-teste').then(r=>{rcMsg=r.erro||(r.ok===false?'Já está testando.':'');aviso(rcMsg||'Teste iniciado: a internet vai ficar ocupada por alguns segundos.');rotCarga();setTimeout(ciclo,300);setTimeout(ciclo,2500)});
-$('#btnAtual').onclick=()=>rodar_('/api/atualizacao','Procurando…');
+$('#btnAtual').onclick=()=>post('/api/atualizacao').then(r=>{aviso(r.erro||(r.ok===false?'Já está em andamento.':'Procurando atualização… se houver, instalo e reinicio sozinha.'));[300,2500,6000].forEach(t=>setTimeout(ciclo,t))});
+$('#btnAtuAgora').onclick=()=>post('/api/atualizar-agora').then(r=>{aviso(r.ok?'Instalando… a Sentinela vai reiniciar sozinha.':(r.erro||'Não consegui.'));[300,2500].forEach(t=>setTimeout(ciclo,t))});
 $('#updBtn').onclick=()=>post('/api/atualizar-agora').then(r=>aviso(r.ok?'Instalando… a Sentinela vai reiniciar sozinha.':(r.erro||'Não consegui.')));
 let sair=0;$('#btnSair').onclick=async()=>{const b=$('#btnSair');if(!sair){sair=setTimeout(()=>{sair=0;b.textContent='Fechar o programa por completo'},4000);b.textContent='Clique de novo para confirmar';return}
 await post('/api/encerrar');document.title='Sentinela encerrada';document.body.textContent='Sentinela encerrada. Pode fechar esta janela.'};

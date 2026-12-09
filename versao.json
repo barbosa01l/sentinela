@@ -1,18 +1,18 @@
 {
-  "versao": "9.9",
-  "notas": "Verificação diária das ferramentas com aviso no Telegram; CPU e NAT mais fiéis.",
+  "versao": "9.10",
+  "notas": "Botão de atualização: procura, instala, reinicia e mostra cada etapa.",
   "arquivos": [
     {
       "nome": "painel_rede.py",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/painel_rede.py",
-      "sha256": "f370487b2f9690267cc67f7e5031737ff2f94b061115f15367bed41ba989e8e3",
-      "assinatura": "8ef91ff66858de2ec2c5fa06d3cd29e5664a451cc4879df25bb9192598bc95ca0075172ece8746ed9515057e030be4ed44c80d47b8f16ba52106d09203d5b20b"
+      "sha256": "5ff49c7e1d6ba3c27cd3b2cf2af6fe84f783f1c07a3b407a2472b48c402093a3",
+      "assinatura": "ef38d9b6ac2c82695143682d58841f8ad27737d2b6c7dc6a0727d1375b984e2bb2531a52d3118a46ce5d6bcef1b560449d4657d25d9dd7f8ad4b9939a30b0d00"
     },
     {
       "nome": "fabricantes.bin",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/fabricantes.bin",
       "sha256": "acc8b9048c7ed14e4b44dee5fe1a704598c6b55607eda7ea8fead4ba3d363b9d",
-      "assinatura": "3667363d4373997465b9947d6ec351c8bf5a42c016e76dcb50ac4633fef88fc53651dcf6c0df25d3334144ec7cc4cb414a1318a535dc83f96d180e36b5226802"
+      "assinatura": "882124fca1f1c2abcf324cad4daacc873c28726daad2a9e72f744f5b43609dc5ec038495b44fa2652417b709d328b4a42148dd4250774d1f69c605361728a607"
     }
   ]
 }
