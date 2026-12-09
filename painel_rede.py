@@ -16,7 +16,7 @@ try:
 except ImportError:
     winsound = None
 
-VERSAO = "8.8"
+VERSAO = "8.9"
 NOME = "Sentinela"
 INTERVALO_PING = 3      # segundos entre medições
 INTERVALO_SCAN = 60     # segundos entre varreduras de aparelhos
@@ -47,8 +47,8 @@ vel_estado = {"rodando": False, "erro": ""}
 vel_evt = threading.Event()
 dren_lock = threading.Lock()
 q_est = {"falhas": 0}
-MAC = re.compile(r"^([0-9a-f]{2}(-[0-9a-f]{2}){5}|este-pc)$")
-HOST = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,59}$")
+MAC = re.compile(r"^([0-9a-f]{2}(-[0-9a-f]{2}){5}|este-pc)\Z")
+HOST = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,59}\Z")
 ARQ_E = os.path.join(BASE, "eventos.json")
 ARQ_S = os.path.join(BASE, "sessao.json")
 ARQ_REDES = os.path.join(BASE, "redes.json")
@@ -114,7 +114,7 @@ def tcp(host, porta=443):
         return None
 
 
-IP_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){3}$")
+IP_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){3}\Z")
 
 
 def resiliente(f):
@@ -351,7 +351,7 @@ def proteger(txt):
         try:
             return "w:" + base64.b64encode(_dpapi(txt.encode(), "CryptProtectData")).decode()
         except Exception:
-            pass
+            log("seguranca", "Não consegui cifrar um segredo com a conta do Windows; ele ficou guardado sem cifra na pasta protegida.")
     return "p:" + txt
 
 
@@ -605,7 +605,7 @@ def link_pc():
              "@{nome=$a.Name;desc=$a.InterfaceDescription;rx=[int64]$a.ReceiveLinkSpeed;tx=[int64]$a.TransmitLinkSpeed;tipo=[string]$a.PhysicalMediaType}|ConvertTo-Json -Compress}catch{}", 15)
     try:
         j = json.loads(out[out.index("{"):out.rindex("}") + 1])
-        v = {"nome": re.sub(r"[\x00-\x1f]", "", str(j.get("desc") or j.get("nome") or ""))[:60], "rx": round((j.get("rx") or 0) / 1e6) or None,
+        v = {"nome": re.sub(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]", "", str(j.get("desc") or j.get("nome") or ""))[:60], "rx": round((j.get("rx") or 0) / 1e6) or None,
              "tx": round((j.get("tx") or 0) / 1e6) or None, "tipo": str(j.get("tipo") or "")[:30]}
     except ValueError:
         v = {}
@@ -732,7 +732,7 @@ def acao(caminho, d, eu=None):
             return {"erro": "mac inválido"}
         with lock:
             if mac in disp:
-                novo_nome = re.sub(r"[\x00-\x1f]", "", str(d.get("nome", "")))[:40]
+                novo_nome = re.sub(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]", "", str(d.get("nome", "")))[:40]
                 if novo_nome and novo_nome != disp[mac].get("nome", ""):
                     linha_aparelho(disp[mac], "Renomeado para " + novo_nome)
                 disp[mac]["nome"] = novo_nome
@@ -815,12 +815,12 @@ def acao(caminho, d, eu=None):
         novo["lento_n"] = lim("lento_n", 2, 10) if "lento_n" in d else conf("lento_n")
         novo["lento_avisado"] = conf("lento_avisado")
         novo["plano"] = lim("plano", 0, 10000) if "plano" in d else conf("plano")
-        novo["operadora"] = re.sub(r"[\x00-\x1f<>&\"']", "", str(d.get("operadora", conf("operadora")))).strip()[:40]
+        novo["operadora"] = re.sub(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069<>&\"']", "", str(d.get("operadora", conf("operadora")))).strip()[:40]
         url = str(d.get("url_versao", conf("url_versao"))).strip()
-        novo["url_versao"] = url if re.match(r"^https://[\w.-]+(:\d+)?/[\w./%~+-]{0,200}$", url) else ""
+        novo["url_versao"] = url if re.match(r"^https://[\w.-]+(:\d+)?/[\w./%~+-]{0,200}\Z", url) else ""
         ex, usados = [], set(BASE_ALVOS)
         for e in list(d.get("extras", []))[:5]:
-            nome = re.sub(r"[\x00-\x1f]", "", str(e["nome"])).strip().lstrip("=+-@")[:30]
+            nome = re.sub(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]", "", str(e["nome"])).strip().lstrip("=+-@")[:30]
             host = str(e["host"]).strip()
             if nome and nome not in usados and HOST.match(host):
                 ex.append({"nome": nome, "host": host})
@@ -834,7 +834,7 @@ def acao(caminho, d, eu=None):
         return {"ok": True}
     if caminho == "/api/config":
         tok, chat = str(d["token"]).strip(), str(d["chat"]).strip()
-        if not (re.match(r"^\d{5,}:[A-Za-z0-9_-]{30,}$", tok) and re.match(r"^-?\d{3,}$", chat)):
+        if not (re.match(r"^\d{5,}:[A-Za-z0-9_-]{30,}\Z", tok) and re.match(r"^-?\d{3,}\Z", chat)):
             return {"erro": "Token ou chat id com formato inválido. Confira se copiou inteiro."}
         cfg["tg_token"], cfg["tg_chat"] = proteger(tok), chat
         salvar_json(ARQ_CFG, cfg, True)
@@ -1022,7 +1022,7 @@ def acao(caminho, d, eu=None):
         i = str(d["id"])
         if i not in redes_conh:
             return {"erro": "rede desconhecida"}
-        nome = re.sub(r"[\x00-\x1f<>]", "", str(d.get("nome", ""))).strip()[:40]
+        nome = re.sub(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069<>]", "", str(d.get("nome", ""))).strip()[:40]
         if not nome:
             return {"erro": "dê um nome"}
         redes_conh[i]["nome"] = nome
@@ -1216,7 +1216,7 @@ def dados_pc():
         if time.time() - _nome_con["t"] > 60:
             out = ps("try{$i=[int](Get-NetRoute -DestinationPrefix '0.0.0.0/0'|sort RouteMetric|select -First 1).InterfaceIndex;"
                      "(Get-NetConnectionProfile -InterfaceIndex $i).Name}catch{}", 12).strip().splitlines()
-            _nome_con.update(t=time.time(), v=re.sub(r"[\x00-\x1f]", "", out[0])[:60] if out else "")
+            _nome_con.update(t=time.time(), v=re.sub(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]", "", out[0])[:60] if out else "")
         pc["conexao"] = _nome_con["v"]
     pc["tipo"] = "Wi-Fi" if pc["wifi"] else "Cabo"
     return pc
@@ -1309,9 +1309,9 @@ def trocar_rede(d):
         perfil["id"] = pid
         info.update(gateway=d["gw"], ip=d["ip"], rede=str(d["rede"]) if d["rede"] else None, perfil=pid, arp_alerta="")
         if migrar and pid:
-            salvar_json(arq_disp(), ler_json(ARQ_DISP, {}))
+            salvar_json(arq_disp(), limpar_disp(ler_json(ARQ_DISP, {})))
         disp.clear()
-        disp.update(ler_json(arq_disp(), {}))  # sem rede identificada, usa a lista antiga (compatibilidade)
+        disp.update(limpar_disp(ler_json(arq_disp(), {})))  # sem rede identificada, usa a lista antiga (compatibilidade)
         for x in disp.values():
             x["online"] = False
         seg.update(itens=[], nota=None, quando=None)
@@ -1588,10 +1588,14 @@ def pasta_protegida():
     return None if not out.strip() else not acl_aberta(out)
 
 
+SEM_CTRL = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]")
+
+
 def notificar(titulo, texto):
     """Aviso no canto da tela do Windows (balão). O texto vai por variável de ambiente, nunca na linha de comando."""
     if not WIN or not conf("notif_win"):
         return
+    titulo, texto = SEM_CTRL.sub(" ", str(titulo)), SEM_CTRL.sub(" ", str(texto))
 
     def corpo():
         script = ("Add-Type -AssemblyName System.Windows.Forms,System.Drawing;"
@@ -1601,7 +1605,7 @@ def notificar(titulo, texto):
         try:
             subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], timeout=30,
                            creationflags=SEM_JANELA, env={**os.environ, "PAINEL_T": titulo[:60], "PAINEL_X": texto[:250]})
-        except (subprocess.TimeoutExpired, OSError):
+        except (subprocess.TimeoutExpired, OSError, ValueError):
             pass
     threading.Thread(target=corpo, daemon=True).start()
 
@@ -1630,7 +1634,7 @@ def privado(mac):
 
 
 def fabricante(mac):
-    if not re.match(r"^([0-9a-f]{2}-){5}[0-9a-f]{2}$", mac or "") or privado(mac):
+    if not re.match(r"^([0-9a-f]{2}-){5}[0-9a-f]{2}\Z", mac or "") or privado(mac):
         return ""
     return _oui.get(int(mac[:8].replace("-", ""), 16), "")
 
@@ -1751,7 +1755,7 @@ def ler_upnp(xml):
     """Nome, fabricante e modelo do aparelho a partir do XML de descrição UPnP (sem interpretar XML)."""
     def campo(t):
         m = re.search(r"<%s>([^<]{1,80})</%s>" % (t, t), xml)
-        return re.sub(r"[\x00-\x1f<>&]", "", m.group(1)).strip() if m else ""
+        return re.sub(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069<>&]", "", m.group(1)).strip() if m else ""
     return {"nome": campo("friendlyName"), "fab": campo("manufacturer"), "modelo": campo("modelName")}
 
 
@@ -1779,13 +1783,21 @@ def ssdp_descobrir(rede, espera=3.0):
     return achados
 
 
+class _SemRedirecionar(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None  # um aparelho da rede não manda a Sentinela buscar outro endereço
+
+
+_abrir_lan = urllib.request.build_opener(urllib.request.ProxyHandler({}), _SemRedirecionar).open
+
+
 def baixar_descricao(ip, location):
     """Baixa o XML de descrição UPnP, só se ele estiver no próprio aparelho (mesmo IP) e for http."""
     u = urlsplit(location or "")
     if u.scheme != "http" or u.hostname != ip or (u.port or 80) not in range(1, 65536):
         return {}
     try:
-        with urllib.request.urlopen(urllib.request.Request(location, headers=UA), timeout=2) as f:
+        with _abrir_lan(urllib.request.Request(location, headers=UA), timeout=2) as f:
             return ler_upnp(f.read(65536).decode("utf-8", "ignore"))
     except Exception:
         return {}
@@ -1810,15 +1822,15 @@ def sonda_portas(ip):
 
 def ler_titulo(html, cab_server=""):
     m = re.search(r"<title[^>]*>([^<]{1,80})", html, re.I)
-    t = re.sub(r"[\x00-\x1f<>&\"']", "", m.group(1)).strip() if m else ""
-    return t[:60] or re.sub(r"[\x00-\x1f<>&\"']", "", cab_server)[:40]
+    t = re.sub(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069<>&\"']", "", m.group(1)).strip() if m else ""
+    return t[:60] or re.sub(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069<>&\"']", "", cab_server)[:40]
 
 
 def sonda_web(ip, portas):
     if 80 not in portas:
         return ""
     try:
-        with urllib.request.urlopen(urllib.request.Request(f"http://{ip}/", headers=UA), timeout=2) as f:
+        with _abrir_lan(urllib.request.Request(f"http://{ip}/", headers=UA), timeout=2) as f:
             return ler_titulo(f.read(8192).decode("utf-8", "ignore"), f.headers.get("Server", ""))
     except Exception as e:
         cab = getattr(e, "headers", None)
@@ -1908,7 +1920,7 @@ GRUPO_MAX = 24
 
 def limpar_grupo(txt):
     """Nome de grupo/etiqueta: sem caracteres de controle, espaços repetidos juntos, até 24 letras. Função pura."""
-    return re.sub(r"\s+", " ", re.sub(r"[\x00-\x1f\x7f<>]", "", str(txt or ""))).strip()[:GRUPO_MAX]
+    return re.sub(r"\s+", " ", re.sub(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069\x7f<>]", "", str(txt or ""))).strip()[:GRUPO_MAX]
 
 
 def linha_aparelho(d, texto, t=None):
@@ -3168,7 +3180,7 @@ def instalar_atualizacao():
 ferr = {"trace": None, "conex": None, "rede": None}
 ARQ_IPPUB = os.path.join(BASE, "ippub.json")
 ippub = {"ip": "", "pais": "", "colo": "", "quando": "", "hist": [], "erro": ""}
-HOST_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,79}$")
+HOST_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,79}\Z")
 RISCO_PORTAS = {21, 23, 1337, 3389, 4444, 5900, 6667, 31337}
 
 
@@ -3900,10 +3912,10 @@ def juntar_inicio(dados):
     for it in dados if isinstance(dados, list) else [dados]:
         if not isinstance(it, dict):
             continue
-        nome = re.sub(r"[\x00-\x1f]", "", str(it.get("n", "")))[:80]
+        nome = re.sub(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]", "", str(it.get("n", "")))[:80]
         if not nome or it.get("o") not in RUN_KEYS:
             continue
-        cmd = re.sub(r"[\x00-\x1f]", "", str(it.get("c", "")))[:120]
+        cmd = re.sub(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]", "", str(it.get("c", "")))[:120]
         out.append({"nome": nome, "origem": it["o"], "comando": cmd, "ativo": not bool(it.get("d"))})
     return out
 
@@ -4286,9 +4298,9 @@ def limpar_servicos(itens):
     for e in itens[:MAX_SERV]:
         if not isinstance(e, dict):
             continue
-        nome = re.sub(r"[\x00-\x1f]", "", str(e.get("nome", ""))).strip().lstrip("=+-@")[:30]
+        nome = re.sub(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]", "", str(e.get("nome", ""))).strip().lstrip("=+-@")[:30]
         host = str(e.get("host", "")).strip()
-        grupo = re.sub(r"[\x00-\x1f<>&\"']", "", str(e.get("grupo", ""))).strip().lstrip("=+-@")[:20]
+        grupo = re.sub(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069<>&\"']", "", str(e.get("grupo", ""))).strip().lstrip("=+-@")[:20]
         try:
             porta = int(e.get("porta") or 0)
         except (TypeError, ValueError, OverflowError):
@@ -4449,14 +4461,14 @@ def web_assinatura(ip):
         if not ipaddress.ip_address(ip).is_private:
             return ""
         try:
-            r = urllib.request.urlopen(urllib.request.Request(f"http://{ip}/", headers=UA), timeout=3)
+            r = _abrir_lan(urllib.request.Request(f"http://{ip}/", headers=UA), timeout=3)
             cab, corpo = r.headers, r.read(4096)
         except urllib.error.HTTPError as e:
             cab, corpo = e.headers, e.read(4096)
     except (OSError, ValueError):
         return ""
     t = re.search(r"<title[^>]*>(.*?)</title>", corpo.decode("utf-8", "ignore"), re.I | re.S)
-    return re.sub(r"[\x00-\x1f]", " ", f"{cab.get('Server', '')}|{t.group(1).strip() if t else ''}").strip("| ")[:100]
+    return re.sub(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]", " ", f"{cab.get('Server', '')}|{t.group(1).strip() if t else ''}").strip("| ")[:100]
 
 
 def foto_roteador():
@@ -4665,7 +4677,7 @@ def reiniciar_conexao():
     res = ler_json(ARQ_REP, [])
     r0 = next((x for x in res if isinstance(x, dict) and x.get("n") == "adaptador"), {}) if isinstance(res, list) else {}
     placa_ok = bool(r0.get("ok"))
-    nome = re.sub(r"[\x00-\x1f]", "", str(r0.get("nome") or ""))[:40]
+    nome = re.sub(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]", "", str(r0.get("nome") or ""))[:40]
     ini, voltou = time.time(), None
     while time.time() - ini < 40:
         if ping("1.1.1.1", 1000) is not None:
@@ -4934,6 +4946,116 @@ def montar_ocorr():
     return {"r1": resumo_ocorr(qs, ls, 1), "r7": resumo_ocorr(qs, ls, 7), "r30": resumo_ocorr(qs, ls, 30), "itens": itens[:60]}
 
 
+# ---------- arquivos de dados: só entra o que tem o formato certo ----------
+def _data_ok(t):
+    try:
+        datetime.strptime(t, FMT_T)
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+def _escalar(v):
+    """Texto curto, número comum, booleano ou nada. Qualquer outra coisa vira None."""
+    if isinstance(v, bool) or v is None:
+        return v
+    if isinstance(v, (int, float)):
+        return v if v == v and abs(v) < 1e15 else None
+    return v[:200] if isinstance(v, str) else None
+
+
+def limpar_queda(q):
+    """Queda do arquivo, com os tipos conferidos, ou None se estiver estragada. Função pura."""
+    if not isinstance(q, dict) or not _data_ok(q.get("inicio")):
+        return None
+    listas = lambda v: [str(x)[:40] for x in v[:20]] if isinstance(v, list) else []
+    antes = q.get("antes") if isinstance(q.get("antes"), dict) else {}
+    num = lambda v: v if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and abs(v) < 1e9 else None
+    sinal = num(q.get("sinal"))
+    return {"inicio": q["inicio"], "fim": q["fim"] if _data_ok(q.get("fim")) else None,
+            "tipo": "roteador" if q.get("tipo") == "roteador" else "internet",
+            "falhou": listas(q.get("falhou")), "ok": listas(q.get("ok")),
+            "antes": {k: num(antes.get(k)) for k in ("rot_perda", "rot_ms", "ext_perda", "ext_ms")},
+            "conexao": q["conexao"][:20] if isinstance(q.get("conexao"), str) else None, "sinal": sinal,
+            **({"obs": q["obs"]} if q.get("obs") in ("fechada", "repouso", "reinicio") else {})}
+
+
+def limpar_lent(x):
+    if not isinstance(x, dict) or not _data_ok(x.get("inicio")) or not _data_ok(x.get("fim")):
+        return None
+    num = lambda v: v if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and abs(v) < 1e9 else None
+    return {"inicio": x["inicio"], "fim": x["fim"], "pico": num(x.get("pico")) or 0, "conexao": x["conexao"][:20] if isinstance(x.get("conexao"), str) else None, "sinal": num(x.get("sinal"))}
+
+
+def limpar_acesso(a):
+    if not isinstance(a, dict):
+        return None
+    return {k: str(a.get(k, ""))[:40] for k in ("quando", "tipo", "usuario", "pc")}
+
+
+def limpar_lista(bruto, f, maximo):
+    return [x for x in (f(i) for i in (bruto if isinstance(bruto, list) else [])) if x is not None][-maximo:]
+
+
+def limpar_evento(e):
+    if not isinstance(e, dict) or not isinstance(e.get("texto"), str):
+        return None
+    return {"quando": str(e.get("quando", ""))[:19], "tipo": str(e.get("tipo", ""))[:20], "texto": e["texto"][:800]}
+
+
+def limpar_teste_vel(v):
+    if not isinstance(v, dict) or not _data_ok(v.get("data")):
+        return None
+    return {k: _escalar(x) for k, x in v.items() if isinstance(k, str) and len(k) < 30}
+
+
+def limpar_serv_hist(d):
+    saida = {}
+    for k, h in (d.items() if isinstance(d, dict) else []):
+        if isinstance(k, str) and isinstance(h, dict):
+            qs = [{"inicio": q["inicio"], "fim": q["fim"] if _data_ok(q.get("fim")) else None} for q in (h.get("quedas") if isinstance(h.get("quedas"), list) else [])
+                  if isinstance(q, dict) and _data_ok(q.get("inicio"))]
+            saida[k[:80]] = {"desde": h["desde"] if _data_ok(h.get("desde")) else agora(), "quedas": qs[-200:]}
+    return saida
+
+
+def limpar_redes(d):
+    saida = {}
+    for k, v in (d.items() if isinstance(d, dict) else []):
+        if not (isinstance(k, str) and isinstance(v, dict)):
+            continue
+        v = dict(v)
+        for c in ("nome", "ssid", "gw", "gw_mac", "primeira", "ultima", "senha_trocada"):
+            if not isinstance(v.get(c, ""), str):
+                v[c] = ""
+        v["nome"] = (v.get("nome") or k)[:40]
+        v["varrer"] = bool(v.get("varrer"))
+        if not isinstance(v.get("lista", []), list):
+            v["lista"] = []
+        if "rot_base" in v and not isinstance(v["rot_base"], dict):
+            v.pop("rot_base")
+        saida[k[:80]] = v
+    return saida
+
+
+def limpar_disp(d):
+    """Só aparelhos com endereço físico válido e dados do tipo certo nos campos principais."""
+    saida = {}
+    for m, x in (d.items() if isinstance(d, dict) else []):
+        if not (isinstance(m, str) and MAC.match(m) and isinstance(x, dict)):
+            continue
+        x = dict(x)
+        for k in ("ip", "nome", "host", "nb", "mdns", "upnp_nome", "upnp_fab", "fab", "modelo", "tipo", "tipo_motivo", "tipo_manual", "grupo", "web", "primeira", "ultima"):
+            if k in x and not isinstance(x[k], str):
+                x[k] = ""
+        for k in ("pres", "lat_hist", "portas", "linha", "macs_antigos"):
+            if k in x and not isinstance(x[k], list):
+                x[k] = []
+        x["ip"] = x.get("ip", "") if isinstance(x.get("ip", ""), str) else ""
+        saida[m] = x
+    return saida
+
+
 def montar_historia(eventos_, quedas_, limite=80):
     """Junta quedas e eventos numa linha do tempo, cada item com o 'por quê' quando se sabe. Função pura."""
     itens = []
@@ -5145,7 +5267,7 @@ ARQ_USU = os.path.join(BASE, "usuarios.json")
 ARQ_SENHA = os.path.join(BASE, "senha.json")      # só serve para migrar a senha única das versões 7.x
 SESSOES_MAX = 40             # a sessão só cai ao sair, trocar a senha, ser removida ou fechar o programa
 PAINEL_SENHA_MIN, PAINEL_SENHA_MAX, PAINEL_SENHA_ITER = 8, 128, 600_000
-NOME_USU = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,31}$")
+NOME_USU = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,31}\Z")
 PAPEIS = {"admin": "Administrador", "leitura": "Só visualizar"}
 SO_LEITURA_OK = {"/api/sair", "/api/painel-trocar", "/api/tema", "/api/atividade", "/api/totp-iniciar", "/api/totp-ativar", "/api/totp-desativar"}
 ROTAS_USU = {"/api/usuario-criar", "/api/usuario-remover", "/api/usuario-papel", "/api/usuario-senha", "/api/recuperacao-nova",
@@ -5387,7 +5509,7 @@ def conta_valida(u):
         if not NOME_USU.match(nome) or u.get("papel") not in PAPEIS:
             return None
         bytes.fromhex(str(u["sal"])); bytes.fromhex(str(u["hash"])); it = int(u["it"])
-        if not 1000 <= it <= 5_000_000 or not 16 <= len(str(u["sal"])) <= 128 or not 32 <= len(str(u["hash"])) <= 128:
+        if not min(100_000, PAINEL_SENHA_ITER) <= it <= 5_000_000 or not 16 <= len(str(u["sal"])) <= 128 or not 32 <= len(str(u["hash"])) <= 128:
             return None
     except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
         return None
@@ -5901,7 +6023,8 @@ class H(BaseHTTPRequestHandler):
         pass
 
     def host_ok(self):  # bloqueia ataques de outros sites (DNS rebinding)
-        return self.headers.get("Host", "") in (f"127.0.0.1:{PORTA[0]}", f"localhost:{PORTA[0]}")
+        hs = self.headers.get_all("Host") or []  # exatamente um Host: dois cabeçalhos é tentativa de enganar a conferência
+        return len(hs) == 1 and hs[0] in (f"127.0.0.1:{PORTA[0]}", f"localhost:{PORTA[0]}")
 
     def cookie_ok(self):
         for parte in self.headers.get("Cookie", "").split(";"):
@@ -6006,7 +6129,7 @@ class H(BaseHTTPRequestHandler):
             tam = 99999
         if tam < 0:
             tam = 99999
-        base_ok = (self.host_ok() and self.cookie_ok()
+        base_ok = (self.host_ok() and self.cookie_ok() and "Transfer-Encoding" not in self.headers
                    and self.headers.get("Content-Type", "").startswith("application/json")
                    and self.headers.get("Sec-Fetch-Site", "same-origin") in ("same-origin", "none")
                    and origem in (None, f"http://127.0.0.1:{PORTA[0]}", f"http://localhost:{PORTA[0]}"))
@@ -6072,6 +6195,9 @@ class H(BaseHTTPRequestHandler):
             r = {"erro": "dados inválidos"}
         except OSError:
             r = {"erro": "Não consegui gravar no disco."}
+        except Exception as e:  # nenhum erro inesperado deixa o painel sem resposta nem mostra detalhes por fora
+            log("sistema", f"Erro interno em {caminho[:40]}: {type(e).__name__}.")
+            r = {"erro": "Erro interno. Tente de novo."}
         self.enviar(json.dumps(r).encode(), "application/json")
 
 
@@ -6118,7 +6244,8 @@ details{font-size:13.5px;color:var(--mut)}summary{cursor:pointer}
 <label class="chk" style="margin:10px 0"><input type="checkbox" id="cvOk">Anotei e guardei a chave</label>
 <button class="p" id="cvGo" type="button" disabled style="width:100%">Continuar</button>
 </div>
-</main><script nonce="__NONCE__">
+</main><script nonce="__NONCE__">try{if(location.search)history.replaceState(null,'',location.pathname)}catch(e){}
+
 const modo0='__MODO__',$=s=>document.querySelector(s),ent=$('#ent');
 let modo=modo0;
 function tela(){const c=modo==='criar',r=modo==='recuperar',b=modo0==='bloqueado';
@@ -6651,7 +6778,8 @@ tbody tr{transition:background .12s}tbody tr:hover{background:var(--soft)}
 <div class="row" style="margin-top:20px"><button class="btn" id="btnAjustes">Salvar configurações</button></div>
 <h3 style="margin-top:34px">Privacidade</h3><div class="mut" style="max-width:64ch">Tudo fica só neste computador. Nada é enviado para fora, exceto os avisos do Telegram (se você ligar), o teste de velocidade e a consulta do IP público (ao site da Cloudflare). Os nomes dos aparelhos e as configurações não são apagados.</div>
 <div class="row" style="margin-top:10px"><button class="btn bad" id="btnLimpar">Apagar histórico e registro</button><button class="btn sec" id="btnSair">Fechar o programa por completo</button></div></section>
-</main><div id="toast" role="status" aria-live="polite"></div><script nonce="__NONCE__">
+</main><div id="toast" role="status" aria-live="polite"></div><script nonce="__NONCE__">try{if(location.search)history.replaceState(null,'',location.pathname)}catch(e){}
+
 const $=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)];
 const el=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x!==undefined)e.textContent=x;return e};
 let TK='__TOKEN__';
@@ -6702,7 +6830,7 @@ return[0,'Sua conexão está estável','Sem perda relevante e com latência baix
 const ICONES={phone:'<rect x="7" y="2" width="10" height="20" rx="2.5"/><path d="M11 18h2"/>',tv:'<rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8M12 17v4"/>',pc:'<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M2 20h20"/>',router:'<rect x="3" y="14" width="18" height="6" rx="2"/><path d="M7 17h.01M12 14V9M8.5 6.5a5 5 0 0 1 7 0"/>',print:'<path d="M7 9V3h10v6M7 17H4v-7h16v7h-3"/><rect x="7" y="14" width="10" height="7"/>',outro:'<circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16.5h.01"/>'};
 Object.assign(ICONES,{camera:'<rect x="2" y="7" width="14" height="10" rx="2"/><path d="M16 11l6-3v8l-6-3"/>',console:'<rect x="2" y="8" width="20" height="9" rx="4"/><path d="M7 12.5h3M8.5 11v3M15 12h.01M17.5 13h.01"/>',speaker:'<rect x="6" y="2" width="12" height="20" rx="3"/><circle cx="12" cy="14" r="3"/><path d="M12 6h.01"/>',iot:'<path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-4 10.5c.8.8 1 1.5 1 2.5h6c0-1 .2-1.7 1-2.5A6 6 0 0 0 12 3z"/>',nas:'<rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="3" y="14" width="18" height="6" rx="1.5"/><path d="M7 7h.01M7 17h.01"/>',rede:'<rect x="2" y="9" width="20" height="7" rx="2"/><path d="M6 12.5h.01M10 12.5h.01M14 12.5h.01M18 12.5h.01"/>'});
 const TIPO_ICONE={celular:'phone',computador:'pc',tv:'tv',impressora:'print',roteador:'router',camera:'camera',console:'console',assistente:'speaker',iot:'iot',armazenamento:'nas',rede:'rede',outro:'outro'};
-function icone(k){const d=el('div','av');d.innerHTML='<svg viewBox="0 0 24 24" aria-hidden="true">'+(ICONES[k]||ICONES.outro)+'</svg>';return d}
+function icone(k){const d=el('div','av');d.innerHTML='<svg viewBox="0 0 24 24" aria-hidden="true">'+(Object.prototype.hasOwnProperty.call(ICONES,k)?ICONES[k]:ICONES.outro)+'</svg>';return d}
 const tipoChave=(v,i)=>v.meu?'computador':v.ip===i.gateway?'roteador':(v.tipo||'outro');
 const tipo=(v,i)=>TIPO_ICONE[tipoChave(v,i)]||'outro';
 const nomeTipo=(v,i)=>(D.tipos||{})[tipoChave(v,i)]||''
@@ -7249,8 +7377,8 @@ def main():
     if cfg.get("usuarios_ok") and not tem_usuarios():
         log("seguranca", "O arquivo de usuários não foi encontrado: o acesso ao painel ficou bloqueado até usar a chave de recuperação.")
         avisar("O arquivo de usuários da Sentinela sumiu. O painel só abre com a chave de recuperação do administrador.", "seguranca")
-    redes_conh.update(ler_json(ARQ_REDES, {}))
-    eventos.extend(ler_json(ARQ_E, []))
+    redes_conh.update(limpar_redes(ler_json(ARQ_REDES, {})))
+    eventos.extend(limpar_lista(ler_json(ARQ_E, []), limpar_evento, 500))
     try:
         _ip = ler_json(ARQ_IPPUB, {})
         if isinstance(_ip, dict):
@@ -7258,13 +7386,13 @@ def main():
             ippub["hist"] = [h for h in _ip.get("hist", []) if isinstance(h, dict)][-30:]
     except Exception:
         pass
-    acessos.extend([a for a in ler_json(ARQ_ACESSO, []) if isinstance(a, dict)][-300:])
-    quedas.extend(ler_json(ARQ_Q, []))
-    lentidoes.extend([x for x in ler_json(ARQ_LENT, []) if isinstance(x, dict) and x.get("inicio")][-100:])
+    acessos.extend(limpar_lista(ler_json(ARQ_ACESSO, []), limpar_acesso, 300))
+    quedas.extend(limpar_lista(ler_json(ARQ_Q, []), limpar_queda, 200))
+    lentidoes.extend(limpar_lista(ler_json(ARQ_LENT, []), limpar_lent, 100))
     fechar_quedas_orfas()
-    serv_hist.update(ler_json(ARQ_SERV, {}))
+    serv_hist.update(limpar_serv_hist(ler_json(ARQ_SERV, {})))
     fechar_orfas_serv()
-    vel.extend(ler_json(ARQ_V, []))
+    vel.extend(limpar_lista(ler_json(ARQ_V, []), limpar_teste_vel, 300))
     trocar_rede(descobrir_perfil())
     log("sistema", f"Sentinela {VERSAO} iniciada.")
     if trocou:

@@ -1,18 +1,18 @@
 {
-  "versao": "8.8",
-  "notas": "8.8: nova aba O que aconteceu (operadora ou roteador), Aparelhos em Resumo e Detalhes, a versão nova fecha a antiga sozinha, IP público corrigido.",
+  "versao": "8.9",
+  "notas": "Revisão completa de segurança: correções em validação de entradas, cabeçalhos HTTP, sondas na rede local, dados corrompidos e contas importadas.",
   "arquivos": [
     {
       "nome": "painel_rede.py",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/painel_rede.py",
-      "sha256": "c5c5369879466faeca475f4585ad723a848dec0f2f40d0e31eb9c499102b54a5",
-      "assinatura": "27177d3b5bc6c56d87a0b967e7b72ea3969300e6e42bd7a1ac53cd565c04c79c74f7d91148e47de27a8958dc67114ff1854004b2ac303aefc7fc4d6167635407"
+      "sha256": "b8eed260fd0763541b17164f01a46cad745da8b0577f4d3e3890c70e3b649220",
+      "assinatura": "7e6efd5796ceb1bf78d7c2564dcaa34199dab003502062ce60ff2e2d2be90215c417735292e72c45394b387d15d1b39c4dc81066f4ecbc0bee588083cbe73104"
     },
     {
       "nome": "fabricantes.bin",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/fabricantes.bin",
       "sha256": "acc8b9048c7ed14e4b44dee5fe1a704598c6b55607eda7ea8fead4ba3d363b9d",
-      "assinatura": "979c5c19d70c98dae2f0b3e9faf716b6490b314bb7ea1b0c91ca7f20766030718a7d87214be5919774655293d9f24d2f90719fbf3907cb93595a5b5e6711e206"
+      "assinatura": "9f1b394fb9abd8d7d1d4a5297ea1673b03a427620c36c64778c76b30a900e9b5a85179839a3547afbf808d777d0a0bd869c6ee390959ec6b261e8a79eba8c601"
     }
   ]
 }
