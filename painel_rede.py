@@ -16,7 +16,7 @@ try:
 except ImportError:
     winsound = None
 
-VERSAO = "9.12"
+VERSAO = "9.13"
 NOME = "Sentinela"
 INTERVALO_PING = 3      # segundos entre medições
 INTERVALO_SCAN = 60     # segundos entre varreduras de aparelhos
@@ -971,6 +971,8 @@ def acao(caminho, d, eu=None):
                 return {"erro": "Aparelho desconhecido."}
             return {"ok": em_fundo("wol", acordar, m_)}
         return {"ok": em_fundo("ippub", atualizar_ippub)}
+    if caminho == "/api/persist-agora":
+        return {"ok": em_fundo("persist", verificar_persistencia)}
     if caminho == "/api/eventos-win":
         return {"ok": em_fundo("eventos", ler_eventos_win)}
     if caminho == "/api/pc-saude":
@@ -4435,6 +4437,148 @@ def ler_saude_pc():
                    "discos": j["discos"], "top": j["top"], "achados": [{"nivel": n, "titulo": t, "texto": x} for n, t, x in avaliar_pc(j)]}
 
 
+# ---- vigia de mudanças no Windows: formas de um invasor se manter dentro do computador ----
+ARQ_PERSIST = os.path.join(BASE, "persistencia.json")
+persist = {"quando": None, "erro": "", "mudancas": [], "contagem": {}, "base_em": None}
+_persist_lock = threading.Lock()
+CAMINHO_RISCO = re.compile(r"\\appdata\\|\\temp\\|\\users\\public\\|\\programdata\\|\\downloads\\|\$recycle\.bin|\\windows\\temp\\", re.I)
+CONFIAVEL = re.compile(r"\\programdata\\microsoft\\(windows defender|windows defender advanced threat protection)\\|\\appdata\\local\\microsoft\\(onedrive|windowsapps)\\", re.I)
+COMANDO_RISCO = re.compile(r"-enc(odedcommand)?\s|frombase64string|mshta|wscript|cscript|regsvr32.*(http|/i:)|certutil.*-urlcache|bitsadmin.*/transfer|powershell.*(-w(indowstyle)?\s+hidden|downloadstring|iex)", re.I)
+
+
+def _sem_versao(c):
+    """Troca números de versão nas pastas (Defender, OneDrive...) para uma atualização normal não parecer mudança. Função pura."""
+    return re.sub(r"\d+(\.\d+){1,}(-\d+)?", "#", str(c or ""))
+
+
+def risco_comando(cmd):
+    """'alto' se o comando usa técnicas típicas de invasor; 'medio' se roda de pasta gravável pelo usuário; senão ''. Função pura."""
+    c = str(cmd or "")
+    if COMANDO_RISCO.search(c):
+        return "alto"
+    m = re.match(r'\s*"([^"]+)"|\s*(\S+)', c)
+    exe = (m.group(1) or m.group(2)) if m else ""  # só o programa que roda, não os argumentos
+    if CONFIAVEL.search(exe):
+        return ""
+    return "medio" if CAMINHO_RISCO.search(exe) else ""
+
+
+def _limpa(t, n=200):
+    return re.sub(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]", " ", str(t or "")).strip()[:n]
+
+
+def normalizar_foto(j):
+    """Aceita o JSON do PowerShell e devolve {categoria: {nome: comando}} só com texto limpo. Função pura."""
+    out = {}
+    if not isinstance(j, dict):
+        return out
+    for cat in ("inicio", "servicos", "tarefas", "usuarios", "admins"):
+        v = j.get(cat)
+        itens = [v] if isinstance(v, (dict, str)) else (v if isinstance(v, list) else [])
+        d = {}
+        for it in itens[:600]:
+            if isinstance(it, dict):
+                n, c = _limpa(it.get("n"), 120), _limpa(it.get("c"), 240)
+            elif isinstance(it, str):
+                n, c = _limpa(it, 120), ""
+            else:
+                continue
+            if n:
+                d[n] = c
+        out[cat] = d
+    return out
+
+
+def comparar_persistencia(base, atual):
+    """Compara duas fotos e lista o que apareceu ou mudou. Cada item: {tipo, nome, nivel, texto, cmd}. Função pura."""
+    mud = []
+    rotulo = {"inicio": "programa de inicialização", "servicos": "serviço do Windows", "tarefas": "tarefa agendada", "usuarios": "usuário local", "admins": "administrador"}
+    for cat, nome_cat in rotulo.items():
+        if cat not in base or cat not in atual:
+            continue  # categoria que não foi lida em uma das fotos não gera falso alarme
+        for n, c in atual[cat].items():
+            antes = base[cat].get(n)
+            novo, mudou = antes is None, antes is not None and _sem_versao(antes) != _sem_versao(c) and cat in ("inicio", "servicos", "tarefas")
+            if not (novo or mudou):
+                continue
+            r = risco_comando(c) if cat in ("inicio", "servicos", "tarefas") else ""
+            if cat == "admins":
+                nivel, tx = "ruim", f"{n} agora é administrador deste computador. Se você não fez isso, é sinal de invasão."
+            elif cat == "usuarios":
+                nivel, tx = "aviso", f"Foi criado o usuário local {n}. Se você não criou, desative-o."
+            else:
+                nivel = "ruim" if r == "alto" else "aviso"
+                tx = (f"Novo {nome_cat}: {n}" if novo else f"O {nome_cat} {n} mudou o que executa") + (f" ({c[:120]})." if c else ".")
+                if r == "alto":
+                    tx += " Usa técnicas típicas de programa malicioso."
+                elif r == "medio":
+                    tx += " Roda de uma pasta que qualquer programa pode escrever, o que é incomum para software legítimo."
+                    nivel = "aviso"
+                else:
+                    tx += " Se foi uma instalação ou atualização sua, está tudo bem."
+            mud.append({"tipo": cat, "nome": n, "nivel": nivel, "texto": tx, "cmd": c[:120]})
+    ordem = {"ruim": 0, "aviso": 1}
+    mud.sort(key=lambda m: ordem.get(m["nivel"], 2))
+    return mud
+
+
+PS_PERSIST = ("$ErrorActionPreference='SilentlyContinue';$r=@{};"
+              "$r.inicio=@(foreach($k in 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run','HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run','HKLM:\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run'){$p=Get-ItemProperty $k;if($p){$p.PSObject.Properties|?{$_.Name -notin 'PSPath','PSParentPath','PSChildName','PSDrive','PSProvider'}|%{@{n=$_.Name;c=[string]$_.Value}}}});"
+              "$r.servicos=@(Get-CimInstance Win32_Service|?{$_.PathName -and $_.PathName -notmatch '(?i)\\\\windows\\\\(system32|syswow64|servicing|microsoft\\.net)'}|%{@{n=$_.Name;c=$_.PathName}});"
+              "$r.tarefas=@(Get-ScheduledTask|?{$_.TaskPath -notmatch '^\\\\Microsoft\\\\'}|%{$a=$_.Actions|select -First 1;@{n=($_.TaskPath+$_.TaskName);c=(($a.Execute+' '+$a.Arguments).Trim())}});"
+              "$r.usuarios=@(Get-LocalUser|%{@{n=$_.Name;c=[string]$_.Enabled}});"
+              "$r.admins=@(Get-LocalGroupMember -SID S-1-5-32-544|%{@{n=[string]$_.Name}});"
+              "$r|ConvertTo-Json -Compress -Depth 4")
+
+
+def foto_persistencia():
+    out = ps(PS_PERSIST, 60)
+    try:
+        j = json.loads(out[out.index("{"):out.rindex("}") + 1])
+    except ValueError:
+        return None
+    return normalizar_foto(j)
+
+
+def verificar_persistencia(foto=None):
+    """Tira a foto, compara com a anterior e registra o que mudou. A primeira foto só cria a linha de base."""
+    foto = foto if foto is not None else foto_persistencia()
+    if not foto or not any(foto.values()):
+        persist.update(quando=agora(), erro="Não consegui ler as informações do Windows." if WIN else "Só funciona no Windows.")
+        return []
+    novas = []
+    with _persist_lock:
+        arq = ler_json(ARQ_PERSIST, {})
+        base = arq.get("base") if isinstance(arq.get("base"), dict) else None
+        hist = [m for m in arq.get("mudancas", []) if isinstance(m, dict)][-50:]
+        if base:
+            novas = comparar_persistencia(base, foto)
+            for m in novas:
+                hist.append(dict(m, quando=agora()))
+        else:
+            log("seguranca", "Vigia de mudanças do Windows: criei a linha de base (o que existe hoje neste computador).")
+        salvar_json(ARQ_PERSIST, {"base": foto, "mudancas": hist[-50:], "base_em": arq.get("base_em") or agora()})
+        persist.update(quando=agora(), erro="", mudancas=hist[-10:][::-1], base_em=arq.get("base_em") or agora(),
+                       contagem={k: len(v) for k, v in foto.items()})
+    return novas
+
+
+@resiliente
+def loop_persistencia():
+    time.sleep(150)
+    while True:
+        try:
+            if WIN:
+                for m in verificar_persistencia():
+                    txt = "Mudança no Windows deste computador: " + m["texto"]
+                    log("seguranca", txt)
+                    if m["nivel"] == "ruim" or risco_comando(m["cmd"]):
+                        avisar(txt, "seguranca")
+        except Exception as e:
+            log("sistema", f"O vigia de mudanças do Windows falhou: {str(e)[:80]}")
+        time.sleep(20 * 60)
+
+
 # ---- erros do Windows (Visualizador de Eventos), explicados em português ----
 # chave: (componente em minúsculas, número do evento). O mesmo número significa coisas diferentes em componentes diferentes.
 # valor: (nível base, título, explicação, o que fazer, nº de ocorrências a partir do qual vira "ruim" ou None)
@@ -5798,7 +5942,7 @@ def estado(sess=None):
                 "usuarios": usuarios_publico() if sess and sess.get("papel") == "admin" else [], "recup": bool(ler_recup()), "ajustes": {k: conf(k) for k in PADRAO},
                 "versao": VERSAO, "atualizacao": dict(atualiz), "seguranca": dict(seg), "otim": resumo_otim(),
                 "tipos": TIPOS_PT, "portas": PORTAS, "rede": {"id": perfil["id"], "nome": redes_conh.get(perfil["id"], {}).get("nome", ""), "varrer": varrer_liberado(), "privada": bool(info["rede"])},
-                "ferr": ({"trace": ferr["trace"], "conex": ferr["conex"], "rede": ferr["rede"], "wifi": ferr["wifi"], "dns": ferr["dns"], "mtu": ferr["mtu"], "nat": ferr["nat"], "porta": ferr["porta"], "cert": ferr["cert"], "wol": ferr["wol"], "ippub": dict(ippub)} if sess and sess.get("papel") == "admin" else None), "diag": dg, "ocorr": oc, "manut": {"lixo": manut["lixo"], "pc": manut["pc"], "inicio": manut["inicio"], "eventos": manut["eventos"], "dados": dados_res}, "redes": resumo_redes(), "roteador": resumo_roteador(), "limpeza": {"itens": list(limp["itens"]), "descricoes": {k: [v[0], v[2]] for k, v in LIMPEZAS.items()}, "rodando": "limpeza" in otim["rodando"]}}
+                "ferr": ({"trace": ferr["trace"], "conex": ferr["conex"], "rede": ferr["rede"], "wifi": ferr["wifi"], "dns": ferr["dns"], "mtu": ferr["mtu"], "nat": ferr["nat"], "porta": ferr["porta"], "cert": ferr["cert"], "wol": ferr["wol"], "ippub": dict(ippub)} if sess and sess.get("papel") == "admin" else None), "diag": dg, "ocorr": oc, "persist": dict(persist), "manut": {"lixo": manut["lixo"], "pc": manut["pc"], "inicio": manut["inicio"], "eventos": manut["eventos"], "dados": dados_res}, "redes": resumo_redes(), "roteador": resumo_roteador(), "limpeza": {"itens": list(limp["itens"]), "descricoes": {k: [v[0], v[2]] for k, v in LIMPEZAS.items()}, "rodando": "limpeza" in otim["rodando"]}}
 
 
 bloq = {"total": 0, "log_t": 0, "pend": 0}
@@ -7396,6 +7540,8 @@ h1{font-size:32px}
 <div class="acts"><button class="btn" id="sgBtn">Verificar agora</button><button class="btn sec" id="sgRel">Criar relatório</button></div></div>
 <div class="mut" style="margin:12px 0 0;max-width:72ch">As verificações leem as configurações deste computador e o que a rede mostra. Nenhuma senha é testada e nada é alterado. A nota vai de 0 a 100.</div>
 <div id="sgLista" style="margin-top:14px;display:grid;gap:10px"></div>
+<h2>Vigia de mudanças no Windows</h2><div class="card"><div class="mut" style="max-width:72ch">Invasores se mantêm dentro de um computador criando programas de inicialização, serviços, tarefas agendadas ou usuários. O Sentinela guarda uma foto do que existe hoje e avisa quando algo novo aparece. Confere a cada 20 minutos.</div>
+<div id="psRes" style="margin-top:12px;display:grid;gap:8px"></div><div class="acts" style="margin-top:12px"><button class="btn sec" id="psBtn" type="button">Verificar agora</button></div></div>
 <h2>Como a Sentinela se protege</h2><div class="card"><ul class="mut" style="padding-left:20px;max-width:75ch;display:grid;gap:4px">
 <li>Só aceita conexões deste computador, nunca da rede nem da internet.</li>
 <li>Exige uma chave de abertura e um cookie de sessão que o navegador não consegue ler.</li>
@@ -7876,7 +8022,12 @@ const rodando=k=>D.otim.rodando.includes(k);
 function botao(b,k,txt,run){const r=rodando(k);b.disabled=r;b.textContent=r?run:txt}
 function cartao(it){const c=el('div','card sg n-'+String(it.nivel||'').replace(/[^a-z]/g,'')),t=el('div','top'),d=el('span','dot2');d.style.background=css(NIV[it.nivel]||'--mut');t.append(d,el('b','',it.titulo||''));c.append(t);
 const tx=it.detalhe!==undefined?it.detalhe:it.texto;if(tx)c.append(el('div','mut',tx));if(it.dica)c.append(el('div','dica','O que fazer: '+it.dica));return c}
-function seguranca(){const s=D.seguranca,n=s.nota,run=rodando('seguranca');botao($('#sgBtn'),'seguranca','Verificar agora','Verificando…');
+function persistUI(){const P=D.persist,R=$('#psRes');R.textContent='';botao($('#psBtn'),'persist','Verificar agora','Verificando…');
+if(!P||!P.quando){R.append(el('div','mut',rodando('persist')?'Verificando…':'Ainda não verificado.'));return}
+if(P.erro){R.append(el('div','mut',P.erro));return}
+if(!P.mudancas.length)R.append(el('div','mut','Nenhuma mudança desde que o Sentinela guardou a foto ('+(P.base_em||'').slice(5,16)+'). Vigiando '+Object.values(P.contagem||{}).reduce((a,b)=>a+b,0)+' itens.'));
+P.mudancas.forEach(m=>{const d=el('div','card sg n-'+m.nivel);d.append(el('div','n',(m.quando||'').slice(5,16)+' · '+({inicio:'Inicialização',servicos:'Serviço',tarefas:'Tarefa agendada',usuarios:'Usuário',admins:'Administrador'}[m.tipo]||m.tipo)),el('div','mut',m.texto));R.append(d)})}
+function seguranca(){persistUI();const s=D.seguranca,n=s.nota,run=rodando('seguranca');botao($('#sgBtn'),'seguranca','Verificar agora','Verificando…');
 const cor=n==null?css('--mut'):n>=85?css('--ac'):n>=60?css('--warn'):css('--bad');$('#sgNota').textContent=n==null?'-':n;$('#sgNota').style.color=cor;
 $('#sgTxt').textContent=n==null?(run?'Verificando…':'Ainda não verificado'):n>=85?'Rede bem protegida':n>=60?'Há pontos de atenção':'Precisa de atenção';
 $('#sgBar').style.width=(n||0)+'%';$('#sgBar').style.background=cor;$('#sgQuando').textContent=s.quando?'Última verificação: '+s.quando.slice(5,16):'';
@@ -8006,6 +8157,7 @@ $('#btnCanal').onclick=()=>rodar_('/api/canais','Analisando o Wi-Fi…');
 $('#lxAnalisar').onclick=()=>post('/api/lixo-analisar').then(()=>setTimeout(ciclo,600));
 $('#lxLimpar').onclick=()=>{const b=$('#lxLimpar');if(!lxConf){lxConf=setTimeout(()=>{lxConf=0;lixo()},5000);b.textContent='Clique de novo para apagar';return}clearTimeout(lxConf);lxConf=0;
 post('/api/lixo-limpar',{ids:Object.keys(lxSel).filter(k=>lxSel[k])}).then(r=>{aviso(r.erro||(r.ok?'Limpando…':'Já está em andamento.'));setTimeout(ciclo,1000);setTimeout(ciclo,4000)})};
+$('#psBtn').onclick=()=>post('/api/persist-agora').then(()=>[400,3000,8000].forEach(t=>setTimeout(ciclo,t)));
 $('#evBtn').onclick=()=>post('/api/eventos-win').then(()=>[400,3000,9000].forEach(t=>setTimeout(ciclo,t)));
 $('#pcBtn').onclick=()=>post('/api/pc-saude').then(()=>setTimeout(ciclo,1500));
 $('#inBtn').onclick=()=>post('/api/inicio-listar').then(()=>setTimeout(ciclo,1500));
@@ -8284,7 +8436,7 @@ def main():
         log("seguranca", "ATENÇÃO: os arquivos do programa não conferem com os do instalador.")
     if conf("inicio_win"):
         threading.Thread(target=aplicar_inicio, args=(True,), daemon=True).start()
-    for f in (loop_trafego, loop_seg, loop_canais, loop_atualizacao, loop_dns_auto, loop_rot_vigia, loop_servicos, loop_resumo, loop_ippub, loop_autoteste, loop_certificados, loop_eventos):
+    for f in (loop_trafego, loop_seg, loop_canais, loop_atualizacao, loop_dns_auto, loop_rot_vigia, loop_servicos, loop_resumo, loop_ippub, loop_autoteste, loop_certificados, loop_eventos, loop_persistencia):
         threading.Thread(target=f, daemon=True).start()
     for f in (loop_ident, loop_scan, loop_rede):
         threading.Thread(target=f, daemon=True).start()

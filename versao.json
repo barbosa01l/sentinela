@@ -1,18 +1,18 @@
 {
-  "versao": "9.12",
-  "notas": "Novo: erros do Windows explicados em português, com aviso no Telegram.",
+  "versao": "9.13",
+  "notas": "Novo: vigia de mudanças no Windows. Avisa quando aparece programa de inicialização, serviço, tarefa agendada, usuário ou administrador novo.",
   "arquivos": [
     {
       "nome": "painel_rede.py",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/painel_rede.py",
-      "sha256": "be52913569733fe2edc57851aad8c25f379e0c683fb0677c377cf63c6bc526ef",
-      "assinatura": "aa5aff0d954e7fe22d39c9707643b4bbc582b92e4b3876a0e76eca178902bcaf6064e8e88f718da84911c68c43f0423a322a4fe7bad51914f8813d7e16734201"
+      "sha256": "cd11c6ea125bc5c1b21ff19a47a4d9dfb62268a076a7aa9f7627451174c47be7",
+      "assinatura": "e726c9f936ff159ab649c5fee021732f8aea2d0846613f2dc28d6291438edbf9db574f2bcc06c18cb33908fe354e23ce83a7a7ef1b269f13d1ed21a208829904"
     },
     {
       "nome": "fabricantes.bin",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/fabricantes.bin",
       "sha256": "acc8b9048c7ed14e4b44dee5fe1a704598c6b55607eda7ea8fead4ba3d363b9d",
-      "assinatura": "a7508a96a91d48edaf81708b67f5727f533a1d97e2f40502ba1da95714fb69e6998a5e2545f0813514148a7ac868ab11785001a99e2cd14dbf57d777a9cccc09"
+      "assinatura": "0ada0e3b90995ef1fad955af2c94b828b446ad593ed01c500ba7ebeb29bda9f47c7ac68c273f4b33321257d3be86455aa4d0a56d26f79b0099f01b85e04f6103"
     }
   ]
 }
