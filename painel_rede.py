@@ -16,7 +16,7 @@ try:
 except ImportError:
     winsound = None
 
-VERSAO = "9.14"
+VERSAO = "9.15"
 NOME = "Sentinela"
 INTERVALO_PING = 3      # segundos entre medições
 INTERVALO_SCAN = 60     # segundos entre varreduras de aparelhos
@@ -57,7 +57,7 @@ SID = secrets.token_urlsafe(24)   # cookie de sessão (HttpOnly, SameSite=Strict
 BASE_ALVOS = ["Roteador", "Google DNS (8.8.8.8)", "Cloudflare (1.1.1.1)", "Site (google.com)"]
 PADRAO = {"int_ping": 3, "int_scan": 60, "lat_alta": 150, "vel_on": True, "vel_min": 180,
           "alerta_novo": True, "alerta_queda": True, "bipe": True, "inicio_win": False, "extras": [], "tema": "escuro",
-          "notif_win": True, "segundo_plano": False, "plano": 0, "url_versao": "", "atualizar_auto": True, "dns_auto": False, "operadora": "", "servicos": [], "aprendido": [], "aviso_login": True, "resumo_on": True, "resumo_hora": 20, "resumo_ultimo": "", "lento_on": True, "lento_pct": 70, "lento_n": 3, "lento_avisado": False, "isca_on": False, "isca_ignorar": [], "bloqueados": []}
+          "notif_win": True, "segundo_plano": False, "plano": 0, "url_versao": "", "atualizar_auto": True, "dns_auto": False, "operadora": "", "servicos": [], "aprendido": [], "aviso_login": True, "resumo_on": True, "resumo_hora": 20, "resumo_ultimo": "", "lento_on": True, "lento_pct": 70, "lento_n": 3, "lento_avisado": False, "isca_on": False, "isca_ignorar": [], "bloqueados": [], "correcoes_feitas": []}
 eventos, ev_lock = [], threading.Lock()
 hist, alvos, disp = {}, {}, {}
 info = {"pc": {}, "gateway": None, "ip": None, "rede": None, "scan": None, "escaneando": False}
@@ -976,6 +976,18 @@ def acao(caminho, d, eu=None):
         if erro_:
             return {"erro": erro_}
         return {"ok": em_fundo("bloqueio", bloquear_ip, ip_, bool(d.get("bloquear", True)))}
+    if caminho == "/api/auditoria-agora":
+        return {"ok": em_fundo("auditoria", verificar_auditoria)}
+    if caminho == "/api/corrigir":
+        k_ = d.get("chave")
+        c_ = CORRECOES.get(k_) if isinstance(k_, str) else None
+        if not c_ or not (c_["undo"] if d.get("desfazer") else c_["fix"]):
+            return {"erro": "Essa correção não existe."}
+        return {"ok": em_fundo("correcao", corrigir_seg, k_, bool(d.get("desfazer")))}
+    if caminho == "/api/conexoes-agora":
+        return {"ok": em_fundo("conexoes", verificar_conexoes)}
+    if caminho == "/api/logons-agora":
+        return {"ok": em_fundo("logons", ler_logons)}
     if caminho == "/api/isca-config":
         cfg["isca_on"] = bool(d.get("ligada"))
         salvar_json(ARQ_CFG, cfg, True)
@@ -4842,6 +4854,346 @@ def loop_isca():
             time.sleep(5)
 
 
+# ---- auditoria do Windows com correção em um clique ----------------------------------------
+ARQ_AUDIT = os.path.join(BASE, "auditoria.json")
+audit = {"quando": None, "itens": [], "erro": ""}
+correcao = {"msg": "", "ok": None}
+PS_AUDIT = (
+    "$r=@{};"
+    "try{$v=(Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\LanmanServer\\Parameters' -ErrorAction Stop).SMB1;$r.smb1=($v -eq 1)}catch{$r.smb1=$false};"
+    "try{$r.rdp=((Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server').fDenyTSConnections -eq 0)}catch{};"
+    "try{$v=(Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations\\RDP-Tcp').UserAuthentication;if($v -ne $null){$r.nla=([int]$v -eq 1)}}catch{};"
+    "try{$g=Get-LocalUser|?{$_.SID.Value -like '*-501'}|select -First 1;if($g){$r.guest=[bool]$g.Enabled}}catch{};"
+    "try{$a=(Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer' -ErrorAction Stop).NoDriveTypeAutoRun;$r.autorun=($a -ne 255)}catch{$r.autorun=$true};"
+    "try{$f=@{};Get-NetFirewallProfile|%{$f[$_.Name]=[bool]$_.Enabled};$r.fw=$f}catch{};"
+    "try{$r.rtp=[bool](Get-MpComputerStatus).RealTimeProtectionEnabled}catch{};"
+    "try{$r.av=@(Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct -ErrorAction Stop|%{$_.displayName})}catch{};"
+    "try{$l=(Get-ItemProperty 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\DNSClient' -ErrorAction Stop).EnableMulticast;$r.llmnr=($l -ne 0)}catch{$r.llmnr=$true};"
+    "$r|ConvertTo-Json -Compress -Depth 4")
+_EXP = "HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer"
+_DNSC = "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\DNSClient"
+_TS = "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server"
+CORRECOES = {
+    "smb1": dict(nivel="ruim", ok="SMBv1 desligado", ruim="SMBv1 ligado",
+                 texto="Protocolo antigo de arquivos, usado por vírus como o WannaCry.",
+                 aviso="Pode pedir para reiniciar. Só impede aparelhos muito antigos (Windows XP, scanners velhos) de acessar pastas deste computador.",
+                 bom=lambda e: (not e["smb1"]) if "smb1" in e else None,
+                 fix="Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\LanmanServer\\Parameters' -Name SMB1 -Value 0 -Type DWord -Force", undo=None),
+    "rdp": dict(nivel="aviso", ok="Área de trabalho remota desligada", ruim="Área de trabalho remota ligada",
+                texto="Qualquer pessoa da rede que descobrir a senha pode controlar este computador. É um dos alvos mais atacados.",
+                aviso="Se você ou a TI acessam este computador de longe, NÃO corrija.",
+                bom=lambda e: (not e["rdp"]) if "rdp" in e else None,
+                fix="Set-ItemProperty -Path '" + _TS + "' -Name fDenyTSConnections -Value 1 -Force",
+                undo="Set-ItemProperty -Path '" + _TS + "' -Name fDenyTSConnections -Value 0 -Force"),
+    "nla": dict(nivel="ruim", ok="Acesso remoto exige senha antes de conectar", ruim="Acesso remoto sem verificação prévia (NLA)",
+                texto="A tela de login remoto aparece para qualquer um, o que facilita ataques de adivinhar senha e falhas antigas.",
+                aviso="Computadores muito antigos podem não conseguir se conectar depois.",
+                bom=lambda e: (e.get("nla") is not False) if e.get("rdp") else (True if "rdp" in e else None),
+                fix="Set-ItemProperty -Path '" + _TS + "\\WinStations\\RDP-Tcp' -Name UserAuthentication -Value 1 -Force", undo=None),
+    "guest": dict(nivel="aviso", ok="Conta Convidado desligada", ruim="Conta Convidado ligada",
+                  texto="Permite entrar neste computador sem senha.", aviso="",
+                  bom=lambda e: (not e["guest"]) if "guest" in e else None,
+                  fix="Get-LocalUser|?{$_.SID.Value -like '*-501'}|Disable-LocalUser", undo=None),
+    "autorun": dict(nivel="aviso", ok="Execução automática de pendrives desligada", ruim="Pendrives executam programas sozinhos",
+                    texto="Um pendrive infectado pode rodar um vírus assim que é espetado.", aviso="",
+                    bom=lambda e: (not e["autorun"]) if "autorun" in e else None,
+                    fix="New-Item -Path '" + _EXP + "' -Force|Out-Null;Set-ItemProperty -Path '" + _EXP + "' -Name NoDriveTypeAutoRun -Value 255 -Type DWord -Force",
+                    undo="Remove-ItemProperty -Path '" + _EXP + "' -Name NoDriveTypeAutoRun -ErrorAction SilentlyContinue"),
+    "fw": dict(nivel="ruim", ok="Firewall do Windows ligado", ruim="Firewall do Windows desligado",
+               texto="Sem o firewall, qualquer aparelho da rede pode tentar entrar neste computador.", aviso="",
+               bom=lambda e: (all(e["fw"].values())) if isinstance(e.get("fw"), dict) and e["fw"] else None,
+               fix="Get-NetFirewallProfile|Set-NetFirewallProfile -Enabled True", undo=None),
+    "rtp": dict(nivel="ruim", ok="Antivírus do Windows protegendo em tempo real", ruim="Proteção em tempo real do Windows desligada",
+                texto="Vírus novos não são barrados quando chegam.", aviso="",
+                bom=lambda e: (e["rtp"] if not [a for a in (e.get("av") or []) if "defender" not in str(a).lower() and "windows" not in str(a).lower()] else None) if "rtp" in e else None,
+                fix="Set-MpPreference -DisableRealtimeMonitoring $false", undo=None),
+    "llmnr": dict(nivel="aviso", ok="Resolução de nomes insegura (LLMNR) desligada", ruim="Resolução de nomes insegura (LLMNR) ligada",
+                  texto="Um aparelho malicioso da rede consegue enganar este computador e roubar senhas (ataque 'envenenamento de nomes').",
+                  aviso="Raramente algum programa muito antigo de rede deixa de achar computadores pelo nome.",
+                  bom=lambda e: (not e["llmnr"]) if "llmnr" in e else None,
+                  fix="New-Item -Path '" + _DNSC + "' -Force|Out-Null;Set-ItemProperty -Path '" + _DNSC + "' -Name EnableMulticast -Value 0 -Type DWord -Force",
+                  undo="Remove-ItemProperty -Path '" + _DNSC + "' -Name EnableMulticast -ErrorAction SilentlyContinue"),
+    "dns": dict(nivel="aviso", ok="DNS responde corretamente", ruim="O DNS responde por sites que não existem",
+                texto="Quem faz isso pode estar redirecionando os seus acessos para páginas falsas ou anúncios. Pode ser a operadora ou um aparelho malicioso.",
+                aviso="", bom=lambda e: (not e["dns_hijack"]) if "dns_hijack" in e else None, fix=None, undo=None),
+}
+
+
+def dns_sequestrado():
+    """True se o DNS inventa resposta para nomes que não existem (sinal de sequestro). None se não deu para testar."""
+    import random
+    import string
+    resolveu, testou = 0, 0
+    for _ in range(2):
+        nome = "".join(random.choice(string.ascii_lowercase) for _ in range(26)) + ".com"
+        try:
+            socket.gethostbyname(nome)
+            resolveu += 1
+            testou += 1
+        except socket.gaierror as e:
+            if e.errno in (getattr(socket, "EAI_NONAME", -2), 11001, -2, -5):
+                testou += 1
+        except OSError:
+            pass
+    return None if not testou else resolveu == testou
+
+
+def ler_auditoria():
+    """Estado real do Windows para cada item. {} se nada pôde ser lido."""
+    e = {}
+    if WIN:
+        out = ps(PS_AUDIT, 40)
+        try:
+            j = json.loads(out[out.index("{"):out.rindex("}") + 1])
+            if isinstance(j, dict):
+                e = j
+        except ValueError:
+            e = {}
+    if e:
+        d = dns_sequestrado()
+        if d is not None:
+            e["dns_hijack"] = d
+    return e
+
+
+def avaliar_auditoria(e, feitas=()):
+    """Lista de itens para a tela. Função pura."""
+    it = []
+    for k, c in CORRECOES.items():
+        try:
+            b = c["bom"](e)
+        except (KeyError, TypeError, AttributeError):
+            b = None
+        if b is None:
+            continue
+        it.append({"chave": k, "bom": bool(b), "nivel": "ok" if b else c["nivel"], "titulo": c["ok"] if b else c["ruim"],
+                   "texto": "" if b else c["texto"], "aviso": c["aviso"], "corrigivel": (not b) and bool(c["fix"]),
+                   "desfazivel": bool(b) and bool(c["undo"]) and k in (feitas or ())})
+    return it
+
+
+def regressoes_auditoria(antes, depois):
+    """Itens que estavam bons e pioraram (alguém ligou o acesso remoto, desligou o firewall...). Função pura."""
+    ruins = {i["chave"]: i for i in depois if not i["bom"]}
+    return [ruins[k] for k, b in (antes or {}).items() if b is True and k in ruins]
+
+
+def verificar_auditoria():
+    e = ler_auditoria()
+    if not e:
+        audit["erro"] = "Não consegui ler as configurações do Windows." if WIN else "A auditoria só funciona no Windows."
+        return
+    itens = avaliar_auditoria(e, cfg.get("correcoes_feitas") or [])
+    antes = ler_json(ARQ_AUDIT, {}).get("estado")
+    for i in regressoes_auditoria(antes if isinstance(antes, dict) else {}, itens):
+        txt = f"{i['titulo']}. {i['texto']}"
+        log("seguranca", txt)
+        avisar("Segurança do Windows mudou: " + txt, "seguranca")
+    salvar_json(ARQ_AUDIT, {"estado": {i["chave"]: i["bom"] for i in itens}})
+    audit.update(quando=agora(), itens=itens, erro="")
+
+
+def corrigir_seg(chave, desfazer=False):
+    c = CORRECOES.get(chave) if isinstance(chave, str) else None
+    cmd = c and (c["undo"] if desfazer else c["fix"])
+    if not cmd:
+        correcao.update(msg="Essa correção não existe.", ok=False)
+        return
+    if not WIN:
+        correcao.update(msg="A correção só funciona no Windows.", ok=False)
+        return
+    correcao.update(msg="Confirme a janela do Windows…", ok=None)
+    r = rodar_admin_ps("try{" + cmd + ";exit 0}catch{exit 1}")
+    e = ler_auditoria()
+    b = None
+    try:
+        b = c["bom"](e)
+    except (KeyError, TypeError, AttributeError):
+        pass
+    esperado = not desfazer
+    if r is None and b != esperado:
+        correcao.update(msg="Você não autorizou o pedido do Windows. Nada foi alterado.", ok=False)
+        return
+    if b != esperado:
+        correcao.update(msg="O Windows não aceitou a mudança" + (" (pode haver outro antivírus ou uma regra da empresa)." if chave == "rtp" else "."), ok=False)
+        return
+    feitas = [x for x in (cfg.get("correcoes_feitas") or []) if isinstance(x, str) and x != chave]
+    if not desfazer:
+        feitas.append(chave)
+    cfg["correcoes_feitas"] = feitas
+    salvar_json(ARQ_CFG, cfg, True)
+    log("seguranca", f"{c['ok'] if not desfazer else 'Desfeito: ' + c['ruim']}.")
+    correcao.update(msg=(c["ok"] + "." if not desfazer else "Voltou ao que era antes.") + (" Pode ser preciso reiniciar o computador." if chave in ("smb1", "nla") else ""), ok=True)
+    verificar_auditoria()
+
+
+@resiliente
+def loop_auditoria():
+    time.sleep(100)
+    while True:
+        em_fundo("auditoria", verificar_auditoria)
+        time.sleep(30 * 60)
+
+
+# ---- conexões suspeitas: quem está falando com a internet e não deveria ----------------------
+ARQ_CONX = os.path.join(BASE, "conexoes_susp.json")
+conx = {"quando": None, "total": 0, "suspeitas": [], "erro": ""}
+LOL_RUIM = {"mshta", "wscript", "cscript", "regsvr32", "certutil"}
+LOL_AVISO = {"powershell", "pwsh", "cmd", "rundll32", "bitsadmin", "installutil", "msbuild"}
+PORTAS_INVASOR = {4444, 31337, 1337, 12345, 6666, 6667}
+PASTAS_RISCO = re.compile(r"\\(temp|downloads|public|\$recycle\.bin)\\|\\programdata\\(?!microsoft\\)", re.I)
+PS_CONEX = ("$pv='^(10\\.|127\\.|169\\.254\\.|192\\.168\\.|172\\.(1[6-9]|2\\d|3[01])\\.|::1|fe80|f[cd][0-9a-f]{2}:|0\\.0\\.0\\.0)';"
+            "$m=@{};Get-Process|%{$m[[int]$_.Id]=$_};"
+            "$o=@(Get-NetTCPConnection -State Established -ErrorAction Stop|?{$_.RemoteAddress -notmatch $pv}|%{$p=$m[[int]$_.OwningProcess];"
+            "@{n=[string]$p.ProcessName;c=[string]$p.Path;i=[string]$_.RemoteAddress;p=[int]$_.RemotePort}});"
+            "ConvertTo-Json -InputObject $o -Compress")
+
+
+def avaliar_conexao(nome, caminho, porta, assinado=None):
+    """Decide se uma conexão para a internet merece atenção. Devolve {nivel, motivo} ou None. Função pura."""
+    n = str(nome or "").lower()
+    n = n[:-4] if n.endswith(".exe") else n
+    caminho = str(caminho or "")
+    risco = bool(caminho and PASTAS_RISCO.search(caminho))
+    if n in LOL_RUIM:
+        return {"nivel": "ruim", "motivo": f"o {n} está falando com a internet. Invasores usam esse programa do Windows para baixar vírus."}
+    if risco and assinado is not True:
+        if porta in PORTAS_INVASOR:
+            return {"nivel": "ruim", "motivo": f"um programa sem assinatura, rodando de uma pasta temporária, usa a porta {porta}, comum em ferramentas de invasores."}
+        return {"nivel": "aviso", "motivo": "um programa sem assinatura digital, que roda de uma pasta onde programas normais não ficam, está falando com a internet."}
+    if porta in PORTAS_INVASOR:
+        return {"nivel": "aviso", "motivo": f"o programa usa a porta {porta}, comum em ferramentas de invasores (e raramente em programas normais)."}
+    if n in LOL_AVISO:
+        return {"nivel": "aviso", "motivo": f"o {n} está falando com a internet. É normal se foi você ou a TI; se não, investigue."}
+    return None
+
+
+def ler_conexoes():
+    """[{n, c, i, p}] das conexões para fora da rede local, ou None se não deu para ler."""
+    out = ps(PS_CONEX, 40)
+    try:
+        j = json.loads(out[out.index("["):out.rindex("]") + 1]) if "[" in out else ([json.loads(out[out.index("{"):out.rindex("}") + 1])] if "{" in out else [])
+    except ValueError:
+        return None
+    return [x for x in j if isinstance(x, dict) and x.get("i")] if isinstance(j, list) else None
+
+
+def assinaturas(caminhos):
+    """{caminho: True se tem assinatura válida}. Só consulta os poucos caminhos suspeitos."""
+    r = {}
+    caminhos = list(caminhos)[:15]
+    if not caminhos:
+        return r
+    lista = ",".join("'" + c.replace("'", "''") + "'" for c in caminhos)
+    out = ps(lista + "|%{$s=Get-AuthenticodeSignature -LiteralPath $_ -ErrorAction SilentlyContinue;$_+'|'+$s.Status}", 40)
+    for ln in out.splitlines():
+        if "|" in ln:
+            c, st = ln.rsplit("|", 1)
+            r[c.strip()] = st.strip() == "Valid"
+    return r
+
+
+def verificar_conexoes(lista=None, sigs=None):
+    lista = ler_conexoes() if lista is None else lista
+    if lista is None:
+        conx["erro"] = "Não consegui ler as conexões do computador." if WIN else "Só funciona no Windows."
+        return []
+    risco = {x.get("c") for x in lista if x.get("c") and PASTAS_RISCO.search(x["c"])}
+    sigs = assinaturas(risco) if sigs is None else sigs
+    achados = {}
+    for x in lista:
+        r = avaliar_conexao(x.get("n"), x.get("c"), x.get("p"), sigs.get(x.get("c")))
+        if r:
+            chave = f"{x.get('n')}|{x.get('c')}|{x.get('i')}"
+            achados[chave] = {"n": str(x.get("n"))[:40], "c": str(x.get("c") or "")[:160], "i": x.get("i"), "p": x.get("p"), **r}
+    vistos = ler_json(ARQ_CONX, {}).get("vistos")
+    vistos = set(vistos) if isinstance(vistos, list) else set()
+    novos = [k for k in achados if k not in vistos]
+    for k in novos:
+        a = achados[k]
+        txt = f"{a['n']} → {a['i']}:{a['p']}: {a['motivo']}"
+        log("seguranca", "Conexão suspeita: " + txt)
+        if a["nivel"] == "ruim":
+            avisar("Conexão suspeita: " + txt, "seguranca")
+    salvar_json(ARQ_CONX, {"vistos": sorted(vistos | set(achados))[-300:]})
+    ordem = {"ruim": 0, "aviso": 1}
+    conx.update(quando=agora(), total=len(lista), erro="", suspeitas=sorted(achados.values(), key=lambda a: ordem.get(a["nivel"], 2))[:30])
+    return novos
+
+
+@resiliente
+def loop_conexoes():
+    time.sleep(130)
+    while True:
+        verificar_conexoes()
+        time.sleep(300)
+
+
+# ---- tentativas de login erradas (precisa de administrador, só quando você pedir) -------------
+logons = {"quando": None, "total": 0, "itens": [], "origens": [], "locais": 0, "msg": ""}
+ARQ_LOGONS_TMP = os.path.join(BASE, "logons_tmp.json")
+
+
+def analisar_logons(ev):
+    """Resume as tentativas de login erradas (evento 4625). Função pura."""
+    por_ip, locais = {}, 0
+    for e in ev if isinstance(ev, list) else []:
+        if not isinstance(e, dict):
+            continue
+        ip = str(e.get("i") or "").strip()
+        if ip in ("", "-", "::1", "127.0.0.1"):
+            locais += 1
+            continue
+        d = por_ip.setdefault(ip, {"n": 0, "usuarios": set()})
+        d["n"] += 1
+        d["usuarios"].add(str(e.get("u") or "")[:30])
+    origens = sorted(({"ip": ip, "n": d["n"], "usuarios": sorted(d["usuarios"])[:5]} for ip, d in por_ip.items()), key=lambda o: -o["n"])[:10]
+    itens = []
+    for o in origens:
+        if o["n"] >= 10:
+            itens.append({"nivel": "ruim", "texto": f"O aparelho {o['ip']} errou a senha {o['n']} vezes nas últimas 24 horas (contas: {', '.join(o['usuarios']) or '?'}). Isso parece alguém tentando adivinhar senhas."})
+        elif o["n"] >= 3:
+            itens.append({"nivel": "aviso", "texto": f"O aparelho {o['ip']} errou a senha {o['n']} vezes nas últimas 24 horas."})
+    return {"total": len(ev) if isinstance(ev, list) else 0, "locais": locais, "origens": origens, "itens": itens}
+
+
+def ler_logons():
+    if not WIN:
+        logons.update(msg="Só funciona no Windows.")
+        return
+    cam = ARQ_LOGONS_TMP.replace("'", "''")
+    cmd = ("try{$e=@(Get-WinEvent -FilterHashtable @{LogName='Security';Id=4625;StartTime=(Get-Date).AddHours(-24)} -MaxEvents 3000 -ErrorAction Stop|%{$x=[xml]$_.ToXml();$d=@{};"
+           "$x.Event.EventData.Data|%{$d[$_.Name]=$_.'#text'};@{u=[string]$d.TargetUserName;i=[string]$d.IpAddress}});$ok=$true}catch{$e=@();$ok=($_.FullyQualifiedErrorId -like '*NoMatchingEventsFound*')};"
+           "@{ok=$ok;e=$e}|ConvertTo-Json -Compress -Depth 4|Set-Content -LiteralPath '" + cam + "' -Encoding UTF8;exit 0")
+    logons.update(msg="Confirme a janela do Windows…")
+    try:
+        os.remove(ARQ_LOGONS_TMP)
+    except OSError:
+        pass
+    r = rodar_admin_ps(cmd, 120)
+    if r is None:
+        logons.update(msg="Você não autorizou o pedido do Windows. Nada foi lido.")
+        return
+    try:
+        with open(ARQ_LOGONS_TMP, encoding="utf-8-sig") as f:
+            j = json.load(f)
+        os.remove(ARQ_LOGONS_TMP)
+    except (OSError, ValueError):
+        logons.update(msg="Não consegui ler o registro de segurança do Windows.")
+        return
+    if not isinstance(j, dict) or not j.get("ok"):
+        logons.update(msg="O Windows não deixou ler o registro de segurança.")
+        return
+    ev = j.get("e")
+    ev = [ev] if isinstance(ev, dict) else ev if isinstance(ev, list) else []
+    res = analisar_logons(ev)
+    logons.update(quando=agora(), msg="", **res)
+    for i in res["itens"]:
+        if i["nivel"] == "ruim":
+            log("seguranca", i["texto"])
+            avisar(i["texto"], "seguranca")
+
+
 # ---- erros do Windows (Visualizador de Eventos), explicados em português ----
 # chave: (componente em minúsculas, número do evento). O mesmo número significa coisas diferentes em componentes diferentes.
 # valor: (nível base, título, explicação, o que fazer, nº de ocorrências a partir do qual vira "ruim" ou None)
@@ -6205,7 +6557,7 @@ def estado(sess=None):
                 "usuarios": usuarios_publico() if sess and sess.get("papel") == "admin" else [], "recup": bool(ler_recup()), "ajustes": {k: conf(k) for k in PADRAO},
                 "versao": VERSAO, "atualizacao": dict(atualiz), "seguranca": dict(seg), "otim": resumo_otim(),
                 "tipos": TIPOS_PT, "portas": PORTAS, "rede": {"id": perfil["id"], "nome": redes_conh.get(perfil["id"], {}).get("nome", ""), "varrer": varrer_liberado(), "privada": bool(info["rede"])},
-                "ferr": ({"trace": ferr["trace"], "conex": ferr["conex"], "rede": ferr["rede"], "wifi": ferr["wifi"], "dns": ferr["dns"], "mtu": ferr["mtu"], "nat": ferr["nat"], "porta": ferr["porta"], "cert": ferr["cert"], "wol": ferr["wol"], "ippub": dict(ippub)} if sess and sess.get("papel") == "admin" else None), "diag": dg, "ocorr": oc, "persist": dict(persist), "isca": {"on": bool(conf("isca_on")), "ativa": isca["ativa"], "portas": isca["portas"], "falhas": dict(isca["falhas"]), "eventos": list(isca["eventos"][:30]), "total": isca["total"], "desde": isca["desde"], "ignorados": len(cfg.get("isca_ignorar") or []), "bloqueados": [x for x in (cfg.get("bloqueados") or []) if isinstance(x, str)], "bloqueio": dict(bloqueio), "nomes": {str(k): v for k, v in PORTAS_ISCA.items()}}, "manut": {"lixo": manut["lixo"], "pc": manut["pc"], "inicio": manut["inicio"], "eventos": manut["eventos"], "dados": dados_res}, "redes": resumo_redes(), "roteador": resumo_roteador(), "limpeza": {"itens": list(limp["itens"]), "descricoes": {k: [v[0], v[2]] for k, v in LIMPEZAS.items()}, "rodando": "limpeza" in otim["rodando"]}}
+                "ferr": ({"trace": ferr["trace"], "conex": ferr["conex"], "rede": ferr["rede"], "wifi": ferr["wifi"], "dns": ferr["dns"], "mtu": ferr["mtu"], "nat": ferr["nat"], "porta": ferr["porta"], "cert": ferr["cert"], "wol": ferr["wol"], "ippub": dict(ippub)} if sess and sess.get("papel") == "admin" else None), "diag": dg, "ocorr": oc, "persist": dict(persist), "auditoria": dict(audit), "correcao": dict(correcao), "conexoes": dict(conx), "logons": dict(logons), "isca": {"on": bool(conf("isca_on")), "ativa": isca["ativa"], "portas": isca["portas"], "falhas": dict(isca["falhas"]), "eventos": list(isca["eventos"][:30]), "total": isca["total"], "desde": isca["desde"], "ignorados": len(cfg.get("isca_ignorar") or []), "bloqueados": [x for x in (cfg.get("bloqueados") or []) if isinstance(x, str)], "bloqueio": dict(bloqueio), "nomes": {str(k): v for k, v in PORTAS_ISCA.items()}}, "manut": {"lixo": manut["lixo"], "pc": manut["pc"], "inicio": manut["inicio"], "eventos": manut["eventos"], "dados": dados_res}, "redes": resumo_redes(), "roteador": resumo_roteador(), "limpeza": {"itens": list(limp["itens"]), "descricoes": {k: [v[0], v[2]] for k, v in LIMPEZAS.items()}, "rodando": "limpeza" in otim["rodando"]}}
 
 
 bloq = {"total": 0, "log_t": 0, "pend": 0}
@@ -7805,6 +8157,12 @@ h1{font-size:32px}
 <div id="sgLista" style="margin-top:14px;display:grid;gap:10px"></div>
 <h2>Vigia de mudanças no Windows</h2><div class="card"><div class="mut" style="max-width:72ch">Invasores se mantêm dentro de um computador criando programas de inicialização, serviços, tarefas agendadas ou usuários. O Sentinela guarda uma foto do que existe hoje e avisa quando algo novo aparece. Confere a cada 20 minutos.</div>
 <div id="psRes" style="margin-top:12px;display:grid;gap:8px"></div><div class="acts" style="margin-top:12px"><button class="btn sec" id="psBtn" type="button">Verificar agora</button></div></div>
+<h2>Correções com um clique</h2><div class="card"><div class="mut" style="max-width:72ch">O Sentinela confere configurações do Windows que invasores exploram. Cada ponto fraco tem um botão que corrige (o Windows pede a sua confirmação de administrador). Se algo que estava certo piorar, você é avisado.</div>
+<div id="audRes" style="margin-top:12px;display:grid;gap:8px"></div><div class="acts" style="margin-top:12px"><button class="btn sec" id="audBtn" type="button">Verificar agora</button></div></div>
+<h2>Conexões suspeitas</h2><div class="card"><div class="mut" style="max-width:72ch">A cada 5 minutos o Sentinela olha quais programas estão falando com a internet e avisa os que parecem de invasor: programas sem assinatura em pastas temporárias, ferramentas do Windows usadas para baixar vírus e portas típicas de invasão.</div>
+<div id="cxRes" style="margin-top:12px;display:grid;gap:8px"></div><div class="acts" style="margin-top:12px"><button class="btn sec" id="cxBtn" type="button">Verificar agora</button></div></div>
+<h2>Tentativas de login erradas</h2><div class="card"><div class="mut" style="max-width:72ch">Mostra quem errou a senha neste computador nas últimas 24 horas. Muitos erros do mesmo aparelho indicam alguém tentando adivinhar a senha. O Windows pede confirmação de administrador porque esse registro é protegido.</div>
+<div id="lgRes" style="margin-top:12px;display:grid;gap:8px"></div><div class="acts" style="margin-top:12px"><button class="btn sec" id="lgBtn" type="button">Ver tentativas</button></div></div>
 <h2>Isca na rede</h2><div class="card"><div class="mut" style="max-width:72ch">O Sentinela abre portas falsas que nenhum aparelho seu usa. Se algum aparelho da rede bater nelas, ele está explorando a rede, e você é avisado. A isca nunca responde nada. Quando ligar, o Windows pode perguntar se libera o acesso: escolha <b>Redes privadas</b>.</div>
 <label class="ck" style="margin-top:12px"><input type="checkbox" id="iscaOn"><span>Ligar a isca neste computador</span></label>
 <div class="mut" id="iscaSt" style="margin-top:8px"></div><div id="iscaRes" style="margin-top:12px;display:grid;gap:8px"></div><div id="iscaBloq" style="margin-top:12px;display:grid;gap:8px"></div><div class="mut" style="margin-top:10px;max-width:72ch">O bloqueio vale só para este computador (regra no Firewall do Windows, que você pode desfazer aqui). Para proteger a rede toda, bloqueie o aparelho no roteador.</div></div>
@@ -8302,7 +8660,23 @@ const bl=(I.bloqueados||[]).includes(e.ip),bb=el('button','btn sec',bl?'Já bloq
 const ac=el('div','acts');ac.append(bb,b);c.append(el('div','n',(e.quando||'').slice(5,16)+' · '+e.ip+(e.nome?' ('+e.nome+')':'')+' · porta '+e.porta),el('div','mut',e.texto),ac);R.append(c)});
 const BL=$('#iscaBloq');BL.textContent='';if(I.bloqueio&&I.bloqueio.msg)BL.append(el('div','mut',I.bloqueio.msg));
 (I.bloqueados||[]).forEach(ip=>{const l=el('div','acts'),u=el('button','btn sec','Desbloquear');u.type='button';u.disabled=rodando('bloqueio');u.onclick=()=>post('/api/bloquear',{ip:ip,bloquear:false}).then(()=>[800,4000,12000].forEach(t=>setTimeout(ciclo,t)));l.append(el('span','n','Bloqueado: '+ip),u);BL.append(l)})}
-function seguranca(){persistUI();iscaUI();const s=D.seguranca,n=s.nota,run=rodando('seguranca');botao($('#sgBtn'),'seguranca','Verificar agora','Verificando…');
+function auditoriaUI(){const A=D.auditoria,R=$('#audRes');if(!R)return;R.textContent='';botao($('#audBtn'),'auditoria','Verificar agora','Verificando…');
+const C=D.correcao||{};if(C.msg)R.append(el('div','mut',C.msg));
+if(!A||!A.quando){R.append(el('div','mut',A&&A.erro?A.erro:rodando('auditoria')?'Verificando…':'Ainda não verificado.'));return}
+(A.itens||[]).forEach(i=>{const c=el('div','card sg n-'+i.nivel);c.append(el('div','n',i.titulo));if(i.texto)c.append(el('div','mut',i.texto));if(i.aviso&&i.corrigivel)c.append(el('div','mut','Atenção: '+i.aviso));
+const bt=(t,des)=>{const b=el('button','btn sec',t);b.type='button';b.disabled=rodando('correcao');b.onclick=()=>post('/api/corrigir',{chave:i.chave,desfazer:des}).then(r=>{if(r.erro)aviso(r.erro);[800,5000,15000,40000].forEach(t=>setTimeout(ciclo,t))});return b};
+if(i.corrigivel){const a=el('div','acts');a.append(bt('Corrigir (pede administrador)',false));c.append(a)}else if(i.desfazivel){const a=el('div','acts');a.append(bt('Desfazer',true));c.append(a)}R.append(c)})}
+function conexUI(){const X=D.conexoes,R=$('#cxRes');if(!R)return;R.textContent='';botao($('#cxBtn'),'conexoes','Verificar agora','Verificando…');
+if(!X||!X.quando){R.append(el('div','mut',X&&X.erro?X.erro:rodando('conexoes')?'Verificando…':'Ainda não verificado.'));return}
+if(!X.suspeitas.length){R.append(el('div','mut','Nada suspeito entre '+X.total+' conexões para a internet ('+(X.quando||'').slice(11,16)+').'));return}
+X.suspeitas.forEach(a=>{const c=el('div','card sg n-'+a.nivel);c.append(el('div','n',a.n+' → '+a.i+':'+a.p),el('div','mut',a.motivo));if(a.c)c.append(el('div','mut',a.c));R.append(c)})}
+function logonUI(){const L=D.logons,R=$('#lgRes');if(!R)return;R.textContent='';botao($('#lgBtn'),'logons','Ver tentativas','Lendo…');
+if(L&&L.msg)R.append(el('div','mut',L.msg));
+if(!L||!L.quando){if(!(L&&L.msg))R.append(el('div','mut',rodando('logons')?'Lendo…':'Ainda não verificado.'));return}
+if(!L.total)R.append(el('div','mut','Nenhuma senha errada nas últimas 24 horas.'));
+else R.append(el('div','mut',L.total+' senha(s) errada(s) nas últimas 24 horas'+(L.locais?' ('+L.locais+' digitadas neste próprio computador)':'')+'.'));
+(L.itens||[]).forEach(i=>R.append(Object.assign(el('div','card sg n-'+i.nivel),{textContent:i.texto})))}
+function seguranca(){persistUI();auditoriaUI();conexUI();logonUI();iscaUI();const s=D.seguranca,n=s.nota,run=rodando('seguranca');botao($('#sgBtn'),'seguranca','Verificar agora','Verificando…');
 const cor=n==null?css('--mut'):n>=85?css('--ac'):n>=60?css('--warn'):css('--bad');$('#sgNota').textContent=n==null?'-':n;$('#sgNota').style.color=cor;
 $('#sgTxt').textContent=n==null?(run?'Verificando…':'Ainda não verificado'):n>=85?'Rede bem protegida':n>=60?'Há pontos de atenção':'Precisa de atenção';
 $('#sgBar').style.width=(n||0)+'%';$('#sgBar').style.background=cor;$('#sgQuando').textContent=s.quando?'Última verificação: '+s.quando.slice(5,16):'';
@@ -8433,6 +8807,9 @@ $('#lxAnalisar').onclick=()=>post('/api/lixo-analisar').then(()=>setTimeout(cicl
 $('#lxLimpar').onclick=()=>{const b=$('#lxLimpar');if(!lxConf){lxConf=setTimeout(()=>{lxConf=0;lixo()},5000);b.textContent='Clique de novo para apagar';return}clearTimeout(lxConf);lxConf=0;
 post('/api/lixo-limpar',{ids:Object.keys(lxSel).filter(k=>lxSel[k])}).then(r=>{aviso(r.erro||(r.ok?'Limpando…':'Já está em andamento.'));setTimeout(ciclo,1000);setTimeout(ciclo,4000)})};
 $('#iscaOn').onchange=e=>post('/api/isca-config',{ligada:e.target.checked}).then(()=>{aviso(e.target.checked?'Isca ligada.':'Isca desligada.');[500,2500].forEach(t=>setTimeout(ciclo,t))});
+$('#audBtn').onclick=()=>post('/api/auditoria-agora').then(()=>[400,3000,9000].forEach(t=>setTimeout(ciclo,t)));
+$('#cxBtn').onclick=()=>post('/api/conexoes-agora').then(()=>[400,3000,9000].forEach(t=>setTimeout(ciclo,t)));
+$('#lgBtn').onclick=()=>post('/api/logons-agora').then(()=>[1000,6000,20000,60000].forEach(t=>setTimeout(ciclo,t)));
 $('#psBtn').onclick=()=>post('/api/persist-agora').then(()=>[400,3000,8000].forEach(t=>setTimeout(ciclo,t)));
 $('#evBtn').onclick=()=>post('/api/eventos-win').then(()=>[400,3000,9000].forEach(t=>setTimeout(ciclo,t)));
 $('#pcBtn').onclick=()=>post('/api/pc-saude').then(()=>setTimeout(ciclo,1500));
@@ -8712,7 +9089,7 @@ def main():
         log("seguranca", "ATENÇÃO: os arquivos do programa não conferem com os do instalador.")
     if conf("inicio_win"):
         threading.Thread(target=aplicar_inicio, args=(True,), daemon=True).start()
-    for f in (loop_trafego, loop_seg, loop_canais, loop_atualizacao, loop_dns_auto, loop_rot_vigia, loop_servicos, loop_resumo, loop_ippub, loop_autoteste, loop_certificados, loop_eventos, loop_persistencia, loop_isca):
+    for f in (loop_trafego, loop_seg, loop_canais, loop_atualizacao, loop_dns_auto, loop_rot_vigia, loop_servicos, loop_resumo, loop_ippub, loop_autoteste, loop_certificados, loop_eventos, loop_persistencia, loop_isca, loop_auditoria, loop_conexoes):
         threading.Thread(target=f, daemon=True).start()
     for f in (loop_ident, loop_scan, loop_rede):
         threading.Thread(target=f, daemon=True).start()

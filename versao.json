@@ -1,18 +1,18 @@
 {
-  "versao": "9.14",
-  "notas": "Novo: isca na rede (avisa quem explora a rede) e botão para bloquear um aparelho neste computador. Corrige o botão de procurar atualização, que dizia 'versão mais recente' mesmo sem conseguir verificar.",
+  "versao": "9.15",
+  "notas": "Segurança: correções com um clique (SMBv1, acesso remoto, Convidado, pendrive, firewall, Defender, LLMNR), alerta se algo piorar, DNS sequestrado, conexões suspeitas e tentativas de login erradas.",
   "arquivos": [
     {
       "nome": "painel_rede.py",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/painel_rede.py",
-      "sha256": "91bdff23e8b2adc1a49d99952d00e23ff5f91e365976413b1d01153d3c98912a",
-      "assinatura": "032117b5ddd9c7bb06e54deb7dd0cb95c0669c03d6a690a95e5c832cc816dca39b74e5621dec77426f6f7bbdea26386a5b6d5e8a55a48b87d935d581f7c7d606"
+      "sha256": "337e22707015ac7a4b821089786db5691e87dbd0004abcb93d1fffb670961d89",
+      "assinatura": "1d6d6bc4264c418784041201424eacb443f9cf5d8a36d1113842613f31c219aeacded696845297ec9731a1a387092e69d1fa42e5fe5ba246ed8e88a6008bc005"
     },
     {
       "nome": "fabricantes.bin",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/fabricantes.bin",
       "sha256": "acc8b9048c7ed14e4b44dee5fe1a704598c6b55607eda7ea8fead4ba3d363b9d",
-      "assinatura": "a5a263358c2c1a981baf051ae9511d8958df423ccd6f629189d7dc91a83ba216204f2a49d8b375776d6064b6358beb13440360ea2928ccad3b6fdeb0bb66de00"
+      "assinatura": "322e8324b41e154bb71f59715640ae5a0182d4c236d8940138c48b9ee18948984e1cfc60f61123a695994ea27ad7b16dfbf92f217914ea144c4613e27d205e09"
     }
   ]
 }
