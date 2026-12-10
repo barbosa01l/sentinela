@@ -1,18 +1,18 @@
 {
-  "versao": "9.13",
-  "notas": "Novo: vigia de mudanças no Windows. Avisa quando aparece programa de inicialização, serviço, tarefa agendada, usuário ou administrador novo.",
+  "versao": "9.14",
+  "notas": "Novo: isca na rede (avisa quem explora a rede) e botão para bloquear um aparelho neste computador. Corrige o botão de procurar atualização, que dizia 'versão mais recente' mesmo sem conseguir verificar.",
   "arquivos": [
     {
       "nome": "painel_rede.py",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/painel_rede.py",
-      "sha256": "cd11c6ea125bc5c1b21ff19a47a4d9dfb62268a076a7aa9f7627451174c47be7",
-      "assinatura": "e726c9f936ff159ab649c5fee021732f8aea2d0846613f2dc28d6291438edbf9db574f2bcc06c18cb33908fe354e23ce83a7a7ef1b269f13d1ed21a208829904"
+      "sha256": "91bdff23e8b2adc1a49d99952d00e23ff5f91e365976413b1d01153d3c98912a",
+      "assinatura": "032117b5ddd9c7bb06e54deb7dd0cb95c0669c03d6a690a95e5c832cc816dca39b74e5621dec77426f6f7bbdea26386a5b6d5e8a55a48b87d935d581f7c7d606"
     },
     {
       "nome": "fabricantes.bin",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/fabricantes.bin",
       "sha256": "acc8b9048c7ed14e4b44dee5fe1a704598c6b55607eda7ea8fead4ba3d363b9d",
-      "assinatura": "0ada0e3b90995ef1fad955af2c94b828b446ad593ed01c500ba7ebeb29bda9f47c7ac68c273f4b33321257d3be86455aa4d0a56d26f79b0099f01b85e04f6103"
+      "assinatura": "a5a263358c2c1a981baf051ae9511d8958df423ccd6f629189d7dc91a83ba216204f2a49d8b375776d6064b6358beb13440360ea2928ccad3b6fdeb0bb66de00"
     }
   ]
 }

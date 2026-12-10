@@ -16,7 +16,7 @@ try:
 except ImportError:
     winsound = None
 
-VERSAO = "9.13"
+VERSAO = "9.14"
 NOME = "Sentinela"
 INTERVALO_PING = 3      # segundos entre medições
 INTERVALO_SCAN = 60     # segundos entre varreduras de aparelhos
@@ -57,7 +57,7 @@ SID = secrets.token_urlsafe(24)   # cookie de sessão (HttpOnly, SameSite=Strict
 BASE_ALVOS = ["Roteador", "Google DNS (8.8.8.8)", "Cloudflare (1.1.1.1)", "Site (google.com)"]
 PADRAO = {"int_ping": 3, "int_scan": 60, "lat_alta": 150, "vel_on": True, "vel_min": 180,
           "alerta_novo": True, "alerta_queda": True, "bipe": True, "inicio_win": False, "extras": [], "tema": "escuro",
-          "notif_win": True, "segundo_plano": False, "plano": 0, "url_versao": "", "atualizar_auto": True, "dns_auto": False, "operadora": "", "servicos": [], "aprendido": [], "aviso_login": True, "resumo_on": True, "resumo_hora": 20, "resumo_ultimo": "", "lento_on": True, "lento_pct": 70, "lento_n": 3, "lento_avisado": False}
+          "notif_win": True, "segundo_plano": False, "plano": 0, "url_versao": "", "atualizar_auto": True, "dns_auto": False, "operadora": "", "servicos": [], "aprendido": [], "aviso_login": True, "resumo_on": True, "resumo_hora": 20, "resumo_ultimo": "", "lento_on": True, "lento_pct": 70, "lento_n": 3, "lento_avisado": False, "isca_on": False, "isca_ignorar": [], "bloqueados": []}
 eventos, ev_lock = [], threading.Lock()
 hist, alvos, disp = {}, {}, {}
 info = {"pc": {}, "gateway": None, "ip": None, "rede": None, "scan": None, "escaneando": False}
@@ -971,6 +971,32 @@ def acao(caminho, d, eu=None):
                 return {"erro": "Aparelho desconhecido."}
             return {"ok": em_fundo("wol", acordar, m_)}
         return {"ok": em_fundo("ippub", atualizar_ippub)}
+    if caminho == "/api/bloquear":
+        ip_, erro_ = validar_ip_bloqueio(d.get("ip"))
+        if erro_:
+            return {"erro": erro_}
+        return {"ok": em_fundo("bloqueio", bloquear_ip, ip_, bool(d.get("bloquear", True)))}
+    if caminho == "/api/isca-config":
+        cfg["isca_on"] = bool(d.get("ligada"))
+        salvar_json(ARQ_CFG, cfg, True)
+        return {"ok": True}
+    if caminho == "/api/isca-ignorar":
+        ip_ = d.get("ip")
+        try:
+            ip_ = str(ipaddress.ip_address(ip_)) if isinstance(ip_, str) else None
+        except ValueError:
+            ip_ = None
+        if not ip_:
+            return {"erro": "Endereço inválido."}
+        lista = [x for x in (cfg.get("isca_ignorar") or []) if isinstance(x, str)]
+        if ip_ not in lista:
+            lista.append(ip_)
+        cfg["isca_ignorar"] = lista[-50:]
+        salvar_json(ARQ_CFG, cfg, True)
+        with isca_lock:
+            isca["eventos"] = [e for e in isca["eventos"] if e["ip"] != ip_]
+            salvar_json(ARQ_ISCA, {"eventos": isca["eventos"], "total": isca["total"]})
+        return {"ok": True}
     if caminho == "/api/persist-agora":
         return {"ok": em_fundo("persist", verificar_persistencia)}
     if caminho == "/api/eventos-win":
@@ -1018,7 +1044,13 @@ def acao(caminho, d, eu=None):
             return {"erro": "A conexão está fora do ar agora."}
         return {"ok": em_fundo("rotcarga", testar_roteador_carga)}
     if caminho == "/api/atualizacao":
-        return {"ok": em_fundo("atualizacao", checar_atualizacao, True)}  # clique explícito = instala se houver versão nova
+        if not em_fundo("atualizacao", checar_atualizacao, True):  # clique explícito = instala se houver versão nova
+            return {"ok": False}
+        for _ in range(70):  # espera o resultado para responder na hora, em vez de deixar a pessoa sem saber
+            if "atualizacao" not in otim["rodando"]:
+                break
+            time.sleep(0.5)
+        return {"ok": True, "resultado": texto_atualizacao(atualiz, VERSAO)}
     if caminho == "/api/atualizar-agora":
         if not man_pend:
             return {"erro": "Nenhuma atualização pendente."}
@@ -1548,7 +1580,7 @@ ARQ_REL_OP = os.path.join(BASE, "Relatorio para a operadora.html")
 ARQ_DIAG = os.path.join(BASE, "Diagnostico da Sentinela.txt")
 seg = {"itens": [], "nota": None, "quando": None, "rodando": False}
 otim = {"canais": None, "dns": None, "carga": None, "rot_carga": None, "rodando": [], "trafego": None, "wifi_det": {}}
-atualiz = {"nova": None, "url": "", "notas": "", "checado": None, "erro": ""}
+atualiz = {"nova": None, "url": "", "notas": "", "checado": None, "erro": "", "falha": ""}
 ssdp_cache = {"t": 0, "dados": {}}
 net_ant = [None]
 
@@ -3383,19 +3415,27 @@ def baixar_manifesto():
     return man if isinstance(man, dict) else None
 
 
+def texto_atualizacao(a, versao):
+    """Frase em português com o resultado de uma verificação de atualização. Função pura."""
+    if a.get("falha"):
+        return a["falha"]
+    if a.get("nova"):
+        return f"Versão {a['nova']} encontrada" + (f", mas não foi instalada: {a['erro']}." if a.get("erro") else ". Instalando; a Sentinela reinicia sozinha e a janela abre de novo.")
+    return f"Você já está com a versão mais nova ({versao})."
+
+
 def checar_atualizacao(forcar=False):
     """Procura versão nova. Se houver e a atualização automática estiver ligada, confere a assinatura, instala e reinicia."""
     if not (cfg.get("url_versao") or URL_PADRAO).startswith("https://"):
         return
-    atualiz["checado"] = agora()
+    atualiz["falha"] = ""
     man = baixar_manifesto()
-    if not man:
+    if not man or "versao" not in man:
+        atualiz["falha"] = "Não consegui falar com o servidor de atualização. Confira a internet e tente de novo."
         log("sistema", "Não consegui verificar atualizações agora.")
         return
-    try:
-        nova = str(man["versao"])
-    except KeyError:
-        return
+    atualiz["checado"] = agora()  # só conta como verificado quando o servidor respondeu de verdade
+    nova = str(man["versao"])
     if versao_tupla(nova) <= versao_tupla(VERSAO):
         atualiz.update(nova=None, notas="")
         return
@@ -4577,6 +4617,229 @@ def loop_persistencia():
         except Exception as e:
             log("sistema", f"O vigia de mudanças do Windows falhou: {str(e)[:80]}")
         time.sleep(20 * 60)
+
+
+# ---- isca na rede: portas que ninguém legítimo usa; quem bater nelas está explorando a rede ----
+ARQ_ISCA = os.path.join(BASE, "isca.json")
+# nenhuma destas está em PORTAS nem em PORTAS_VIGIA, para o scanner do Sentinela (neste e em outros PCs) nunca disparar a isca
+PORTAS_ISCA = {1433: "banco de dados SQL Server", 3306: "banco de dados MySQL", 5432: "banco de dados PostgreSQL", 6379: "Redis",
+               9200: "Elasticsearch", 11211: "Memcached", 27017: "banco de dados MongoDB", 2375: "Docker sem proteção"}
+isca = {"ativa": False, "portas": [], "falhas": {}, "eventos": [], "total": 0, "desde": None}
+_isca_vistos = {}   # ip -> {"t": último aviso, "portas": {porta: instante}}
+isca_lock = threading.Lock()
+
+
+def ips_do_pc():
+    """Endereços deste computador (a própria varredura dele não pode disparar a isca)."""
+    r = {"127.0.0.1", "::1"}
+    if info.get("ip"):
+        r.add(info["ip"])
+    try:
+        for x in socket.getaddrinfo(socket.gethostname(), None):
+            r.add(x[4][0])
+    except OSError:
+        pass
+    return r
+
+
+def classificar_toque(ip, porta, agora, vistos, ignorar, meus, gateway=None):
+    """Decide o que um toque na isca significa. Devolve None (ignorar) ou {nivel, texto, avisar}. Só mexe em 'vistos'."""
+    try:
+        a = ipaddress.ip_address(str(ip).split("%")[0])
+    except ValueError:
+        return None
+    if a.is_loopback or str(a) in meus or str(a) in set(ignorar or []) or (gateway and str(a) == gateway) or a.is_unspecified:
+        return None
+    v = vistos.setdefault(str(a), {"t": 0, "portas": {}})
+    v["portas"] = {p: t for p, t in v["portas"].items() if agora - t < 60}
+    v["portas"][porta] = agora
+    publico = a.is_global
+    varredura = len(v["portas"]) >= 3
+    if publico:
+        nivel, tx = "ruim", f"Alguém da internet ({a}) bateu na porta {porta} ({PORTAS_ISCA.get(porta, '')}) deste computador. Isso significa que essa porta está chegando da internet: confira o roteador."
+    elif varredura:
+        nivel, tx = "ruim", f"O aparelho {a} está varrendo as portas deste computador ({len(v['portas'])} portas em menos de 1 minuto). Se não é você nem a TI usando um scanner, desconecte esse aparelho."
+    else:
+        nivel, tx = "aviso", f"O aparelho {a} tentou conectar na porta {porta} ({PORTAS_ISCA.get(porta, '')}), que nenhum aparelho seu usa. Se for você ou a TI testando a rede, é só ignorar esse aparelho."
+    avisa = agora - v["t"] > 1800 or (nivel == "ruim" and v.get("nivel") != "ruim")
+    if avisa:
+        v["t"] = agora
+    v["nivel"] = max([nivel, v.get("nivel") or "aviso"], key=lambda n: n == "ruim")
+    if len(vistos) > 500:
+        for k in sorted(vistos, key=lambda k: vistos[k]["t"])[:250]:
+            vistos.pop(k, None)
+    return {"nivel": nivel, "texto": tx, "avisar": avisa, "ip": str(a), "porta": porta}
+
+
+def nome_do_ip(ip):
+    for d in list(disp.values()):
+        if isinstance(d, dict) and d.get("ip") == ip and d.get("nome"):
+            return str(d["nome"])[:40]
+    return ""
+
+
+def registrar_toque(ip, porta, agora=None):
+    agora = agora or time.time()
+    with isca_lock:
+        r = classificar_toque(ip, porta, agora, _isca_vistos, cfg.get("isca_ignorar") or [], ips_do_pc(), info.get("gateway"))
+        if not r:
+            return None
+        isca["total"] += 1
+        ev = {"quando": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "ip": r["ip"], "nome": nome_do_ip(r["ip"]), "porta": porta, "nivel": r["nivel"], "texto": r["texto"]}
+        ult = isca["eventos"][0] if isca["eventos"] else None
+        if ult and ult["ip"] == ev["ip"] and ult["porta"] == porta and ult["quando"][:16] == ev["quando"][:16]:
+            return r  # mesma tentativa repetida no mesmo minuto: não enche a lista
+        isca["eventos"].insert(0, ev)
+        del isca["eventos"][100:]
+        salvar_json(ARQ_ISCA, {"eventos": isca["eventos"], "total": isca["total"]})
+    return r
+
+
+def abrir_isca():
+    """Abre as portas da isca que estiverem livres. Devolve {porta: socket}."""
+    abertas = {}
+    for porta in PORTAS_ISCA:
+        try:
+            sk = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            if not WIN:
+                sk.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # no Windows isso permitiria roubar a porta
+            sk.bind(("0.0.0.0", porta))
+            sk.listen(8)
+            sk.setblocking(False)
+            abertas[porta] = sk
+            isca["falhas"].pop(porta, None)
+        except OSError:
+            isca["falhas"][porta] = "em uso por outro programa deste computador"
+            try:
+                sk.close()
+            except OSError:
+                pass
+    return abertas
+
+
+def fechar_isca(abertas):
+    for sk in abertas.values():
+        try:
+            sk.close()
+        except OSError:
+            pass
+    abertas.clear()
+
+
+bloqueio = {"msg": "", "ok": None}
+
+
+def validar_ip_bloqueio(ip):
+    """Só endereços IPv4 de outros aparelhos. Nunca este PC, o roteador ou o endereço de retorno. Devolve (ip, erro)."""
+    try:
+        a = ipaddress.ip_address(ip) if isinstance(ip, str) else None
+    except ValueError:
+        a = None
+    if not a or a.version != 4:
+        return None, "Endereço inválido."
+    if a.is_loopback or a.is_unspecified or a.is_multicast or str(a) in ips_do_pc() or str(a) == info.get("gateway"):
+        return None, "Não bloqueio este computador nem o roteador, para não derrubar a sua rede."
+    return str(a), ""
+
+
+def rodar_admin_ps(cmd, t=90):
+    """Roda um comando PowerShell como administrador (o Windows pede confirmação). True/False, ou None se a pessoa recusou."""
+    b64 = base64.b64encode(cmd.encode("utf-16-le")).decode()
+    out = ps("try{$p=Start-Process -FilePath powershell -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','%s' -Verb RunAs -Wait -PassThru -WindowStyle Hidden;"
+             "'RC='+$p.ExitCode}catch{'CANCELADO'}" % b64, t)
+    if "CANCELADO" in out or "RC=" not in out:
+        return None
+    return "RC=0" in out
+
+
+def regra_existe(ip):
+    out = ps("@(Get-NetFirewallRule -DisplayName 'Sentinela bloqueio %s' -ErrorAction SilentlyContinue).Count" % ip, 20).strip()
+    return out.endswith("1")
+
+
+def bloquear_ip(ip, bloquear=True):
+    """Cria (ou remove) uma regra do Firewall do Windows que impede esse aparelho de falar com ESTE computador. Reversível."""
+    ip, erro = validar_ip_bloqueio(ip)
+    if erro:
+        bloqueio.update(msg=erro, ok=False)
+        return
+    if not WIN:
+        bloqueio.update(msg="O bloqueio só funciona no Windows.", ok=False)
+        return
+    nome = "Sentinela bloqueio " + ip
+    if bloquear:
+        cmd = f"try{{New-NetFirewallRule -DisplayName '{nome}' -Group 'Sentinela' -Direction Inbound -Action Block -RemoteAddress {ip} -Profile Any -ErrorAction Stop|Out-Null;exit 0}}catch{{exit 1}}"
+    else:
+        cmd = f"try{{Remove-NetFirewallRule -DisplayName '{nome}' -ErrorAction Stop;exit 0}}catch{{exit 1}}"
+    bloqueio.update(msg="Confirme a janela do Windows…", ok=None)
+    r = rodar_admin_ps(cmd)
+    existe = regra_existe(ip)
+    if r is None:
+        if existe == bloquear:  # a pessoa confirmou tarde: o Windows aplicou depois do tempo de espera
+            r = True
+        else:
+            bloqueio.update(msg="Você não autorizou o pedido do Windows. Nada foi alterado.", ok=False)
+            return
+    if not r or existe != bloquear:
+        bloqueio.update(msg="O Windows não aceitou a mudança no firewall. Nada foi alterado.", ok=False)
+        return
+    lista = [x for x in (cfg.get("bloqueados") or []) if isinstance(x, str) and x != ip]
+    if bloquear:
+        lista.append(ip)
+    cfg["bloqueados"] = lista[-50:]
+    salvar_json(ARQ_CFG, cfg, True)
+    log("seguranca", f"{ip} foi {'bloqueado' if bloquear else 'desbloqueado'} neste computador pelo firewall do Windows.")
+    bloqueio.update(msg=f"{ip} foi {'bloqueado' if bloquear else 'desbloqueado'} neste computador.", ok=True)
+
+
+@resiliente
+def loop_isca():
+    import select
+    saved = ler_json(ARQ_ISCA, {})
+    if isinstance(saved.get("eventos"), list):
+        isca["eventos"] = [e for e in saved["eventos"] if isinstance(e, dict)][:100]
+    isca["total"] = saved.get("total", 0) if isinstance(saved.get("total"), int) else 0
+    abertas = {}
+    limite = {"min": 0, "n": 0}
+    while True:
+        try:
+            if not conf("isca_on"):
+                if abertas:
+                    fechar_isca(abertas)
+                    log("seguranca", "Isca na rede desligada.")
+                isca.update(ativa=False, portas=[], desde=None)
+                time.sleep(2)
+                continue
+            if not abertas:
+                abertas = abrir_isca()
+                isca.update(ativa=bool(abertas), portas=sorted(abertas), desde=datetime.now().strftime("%Y-%m-%d %H:%M:%S") if abertas else None)
+                if abertas:
+                    log("seguranca", "Isca na rede ligada nas portas " + ", ".join(map(str, sorted(abertas))) + ".")
+                else:
+                    time.sleep(5)
+                    continue
+            pronto, _, _ = select.select(list(abertas.values()), [], [], 1.0)
+            for sk in pronto:
+                try:
+                    c, end = sk.accept()
+                except OSError:
+                    continue
+                c.close()  # nunca lê nem responde nada: só anota quem bateu
+                minuto = int(time.time() // 60)
+                if limite["min"] != minuto:
+                    limite.update(min=minuto, n=0)
+                limite["n"] += 1
+                if limite["n"] > 120:
+                    continue  # inundação: segura o disco e o aviso
+                r = registrar_toque(end[0], sk.getsockname()[1])
+                if r:
+                    log("seguranca", r["texto"])
+                    if r["avisar"]:
+                        avisar("Isca na rede: " + r["texto"], "seguranca")
+        except Exception as e:
+            fechar_isca(abertas)
+            log("sistema", f"A isca na rede falhou e vai reiniciar: {str(e)[:80]}")
+            time.sleep(5)
 
 
 # ---- erros do Windows (Visualizador de Eventos), explicados em português ----
@@ -5942,7 +6205,7 @@ def estado(sess=None):
                 "usuarios": usuarios_publico() if sess and sess.get("papel") == "admin" else [], "recup": bool(ler_recup()), "ajustes": {k: conf(k) for k in PADRAO},
                 "versao": VERSAO, "atualizacao": dict(atualiz), "seguranca": dict(seg), "otim": resumo_otim(),
                 "tipos": TIPOS_PT, "portas": PORTAS, "rede": {"id": perfil["id"], "nome": redes_conh.get(perfil["id"], {}).get("nome", ""), "varrer": varrer_liberado(), "privada": bool(info["rede"])},
-                "ferr": ({"trace": ferr["trace"], "conex": ferr["conex"], "rede": ferr["rede"], "wifi": ferr["wifi"], "dns": ferr["dns"], "mtu": ferr["mtu"], "nat": ferr["nat"], "porta": ferr["porta"], "cert": ferr["cert"], "wol": ferr["wol"], "ippub": dict(ippub)} if sess and sess.get("papel") == "admin" else None), "diag": dg, "ocorr": oc, "persist": dict(persist), "manut": {"lixo": manut["lixo"], "pc": manut["pc"], "inicio": manut["inicio"], "eventos": manut["eventos"], "dados": dados_res}, "redes": resumo_redes(), "roteador": resumo_roteador(), "limpeza": {"itens": list(limp["itens"]), "descricoes": {k: [v[0], v[2]] for k, v in LIMPEZAS.items()}, "rodando": "limpeza" in otim["rodando"]}}
+                "ferr": ({"trace": ferr["trace"], "conex": ferr["conex"], "rede": ferr["rede"], "wifi": ferr["wifi"], "dns": ferr["dns"], "mtu": ferr["mtu"], "nat": ferr["nat"], "porta": ferr["porta"], "cert": ferr["cert"], "wol": ferr["wol"], "ippub": dict(ippub)} if sess and sess.get("papel") == "admin" else None), "diag": dg, "ocorr": oc, "persist": dict(persist), "isca": {"on": bool(conf("isca_on")), "ativa": isca["ativa"], "portas": isca["portas"], "falhas": dict(isca["falhas"]), "eventos": list(isca["eventos"][:30]), "total": isca["total"], "desde": isca["desde"], "ignorados": len(cfg.get("isca_ignorar") or []), "bloqueados": [x for x in (cfg.get("bloqueados") or []) if isinstance(x, str)], "bloqueio": dict(bloqueio), "nomes": {str(k): v for k, v in PORTAS_ISCA.items()}}, "manut": {"lixo": manut["lixo"], "pc": manut["pc"], "inicio": manut["inicio"], "eventos": manut["eventos"], "dados": dados_res}, "redes": resumo_redes(), "roteador": resumo_roteador(), "limpeza": {"itens": list(limp["itens"]), "descricoes": {k: [v[0], v[2]] for k, v in LIMPEZAS.items()}, "rodando": "limpeza" in otim["rodando"]}}
 
 
 bloq = {"total": 0, "log_t": 0, "pend": 0}
@@ -7542,6 +7805,9 @@ h1{font-size:32px}
 <div id="sgLista" style="margin-top:14px;display:grid;gap:10px"></div>
 <h2>Vigia de mudanças no Windows</h2><div class="card"><div class="mut" style="max-width:72ch">Invasores se mantêm dentro de um computador criando programas de inicialização, serviços, tarefas agendadas ou usuários. O Sentinela guarda uma foto do que existe hoje e avisa quando algo novo aparece. Confere a cada 20 minutos.</div>
 <div id="psRes" style="margin-top:12px;display:grid;gap:8px"></div><div class="acts" style="margin-top:12px"><button class="btn sec" id="psBtn" type="button">Verificar agora</button></div></div>
+<h2>Isca na rede</h2><div class="card"><div class="mut" style="max-width:72ch">O Sentinela abre portas falsas que nenhum aparelho seu usa. Se algum aparelho da rede bater nelas, ele está explorando a rede, e você é avisado. A isca nunca responde nada. Quando ligar, o Windows pode perguntar se libera o acesso: escolha <b>Redes privadas</b>.</div>
+<label class="ck" style="margin-top:12px"><input type="checkbox" id="iscaOn"><span>Ligar a isca neste computador</span></label>
+<div class="mut" id="iscaSt" style="margin-top:8px"></div><div id="iscaRes" style="margin-top:12px;display:grid;gap:8px"></div><div id="iscaBloq" style="margin-top:12px;display:grid;gap:8px"></div><div class="mut" style="margin-top:10px;max-width:72ch">O bloqueio vale só para este computador (regra no Firewall do Windows, que você pode desfazer aqui). Para proteger a rede toda, bloqueie o aparelho no roteador.</div></div>
 <h2>Como a Sentinela se protege</h2><div class="card"><ul class="mut" style="padding-left:20px;max-width:75ch;display:grid;gap:4px">
 <li>Só aceita conexões deste computador, nunca da rede nem da internet.</li>
 <li>Exige uma chave de abertura e um cookie de sessão que o navegador não consegue ler.</li>
@@ -7711,7 +7977,7 @@ function aplicarTema(){document.documentElement.dataset.t=(tema==='escuro'||(tem
 mq.onchange=aplicarTema;
 $$('.seg button').forEach(b=>b.onclick=async()=>{tema=b.dataset.t;aplicarTema();await post('/api/tema',{tema})});
 document.documentElement.dataset.t=mq.matches?'dark':'light';
-function aviso(t){const e=$('#toast');e.textContent=t;e.classList.add('on');clearTimeout(aviso.h);aviso.h=setTimeout(()=>e.classList.remove('on'),2800)}
+function aviso(t){const e=$('#toast');e.textContent=t;e.classList.add('on');clearTimeout(aviso.h);aviso.h=setTimeout(()=>e.classList.remove('on'),2800+String(t).length*45)}
 $$('#nav button').forEach(b=>b.onclick=()=>{aba=b.dataset.a;mostrar()});
 function mostrar(){$$('#nav button').forEach(b=>b.setAttribute('aria-current',b.dataset.a===aba));['geral','ocorr','diag','aparelhos','empresa','seguranca','otimizacao','limpeza','roteador','historico','registro','alertas','config','ferramentas'].forEach(i=>$('#'+i).hidden=aba!==i);if(D&&aba==='ferramentas'){const F=D.ferr||{};if(!F.rede&&!rodando('cfgrede'))post('/api/ferr-rede');if(!F.wifi&&!rodando('canais'))post('/api/ferr-wifi');if(!F.conex&&!rodando('conex'))post('/api/ferr-conex');if(!(F.ippub&&F.ippub.ip)&&!rodando('ippub'))post('/api/ferr-ippub')}if(aba==='config'&&D){carregarAjustes();redesConfig()}if(aba==='diag'&&D)abrirDiag();if(D&&aba==='otimizacao'){if(!D.manut.pc&&!rodando('pcsaude'))post('/api/pc-saude');if(!D.manut.inicio&&!rodando('inicio'))post('/api/inicio-listar')}if(D&&aba==='limpeza'&&!D.manut.lixo&&!rodando('lixo'))post('/api/lixo-analisar');render()}
 const corMs=m=>m===null?css('--bad'):m<LAT*.4?css('--ac'):m<LAT?css('--warn'):css('--bad');
@@ -7759,7 +8025,7 @@ const av=$('#redeAv');av.hidden=!(D.rede.id&&D.rede.privada&&!D.rede.varrer);if(
 const ns=D.seguranca.itens.filter(x=>x.nivel==='ruim'||x.nivel==='aviso').length,sb=$('#nSeg');sb.hidden=!ns;sb.textContent=ns;
 const up=D.atualizacao;$('#upd').hidden=!up.nova;if(up.nova)$('#updT').textContent='Versão '+up.nova+' disponível (você tem a '+D.versao+'). '+(up.notas||'')+(up.erro?' Não instalada: '+up.erro+'.':'');$('#updBtn').hidden=!up.nova;
 const au=$('#atuTxt'),ab=$('#btnAtuAgora'),busc=rodando('atualizacao')||rodando('atualizar');ab.hidden=!up.nova;ab.disabled=busc;
-au.textContent=busc?(up.nova?'Instalando a versão '+up.nova+'… a Sentinela reinicia sozinha e a janela abre de novo.':'Procurando…'):up.nova?('Versão '+up.nova+' encontrada.'+(up.erro?' Não instalada: '+up.erro:'')):up.checado?('Você já está na versão mais recente ('+D.versao+'). Última verificação: '+up.checado.slice(11,16)+'.'):'';
+au.textContent=busc?(up.nova?'Instalando a versão '+up.nova+'… a Sentinela reinicia sozinha e a janela abre de novo.':'Procurando…'):up.falha?up.falha:up.nova?('Versão '+up.nova+' encontrada.'+(up.erro?' Não instalada: '+up.erro:'')):up.checado?('Você já está na versão mais recente ('+D.versao+'). Última verificação: '+up.checado.slice(11,16)+'.'):'';
 $('#tgOn').textContent=D.tg?'Alertas ligados':'Alertas desligados';$('#tgDot').style.background=D.tg?css('--ac'):css('--mut')}
 function barras(p){const d=el('div','bars');d.setAttribute('role','img');const n=p>=75?4:p>=50?3:p>=25?2:1;d.setAttribute('aria-label','Sinal Wi-Fi '+p+'%');[8,12,17,22].forEach((h,i)=>{const b=el('i',i<n?'on':'');b.style.height=h+'px';d.append(b)});return d}
 const IC={internet:'<path d="M2 12h20M12 2a15 15 0 0 1 0 20M12 2a15 15 0 0 0 0 20"/><circle cx="12" cy="12" r="10"/>',roteador:'<rect x="3" y="14" width="18" height="6" rx="2"/><path d="M7 17h.01M11 17h.01M8 11a6 6 0 0 1 8 0M5.5 8.5a10 10 0 0 1 13 0"/>',aparelhos:'<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>',seguranca:'<path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/><path d="M9 12l2 2 4-4"/>'};
@@ -8027,7 +8293,16 @@ if(!P||!P.quando){R.append(el('div','mut',rodando('persist')?'Verificando…':'A
 if(P.erro){R.append(el('div','mut',P.erro));return}
 if(!P.mudancas.length)R.append(el('div','mut','Nenhuma mudança desde que o Sentinela guardou a foto ('+(P.base_em||'').slice(5,16)+'). Vigiando '+Object.values(P.contagem||{}).reduce((a,b)=>a+b,0)+' itens.'));
 P.mudancas.forEach(m=>{const d=el('div','card sg n-'+m.nivel);d.append(el('div','n',(m.quando||'').slice(5,16)+' · '+({inicio:'Inicialização',servicos:'Serviço',tarefas:'Tarefa agendada',usuarios:'Usuário',admins:'Administrador'}[m.tipo]||m.tipo)),el('div','mut',m.texto));R.append(d)})}
-function seguranca(){persistUI();const s=D.seguranca,n=s.nota,run=rodando('seguranca');botao($('#sgBtn'),'seguranca','Verificar agora','Verificando…');
+function iscaUI(){const I=D.isca,R=$('#iscaRes'),S=$('#iscaSt');if(!I||!R)return;R.textContent='';$('#iscaOn').checked=!!I.on;
+const nf=Object.keys(I.falhas||{}).length;
+S.textContent=!I.on?'Desligada.':I.ativa?'Ligada em '+I.portas.length+' portas ('+I.portas.join(', ')+')'+(nf?'; '+nf+' em uso por outro programa e puladas.':'.')+' Toques até agora: '+I.total+'.':'Ligando… Se não ligar, outro programa pode estar usando todas as portas.';
+if(I.on&&I.ativa&&!I.eventos.length)R.append(el('div','mut','Ninguém bateu nas portas falsas. É o que se espera.'));
+(I.eventos||[]).forEach(e=>{const c=el('div','card sg n-'+e.nivel),b=el('button','btn sec','É meu, ignorar este aparelho');b.type='button';b.onclick=()=>post('/api/isca-ignorar',{ip:e.ip}).then(()=>{aviso('Aparelho ignorado.');ciclo()});
+const bl=(I.bloqueados||[]).includes(e.ip),bb=el('button','btn sec',bl?'Já bloqueado':'Bloquear neste computador');bb.type='button';bb.disabled=bl||rodando('bloqueio');bb.onclick=()=>post('/api/bloquear',{ip:e.ip,bloquear:true}).then(r=>{if(r.erro)aviso(r.erro);[800,4000,12000].forEach(t=>setTimeout(ciclo,t))});
+const ac=el('div','acts');ac.append(bb,b);c.append(el('div','n',(e.quando||'').slice(5,16)+' · '+e.ip+(e.nome?' ('+e.nome+')':'')+' · porta '+e.porta),el('div','mut',e.texto),ac);R.append(c)});
+const BL=$('#iscaBloq');BL.textContent='';if(I.bloqueio&&I.bloqueio.msg)BL.append(el('div','mut',I.bloqueio.msg));
+(I.bloqueados||[]).forEach(ip=>{const l=el('div','acts'),u=el('button','btn sec','Desbloquear');u.type='button';u.disabled=rodando('bloqueio');u.onclick=()=>post('/api/bloquear',{ip:ip,bloquear:false}).then(()=>[800,4000,12000].forEach(t=>setTimeout(ciclo,t)));l.append(el('span','n','Bloqueado: '+ip),u);BL.append(l)})}
+function seguranca(){persistUI();iscaUI();const s=D.seguranca,n=s.nota,run=rodando('seguranca');botao($('#sgBtn'),'seguranca','Verificar agora','Verificando…');
 const cor=n==null?css('--mut'):n>=85?css('--ac'):n>=60?css('--warn'):css('--bad');$('#sgNota').textContent=n==null?'-':n;$('#sgNota').style.color=cor;
 $('#sgTxt').textContent=n==null?(run?'Verificando…':'Ainda não verificado'):n>=85?'Rede bem protegida':n>=60?'Há pontos de atenção':'Precisa de atenção';
 $('#sgBar').style.width=(n||0)+'%';$('#sgBar').style.background=cor;$('#sgQuando').textContent=s.quando?'Última verificação: '+s.quando.slice(5,16):'';
@@ -8157,6 +8432,7 @@ $('#btnCanal').onclick=()=>rodar_('/api/canais','Analisando o Wi-Fi…');
 $('#lxAnalisar').onclick=()=>post('/api/lixo-analisar').then(()=>setTimeout(ciclo,600));
 $('#lxLimpar').onclick=()=>{const b=$('#lxLimpar');if(!lxConf){lxConf=setTimeout(()=>{lxConf=0;lixo()},5000);b.textContent='Clique de novo para apagar';return}clearTimeout(lxConf);lxConf=0;
 post('/api/lixo-limpar',{ids:Object.keys(lxSel).filter(k=>lxSel[k])}).then(r=>{aviso(r.erro||(r.ok?'Limpando…':'Já está em andamento.'));setTimeout(ciclo,1000);setTimeout(ciclo,4000)})};
+$('#iscaOn').onchange=e=>post('/api/isca-config',{ligada:e.target.checked}).then(()=>{aviso(e.target.checked?'Isca ligada.':'Isca desligada.');[500,2500].forEach(t=>setTimeout(ciclo,t))});
 $('#psBtn').onclick=()=>post('/api/persist-agora').then(()=>[400,3000,8000].forEach(t=>setTimeout(ciclo,t)));
 $('#evBtn').onclick=()=>post('/api/eventos-win').then(()=>[400,3000,9000].forEach(t=>setTimeout(ciclo,t)));
 $('#pcBtn').onclick=()=>post('/api/pc-saude').then(()=>setTimeout(ciclo,1500));
@@ -8176,7 +8452,7 @@ $('#dnsAuto').onchange=e=>post('/api/dns-auto',{ligado:e.target.checked}).then((
 $('#btnDns').onclick=()=>rodar_('/api/dns-teste','Testando o DNS…');
 $('#btnCarga').onclick=()=>rodar_('/api/carga-teste','Teste iniciado.');
 $('#rcBtn').onclick=()=>post('/api/rot-carga-teste').then(r=>{rcMsg=r.erro||(r.ok===false?'Já está testando.':'');aviso(rcMsg||'Teste iniciado: a internet vai ficar ocupada por alguns segundos.');rotCarga();setTimeout(ciclo,300);setTimeout(ciclo,2500)});
-$('#btnAtual').onclick=()=>post('/api/atualizacao').then(r=>{aviso(r.erro||(r.ok===false?'Já está em andamento.':'Procurando atualização… se houver, instalo e reinicio sozinha.'));[300,2500,6000].forEach(t=>setTimeout(ciclo,t))});
+$('#btnAtual').onclick=()=>{$('#atuTxt').textContent='Procurando…';aviso('Procurando atualização…');return post('/api/atualizacao').then(r=>{aviso(r.erro||(r.ok===false?'Já está procurando, aguarde um instante.':(r.resultado||'Verificado.')));[300,2500,6000].forEach(t=>setTimeout(ciclo,t))});};
 $('#btnAtuAgora').onclick=()=>post('/api/atualizar-agora').then(r=>{aviso(r.ok?'Instalando… a Sentinela vai reiniciar sozinha.':(r.erro||'Não consegui.'));[300,2500].forEach(t=>setTimeout(ciclo,t))});
 $('#updBtn').onclick=()=>post('/api/atualizar-agora').then(r=>aviso(r.ok?'Instalando… a Sentinela vai reiniciar sozinha.':(r.erro||'Não consegui.')));
 let sair=0;$('#btnSair').onclick=async()=>{const b=$('#btnSair');if(!sair){sair=setTimeout(()=>{sair=0;b.textContent='Fechar o programa por completo'},4000);b.textContent='Clique de novo para confirmar';return}
@@ -8436,7 +8712,7 @@ def main():
         log("seguranca", "ATENÇÃO: os arquivos do programa não conferem com os do instalador.")
     if conf("inicio_win"):
         threading.Thread(target=aplicar_inicio, args=(True,), daemon=True).start()
-    for f in (loop_trafego, loop_seg, loop_canais, loop_atualizacao, loop_dns_auto, loop_rot_vigia, loop_servicos, loop_resumo, loop_ippub, loop_autoteste, loop_certificados, loop_eventos, loop_persistencia):
+    for f in (loop_trafego, loop_seg, loop_canais, loop_atualizacao, loop_dns_auto, loop_rot_vigia, loop_servicos, loop_resumo, loop_ippub, loop_autoteste, loop_certificados, loop_eventos, loop_persistencia, loop_isca):
         threading.Thread(target=f, daemon=True).start()
     for f in (loop_ident, loop_scan, loop_rede):
         threading.Thread(target=f, daemon=True).start()
