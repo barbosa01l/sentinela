@@ -16,7 +16,7 @@ try:
 except ImportError:
     winsound = None
 
-VERSAO = "9.17"
+VERSAO = "9.18"
 NOME = "Sentinela"
 INTERVALO_PING = 3      # segundos entre medições
 INTERVALO_SCAN = 60     # segundos entre varreduras de aparelhos
@@ -1000,6 +1000,8 @@ def acao(caminho, d, eu=None):
         if erro_:
             return {"erro": erro_}
         return {"ok": em_fundo("bloqueio", bloquear_ip, ip_, bool(d.get("bloquear", True)))}
+    if caminho == "/api/saude-agora":
+        return {"ok": True, "novos": [p_["texto"] for p_ in verificar_saude()], "problemas": list(saude["problemas"])}
     if caminho == "/api/defender-agora":
         return {"ok": em_fundo("defender", verificar_defender)}
     if caminho == "/api/auditoria-agora":
@@ -6666,7 +6668,7 @@ def estado(sess=None):
                 "usuarios": usuarios_publico() if sess and sess.get("papel") == "admin" else [], "recup": bool(ler_recup()), "ajustes": {k: conf(k) for k in PADRAO},
                 "versao": VERSAO, "atualizacao": dict(atualiz), "seguranca": dict(seg), "otim": resumo_otim(),
                 "tipos": TIPOS_PT, "portas": PORTAS, "rede": {"id": perfil["id"], "nome": redes_conh.get(perfil["id"], {}).get("nome", ""), "varrer": varrer_liberado(), "privada": bool(info["rede"])},
-                "ferr": ({"trace": ferr["trace"], "conex": ferr["conex"], "rede": ferr["rede"], "wifi": ferr["wifi"], "dns": ferr["dns"], "mtu": ferr["mtu"], "nat": ferr["nat"], "porta": ferr["porta"], "cert": ferr["cert"], "wol": ferr["wol"], "ippub": dict(ippub)} if sess and sess.get("papel") == "admin" else None), "diag": dg, "ocorr": oc, "persist": dict(persist), "defender": dict(defender), "auditoria": dict(audit), "correcao": dict(correcao), "conexoes": dict(conx), "logons": dict(logons), "isca": {"on": bool(conf("isca_on")), "ativa": isca["ativa"], "portas": isca["portas"], "falhas": dict(isca["falhas"]), "eventos": list(isca["eventos"][:30]), "total": isca["total"], "desde": isca["desde"], "ignorados": len(cfg.get("isca_ignorar") or []), "bloqueados": [x for x in (cfg.get("bloqueados") or []) if isinstance(x, str)], "bloqueio": dict(bloqueio), "nomes": {str(k): v for k, v in PORTAS_ISCA.items()}}, "manut": {"lixo": manut["lixo"], "pc": manut["pc"], "inicio": manut["inicio"], "eventos": manut["eventos"], "dados": dados_res}, "redes": resumo_redes(), "roteador": resumo_roteador(), "limpeza": {"itens": list(limp["itens"]), "descricoes": {k: [v[0], v[2]] for k, v in LIMPEZAS.items()}, "rodando": "limpeza" in otim["rodando"]}}
+                "ferr": ({"trace": ferr["trace"], "conex": ferr["conex"], "rede": ferr["rede"], "wifi": ferr["wifi"], "dns": ferr["dns"], "mtu": ferr["mtu"], "nat": ferr["nat"], "porta": ferr["porta"], "cert": ferr["cert"], "wol": ferr["wol"], "ippub": dict(ippub)} if sess and sess.get("papel") == "admin" else None), "diag": dg, "ocorr": oc, "persist": dict(persist), "saude": {"quando": saude["quando"], "problemas": list(saude["problemas"])}, "defender": dict(defender), "auditoria": dict(audit), "correcao": dict(correcao), "conexoes": dict(conx), "logons": dict(logons), "isca": {"on": bool(conf("isca_on")), "ativa": isca["ativa"], "portas": isca["portas"], "falhas": dict(isca["falhas"]), "eventos": list(isca["eventos"][:30]), "total": isca["total"], "desde": isca["desde"], "ignorados": len(cfg.get("isca_ignorar") or []), "bloqueados": [x for x in (cfg.get("bloqueados") or []) if isinstance(x, str)], "bloqueio": dict(bloqueio), "nomes": {str(k): v for k, v in PORTAS_ISCA.items()}}, "manut": {"lixo": manut["lixo"], "pc": manut["pc"], "inicio": manut["inicio"], "eventos": manut["eventos"], "dados": dados_res}, "redes": resumo_redes(), "roteador": resumo_roteador(), "limpeza": {"itens": list(limp["itens"]), "descricoes": {k: [v[0], v[2]] for k, v in LIMPEZAS.items()}, "rodando": "limpeza" in otim["rodando"]}}
 
 
 bloq = {"total": 0, "log_t": 0, "pend": 0}
@@ -8268,7 +8270,7 @@ h1{font-size:32px}
 <div id="psRes" style="margin-top:12px;display:grid;gap:8px"></div><div class="acts" style="margin-top:12px"><button class="btn sec" id="psBtn" type="button">Verificar agora</button></div></div>
 <h2>Correções com um clique</h2><div class="card"><div class="mut" style="max-width:72ch">O Sentinela confere configurações do Windows que invasores exploram. Cada ponto fraco tem um botão que corrige (o Windows pede a sua confirmação de administrador). Se algo que estava certo piorar, você é avisado.</div>
 <div id="audRes" style="margin-top:12px;display:grid;gap:8px"></div><div class="acts" style="margin-top:12px"><button class="btn sec" id="audBtn" type="button">Verificar agora</button></div></div>
-<h2>Ameaças do Windows Defender</h2><div class="card"><div class="mut" style="max-width:72ch">O Sentinela lê o histórico do antivírus do Windows a cada 15 minutos e avisa quando ele encontra algo novo, inclusive quando não consegue resolver sozinho.</div>
+<div id="saudeAlerta" style="display:grid;gap:8px;margin-bottom:12px"></div><h2>Ameaças do Windows Defender</h2><div class="card"><div class="mut" style="max-width:72ch">O Sentinela lê o histórico do antivírus do Windows a cada 15 minutos e avisa quando ele encontra algo novo, inclusive quando não consegue resolver sozinho.</div>
 <div id="dfRes" style="margin-top:12px;display:grid;gap:8px"></div><div class="acts" style="margin-top:12px"><button class="btn sec" id="dfBtn" type="button">Verificar agora</button></div></div>
 <h2>Conexões suspeitas</h2><div class="card"><div class="mut" style="max-width:72ch">A cada 5 minutos o Sentinela olha quais programas estão falando com a internet e avisa os que parecem de invasor: programas sem assinatura em pastas temporárias, ferramentas do Windows usadas para baixar vírus e portas típicas de invasão.</div>
 <div id="cxRes" style="margin-top:12px;display:grid;gap:8px"></div><div class="acts" style="margin-top:12px"><button class="btn sec" id="cxBtn" type="button">Verificar agora</button></div></div>
@@ -8792,7 +8794,8 @@ if(!F||!F.quando){R.append(el('div','mut',rodando('defender')?'Verificando…':'
 if(F.erro){R.append(el('div','mut',F.erro));return}
 if(!F.ameacas.length){R.append(el('div','mut','Nenhuma ameaça registrada pelo Defender.'));return}
 F.ameacas.slice(0,5).forEach(a=>{const c=el('div','card sg n-'+(a.resolvida?'info':'ruim'));c.append(el('div','n',(a.quando||'').slice(5,16)+' · '+a.nome),el('div','mut',(a.arquivo?a.arquivo+' · ':'')+(a.resolvida?'Tratada pelo Defender.':'Não resolvida: rode uma verificação completa.')));R.append(c)})}
-function seguranca(){persistUI();defenderUI();auditoriaUI();conexUI();logonUI();iscaUI();const s=D.seguranca,n=s.nota,run=rodando('seguranca');botao($('#sgBtn'),'seguranca','Verificar agora','Verificando…');
+function saudeUI(){const R=$('#saudeAlerta');if(!R)return;R.textContent='';((D.saude||{}).problemas||[]).forEach(t=>{const c=el('div','card sg n-ruim');c.append(el('div','n','Um vigia do Sentinela não está funcionando'),el('div','mut',t));R.append(c)})}
+function seguranca(){saudeUI();persistUI();defenderUI();auditoriaUI();conexUI();logonUI();iscaUI();const s=D.seguranca,n=s.nota,run=rodando('seguranca');botao($('#sgBtn'),'seguranca','Verificar agora','Verificando…');
 const cor=n==null?css('--mut'):n>=85?css('--ac'):n>=60?css('--warn'):css('--bad');$('#sgNota').textContent=n==null?'-':n;$('#sgNota').style.color=cor;
 $('#sgTxt').textContent=n==null?(run?'Verificando…':'Ainda não verificado'):n>=85?'Rede bem protegida':n>=60?'Há pontos de atenção':'Precisa de atenção';
 $('#sgBar').style.width=(n||0)+'%';$('#sgBar').style.background=cor;$('#sgQuando').textContent=s.quando?'Última verificação: '+s.quando.slice(5,16):'';
@@ -9141,6 +9144,105 @@ def vigia():
             os._exit(0)
 
 
+# ---- saúde do próprio Sentinela: relatório automático + vigia dos vigias ----
+ARQ_SAUDE = os.path.join(BASE, "saude.json")
+T_INICIO = time.time()
+# nome: (rótulo, segundos até a 1ª leitura, intervalo entre leituras)
+MONITORES = {
+    "persist": ("Vigia de mudanças do Windows", 150, 20 * 60),
+    "audit": ("Auditoria de segurança", 100, 30 * 60),
+    "conx": ("Conexões suspeitas", 130, 5 * 60),
+    "defender": ("Ameaças do Defender", 200, 15 * 60),
+}
+saude = {"quando": None, "problemas": [], "avisados": [], "pausa": 0, "ult": 0}
+
+
+def _ts(txt):
+    try:
+        return datetime.strptime(str(txt), "%Y-%m-%d %H:%M:%S").timestamp()
+    except Exception:
+        return None
+
+
+def avaliar_saude(agora_ts, inicio_ts, estados, win=True, pausa_ts=0):
+    """Pura. estados: {nome: {"quando": texto|None, "erro": texto}}. Devolve lista de problemas {chave, nome, texto}."""
+    out = []
+    if not win:
+        return out
+    # depois de o computador dormir, os vigias precisam de um tempo para voltar: conta como se tivessem sido lidos na volta
+    ativo = agora_ts - max(inicio_ts, pausa_ts)
+    for chave, (rot, atraso, inter) in MONITORES.items():
+        e = estados.get(chave) if isinstance(estados.get(chave), dict) else {}
+        t = _ts(e.get("quando"))
+        erro = str(e.get("erro") or "")[:120]
+        if erro:
+            if ativo > atraso + inter:
+                out.append({"chave": chave, "nome": rot, "texto": f"{rot}: não consegue ler os dados do Windows ({erro})"})
+            continue
+        if t is None:
+            if ativo > atraso + 1.5 * inter + 60:
+                out.append({"chave": chave, "nome": rot, "texto": f"{rot}: ainda não fez nenhuma leitura."})
+        elif agora_ts - max(t, pausa_ts) > 2.5 * inter + 120:
+            out.append({"chave": chave, "nome": rot, "texto": f"{rot}: parou de atualizar há {int((agora_ts - t) // 60)} min."})
+    return out
+
+
+def estados_monitores():
+    return {"persist": dict(persist), "audit": dict(audit), "conx": dict(conx), "defender": dict(defender)}
+
+
+def montar_saude():
+    """Relatório de saúde em JSON simples (sem nenhum dado sensível)."""
+    ag = time.time()
+    est = estados_monitores()
+    probs = avaliar_saude(ag, T_INICIO, est, WIN, saude["pausa"])
+    mon = {}
+    for k, (rot, atraso, inter) in MONITORES.items():
+        e = est.get(k) or {}
+        mon[k] = {"nome": rot, "ultima_leitura": e.get("quando"), "erro": str(e.get("erro") or "")[:120], "intervalo_min": inter // 60}
+    auto = manut.get("auto") if isinstance(manut.get("auto"), dict) else {}
+    falhas = [str(i.get("nome"))[:60] for i in (auto.get("itens") or []) if isinstance(i, dict) and i.get("ok") is False][:20]
+    erros = [e for e in eventos if isinstance(e, dict) and e.get("tipo") == "sistema"][-20:]
+    return {"gerado_em": agora(), "versao": VERSAO, "windows": bool(WIN), "ligado_ha_min": int((ag - T_INICIO) // 60),
+            "monitores": mon, "problemas": [p_["texto"] for p_ in probs],
+            "autoteste": {"quando": auto.get("quando"), "resumo": auto.get("resumo"), "falhas": falhas},
+            "erros_recentes": [{"quando": e.get("quando"), "texto": str(e.get("texto"))[:160]} for e in erros],
+            "telegram_configurado": bool(cfg.get("tg_token") and cfg.get("tg_chat")),
+            "isca_ligada": bool(conf("isca_on"))}
+
+
+def verificar_saude():
+    """Grava o relatório e avisa (uma vez por episódio) se algum vigia parou. Devolve os problemas novos."""
+    ag = time.time()
+    if saude["ult"] and ag - saude["ult"] > 12 * 60:  # ficou muito tempo sem rodar: o computador dormiu ou travou
+        saude["pausa"] = ag
+    saude["ult"] = ag
+    salvar_json(ARQ_SAUDE, montar_saude())
+    atuais = avaliar_saude(ag, T_INICIO, estados_monitores(), WIN, saude["pausa"])
+    chaves = [p_["chave"] for p_ in atuais]
+    novos = [p_ for p_ in atuais if p_["chave"] not in saude["avisados"]]
+    saude["avisados"] = chaves  # quando volta ao normal, sai da lista e pode avisar de novo
+    saude.update(quando=agora(), problemas=[p_["texto"] for p_ in atuais])
+    for p_ in novos:
+        txt = "Atenção: um vigia do Sentinela não está funcionando. " + p_["texto"]
+        log("sistema", txt)
+        avisar(txt, "seguranca")
+    return novos
+
+
+@resiliente
+def loop_saude():
+    time.sleep(30)
+    n = 0
+    while True:
+        try:
+            verificar_saude()
+        except Exception as e:
+            log("sistema", f"O relatório de saúde falhou: {str(e)[:80]}")
+        n += 1
+        time.sleep(5 * 60)
+
+
 def main():
     if conferir_atualizacao_recente():
         reiniciar()
@@ -9206,7 +9308,7 @@ def main():
         log("seguranca", "ATENÇÃO: os arquivos do programa não conferem com os do instalador.")
     if conf("inicio_win"):
         threading.Thread(target=aplicar_inicio, args=(True,), daemon=True).start()
-    for f in (loop_trafego, loop_seg, loop_canais, loop_atualizacao, loop_dns_auto, loop_rot_vigia, loop_servicos, loop_resumo, loop_ippub, loop_autoteste, loop_certificados, loop_eventos, loop_persistencia, loop_isca, loop_auditoria, loop_conexoes, loop_defender):
+    for f in (loop_trafego, loop_seg, loop_canais, loop_atualizacao, loop_dns_auto, loop_rot_vigia, loop_servicos, loop_resumo, loop_ippub, loop_autoteste, loop_certificados, loop_eventos, loop_persistencia, loop_isca, loop_auditoria, loop_conexoes, loop_defender, loop_saude):
         threading.Thread(target=f, daemon=True).start()
     for f in (loop_ident, loop_scan, loop_rede):
         threading.Thread(target=f, daemon=True).start()

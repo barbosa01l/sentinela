@@ -1,18 +1,18 @@
 {
-  "versao": "9.17",
-  "notas": "Segurança: o vigia agora também avisa mudanças no arquivo hosts, proxy escondido, certificado raiz novo e porta nova aberta; lê o histórico do Defender e avisa ameaças; o resumo diário ganhou uma seção de segurança.",
+  "versao": "9.18",
+  "notas": "9.18: relatório de saúde automático (saude.json) e vigia dos vigias: avisa no Telegram se algum monitor do Sentinela parar de funcionar.",
   "arquivos": [
     {
       "nome": "painel_rede.py",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/painel_rede.py",
-      "sha256": "62863a1530e842fe8e1d872254044e435f541a4221644f12f2e4ecab1921880d",
-      "assinatura": "39a231d71380718be3067f9dac7ba64a7bd72a990589184c95b570d8aff863fc373e4f6f2f55677561710240879215ab7bf3828d56663c9b1efac3fb1d726a02"
+      "sha256": "f70d7ce6ccd2cb478f4be0dd5614bc805122a58882303e1c81dab63b1c4ed8c0",
+      "assinatura": "cdf08417de6a32c963234981270dfff37904dd8bd7ae14303219ca964d56be2338ff6e32538792d0e9ccfdba93e732299ef2327ddaf0fa052f1b71de465cc00f"
     },
     {
       "nome": "fabricantes.bin",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/fabricantes.bin",
       "sha256": "acc8b9048c7ed14e4b44dee5fe1a704598c6b55607eda7ea8fead4ba3d363b9d",
-      "assinatura": "0dfb687eaae20f3a61a9eef47555d5d1b2513a2bcd0066cfc33fb3cbaef208dab3a571b0eb05e2388b7516b7bfd4f80996736d6e2a979b5ee6bb5db078a9bd0b"
+      "assinatura": "2c3756041001aa437120ecd52d872e1441ebb8d8268e857ffc585dc078d363e3191ab2a3a990e308e98ba4f73db537eea3dd368c22ac0c61faf50a84ce2fc40f"
     }
   ]
 }
