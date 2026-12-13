@@ -1,18 +1,18 @@
 {
-  "versao": "9.15",
-  "notas": "Segurança: correções com um clique (SMBv1, acesso remoto, Convidado, pendrive, firewall, Defender, LLMNR), alerta se algo piorar, DNS sequestrado, conexões suspeitas e tentativas de login erradas.",
+  "versao": "9.17",
+  "notas": "Segurança: o vigia agora também avisa mudanças no arquivo hosts, proxy escondido, certificado raiz novo e porta nova aberta; lê o histórico do Defender e avisa ameaças; o resumo diário ganhou uma seção de segurança.",
   "arquivos": [
     {
       "nome": "painel_rede.py",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/painel_rede.py",
-      "sha256": "337e22707015ac7a4b821089786db5691e87dbd0004abcb93d1fffb670961d89",
-      "assinatura": "1d6d6bc4264c418784041201424eacb443f9cf5d8a36d1113842613f31c219aeacded696845297ec9731a1a387092e69d1fa42e5fe5ba246ed8e88a6008bc005"
+      "sha256": "62863a1530e842fe8e1d872254044e435f541a4221644f12f2e4ecab1921880d",
+      "assinatura": "39a231d71380718be3067f9dac7ba64a7bd72a990589184c95b570d8aff863fc373e4f6f2f55677561710240879215ab7bf3828d56663c9b1efac3fb1d726a02"
     },
     {
       "nome": "fabricantes.bin",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/fabricantes.bin",
       "sha256": "acc8b9048c7ed14e4b44dee5fe1a704598c6b55607eda7ea8fead4ba3d363b9d",
-      "assinatura": "322e8324b41e154bb71f59715640ae5a0182d4c236d8940138c48b9ee18948984e1cfc60f61123a695994ea27ad7b16dfbf92f217914ea144c4613e27d205e09"
+      "assinatura": "0dfb687eaae20f3a61a9eef47555d5d1b2513a2bcd0066cfc33fb3cbaef208dab3a571b0eb05e2388b7516b7bfd4f80996736d6e2a979b5ee6bb5db078a9bd0b"
     }
   ]
 }
