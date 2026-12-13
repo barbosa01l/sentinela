@@ -16,7 +16,7 @@ try:
 except ImportError:
     winsound = None
 
-VERSAO = "9.18"
+VERSAO = "9.20"
 NOME = "Sentinela"
 INTERVALO_PING = 3      # segundos entre medições
 INTERVALO_SCAN = 60     # segundos entre varreduras de aparelhos
@@ -3342,7 +3342,6 @@ def baixar_limitado(url, limite):
 
 def aplicar_arquivos(arquivos, pasta, versao):
     """Grava os arquivos já conferidos (com cópia de segurança), testa o programa novo e atualiza o código de integridade."""
-    import hashlib
     for nome, dados in arquivos.items():
         with open(os.path.join(pasta, nome + ".novo"), "wb") as f:
             f.write(dados)
@@ -4301,7 +4300,6 @@ def resumo_otim():
     ext = next((h for n, h in alv.items() if n.startswith("Google DNS")), [])
     v = [x for x in ref if x is not None]
     perda = round(100 * (len(ref) - len(v)) / len(ref)) if ref else None
-    media = round(sum(v) / len(v)) if v else None
     ve = [x for x in ext if x is not None]
     j_ext, j_rot = jitter(ext), jitter(ref)
     q = qualidade_chamadas(round(sum(ve) / len(ve)) if ve else None, j_ext, round(100 * (len(ext) - len(ve)) / len(ext)) if ext else None)
@@ -9176,9 +9174,7 @@ def avaliar_saude(agora_ts, inicio_ts, estados, win=True, pausa_ts=0):
         t = _ts(e.get("quando"))
         erro = str(e.get("erro") or "")[:120]
         if erro:
-            if ativo > atraso + inter:
-                out.append({"chave": chave, "nome": rot, "texto": f"{rot}: não consegue ler os dados do Windows ({erro})"})
-            continue
+            continue  # falha de leitura costuma ser do ambiente (outro antivírus, sem administrador); fica no relatório e no cartão do próprio vigia, sem alarme
         if t is None:
             if ativo > atraso + 1.5 * inter + 60:
                 out.append({"chave": chave, "nome": rot, "texto": f"{rot}: ainda não fez nenhuma leitura."})
@@ -9202,7 +9198,8 @@ def montar_saude():
         mon[k] = {"nome": rot, "ultima_leitura": e.get("quando"), "erro": str(e.get("erro") or "")[:120], "intervalo_min": inter // 60}
     auto = manut.get("auto") if isinstance(manut.get("auto"), dict) else {}
     falhas = [str(i.get("nome"))[:60] for i in (auto.get("itens") or []) if isinstance(i, dict) and i.get("ok") is False][:20]
-    erros = [e for e in eventos if isinstance(e, dict) and e.get("tipo") == "sistema"][-20:]
+    erros = [e for e in eventos if isinstance(e, dict) and e.get("tipo") == "sistema"
+             and re.search(r"falhou|Erro interno|não está funcionando", str(e.get("texto")))][-20:]
     return {"gerado_em": agora(), "versao": VERSAO, "windows": bool(WIN), "ligado_ha_min": int((ag - T_INICIO) // 60),
             "monitores": mon, "problemas": [p_["texto"] for p_ in probs],
             "autoteste": {"quando": auto.get("quando"), "resumo": auto.get("resumo"), "falhas": falhas},
@@ -9211,10 +9208,18 @@ def montar_saude():
             "isca_ligada": bool(conf("isca_on"))}
 
 
+_trava_saude = threading.Lock()
+
+
 def verificar_saude():
     """Grava o relatório e avisa (uma vez por episódio) se algum vigia parou. Devolve os problemas novos."""
+    with _trava_saude:  # o ciclo automático e o botão podem chamar ao mesmo tempo
+        return _verificar_saude()
+
+
+def _verificar_saude():
     ag = time.time()
-    if saude["ult"] and ag - saude["ult"] > 12 * 60:  # ficou muito tempo sem rodar: o computador dormiu ou travou
+    if saude["ult"] and ag - saude["ult"] > 6 * 60:  # ficou muito tempo sem rodar: o computador dormiu ou travou
         saude["pausa"] = ag
     saude["ult"] = ag
     salvar_json(ARQ_SAUDE, montar_saude())

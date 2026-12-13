@@ -1,18 +1,18 @@
 {
-  "versao": "9.18",
-  "notas": "9.18: relatório de saúde automático (saude.json) e vigia dos vigias: avisa no Telegram se algum monitor do Sentinela parar de funcionar.",
+  "versao": "9.20",
+  "notas": "9.20: correções da revisão: aviso de vigia parado sem duplicar, sem alarme por falha de leitura do ambiente, sem falso alarme depois do PC dormir, relatório de saúde só com erros; limpeza de código.",
   "arquivos": [
     {
       "nome": "painel_rede.py",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/painel_rede.py",
-      "sha256": "f70d7ce6ccd2cb478f4be0dd5614bc805122a58882303e1c81dab63b1c4ed8c0",
-      "assinatura": "cdf08417de6a32c963234981270dfff37904dd8bd7ae14303219ca964d56be2338ff6e32538792d0e9ccfdba93e732299ef2327ddaf0fa052f1b71de465cc00f"
+      "sha256": "435b393df8877fac857fb5758a8913d58b24cd7419854b18b61043f367a614e3",
+      "assinatura": "c17fa0b9c625bed9a04170ad801de0c35319f2e689b21e7382017f945c376bfa5c7a4051d0f588304ff5db67e3d85c58184a690cd419dbe4d23b9fec81fecb01"
     },
     {
       "nome": "fabricantes.bin",
       "url": "https://raw.githubusercontent.com/barbosa01l/sentinela/main/fabricantes.bin",
       "sha256": "acc8b9048c7ed14e4b44dee5fe1a704598c6b55607eda7ea8fead4ba3d363b9d",
-      "assinatura": "2c3756041001aa437120ecd52d872e1441ebb8d8268e857ffc585dc078d363e3191ab2a3a990e308e98ba4f73db537eea3dd368c22ac0c61faf50a84ce2fc40f"
+      "assinatura": "4c42d4765c81b6206509299892ceeac5d43c19ad75333c3d9101e4076d883124e477defe147e1c099d73073602ffb2970f16f03f695095e0afac5fe7c716de00"
     }
   ]
 }
